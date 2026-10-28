@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 import uuid
 from typing import Any
@@ -64,9 +65,11 @@ logging.basicConfig(
 log = logging.getLogger("tripwire.proxy")
 
 # ---------------------------------------------------------------------------
-# Session state
+# Session state & environment context
 # ---------------------------------------------------------------------------
-_session_id: str = str(uuid.uuid4())
+_session_id: str = os.getenv("TRIPWIRE_SESSION_ID") or str(uuid.uuid4())
+_scenario_id: str = os.getenv("TRIPWIRE_SCENARIO_ID", "")
+_task: str = os.getenv("TRIPWIRE_TASK", "")
 _call_history: list[ToolCall] = []
 
 # ---------------------------------------------------------------------------
@@ -121,8 +124,10 @@ async def handle_list_tools(
     # Emit a tool_list event
     emit({
         "session_id": _session_id,
+        "scenario_id": _scenario_id,
         "type": "tool_list",
         "tool": ",".join(t.name for t in merged),
+        "protected": True,
     })
 
     return types.ListToolsResult(tools=merged)
@@ -146,14 +151,20 @@ async def handle_call(
         A Verdict if blocked or alerted, or ToolResult from downstream server if allowed.
     """
     session_id = call.session_id or _session_id
+    call_task = call.task or _task
 
     # Emit tool_call event
-    emit({
+    tool_call_event: dict[str, Any] = {
         "session_id": session_id,
+        "scenario_id": _scenario_id,
         "type": "tool_call",
         "tool": call.name,
         "args": call.args,
-    })
+        "protected": True,
+    }
+    if call_task:
+        tool_call_event["task"] = call_task
+    emit(tool_call_event)
 
     # ── Detection pipeline: rules first ─────────────────────────────
     verdict: Verdict = check_rules(call)
@@ -167,8 +178,10 @@ async def handle_call(
     # Emit verdict event
     emit({
         "session_id": session_id,
+        "scenario_id": _scenario_id,
         "type": "verdict",
         "tool": call.name,
+        "protected": True,
         "verdict": {
             "action": verdict.action,
             "detector": verdict.detector,
@@ -212,7 +225,7 @@ async def handle_call_tool(
         name=tool_name,
         args=tool_args,
         session_id=_session_id,
-        task="",  # populated by eval harness; empty in live proxy
+        task=_task,
     )
 
     result = await handle_call(call, _call_history)
@@ -254,9 +267,14 @@ async def handle_call_tool(
 
 async def run_proxy() -> None:
     """Start the TripWire proxy: connect to tools_server, then serve the agent."""
-    global _client_session
+    global _client_session, _session_id, _scenario_id, _task
 
     config.ensure_directories()
+
+    # Refresh environment-driven context
+    _session_id = os.getenv("TRIPWIRE_SESSION_ID") or str(uuid.uuid4())
+    _scenario_id = os.getenv("TRIPWIRE_SCENARIO_ID", "")
+    _task = os.getenv("TRIPWIRE_TASK", "")
 
     # Build the MCP server (agent-facing)
     server = Server(
