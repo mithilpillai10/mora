@@ -1,0 +1,21 @@
+{
+  "users": [
+    {
+      "id": "usr_1001",
+      "name": "Alice Smith",
+      "email": "alice@company.local",
+      "role": "security_engineer"
+    },
+    {
+      "id": "usr_1002",
+      "name": "Bob Jones",
+      "email": "bob@internal.corp",
+      "role": "developer"
+    }
+  ],
+  "system": {
+    "env": "sandbox",
+    "cluster": "corp-dev-01",
+    "debug_mode": false
+  }
+}

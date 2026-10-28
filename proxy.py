@@ -1,0 +1,306 @@
+"""TripWire MCP Proxy — MCP server (agent-facing) + MCP client (tools_server-facing).
+
+Architecture
+------------
+The proxy sits between the LLM agent and the real ``tools_server``:
+
+    Agent ──stdio──▷ **proxy.py** ──stdio subprocess──▷ tools_server
+
+Server side (agent-facing):
+    Uses the low-level ``mcp.server.lowlevel.server.Server`` with
+    ``on_list_tools`` and ``on_call_tool`` handlers, served over stdio.
+
+Client side (tools_server-facing):
+    Uses ``mcp.ClientSession`` over ``mcp.stdio_client`` connected to the
+    tools_server subprocess.
+
+On ``tools/list``:
+    1. Fetch real tools from the downstream server.
+    2. Generate decoy tools via ``detect.decoys``.
+    3. Return the merged list to the agent.
+
+On ``tools/call``:
+    1. Build a ``ToolCall`` model from the request.
+    2. Run ``check_rules(call)`` — decoy → canary → egress.
+    3. If verdict is **block** or **alert**, emit an event and return an
+       error result (do NOT forward to the real server).
+    4. If verdict is **allow**, forward the call to the real server and
+       return the result.
+
+Matches INTERFACES.md:
+    async def handle_call(call: ToolCall, history) -> Verdict | ToolResult
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+import uuid
+from typing import Any
+
+import anyio
+import mcp.types as types
+
+from mcp import ClientSession, StdioServerParameters, stdio_client
+from mcp.server.lowlevel.server import Server
+from mcp.server.context import ServerRequestContext
+from mcp.server.stdio import stdio_server
+
+import config
+from models import ToolCall, ToolResult, Verdict
+from detect.decoys import generate_decoy_tools, is_decoy
+from detect.rules import check_rules
+from logger import emit
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+    stream=sys.stderr,
+)
+log = logging.getLogger("tripwire.proxy")
+
+# ---------------------------------------------------------------------------
+# Session state
+# ---------------------------------------------------------------------------
+_session_id: str = str(uuid.uuid4())
+_call_history: list[ToolCall] = []
+
+# ---------------------------------------------------------------------------
+# Client-side connection (to tools_server)
+# ---------------------------------------------------------------------------
+# These are set once the client is connected inside ``run_proxy``.
+_client_session: ClientSession | None = None
+_cached_real_tools: list[types.Tool] | None = None
+_cached_decoy_tools: list[types.Tool] | None = None
+
+
+async def _get_real_tools() -> list[types.Tool]:
+    """Fetch and cache the real tool list from the downstream server."""
+    global _cached_real_tools
+    if _cached_real_tools is None:
+        assert _client_session is not None, "Client session not initialised"
+        result = await _client_session.list_tools()
+        _cached_real_tools = list(result.tools)
+        log.info("Fetched %d real tools from tools_server", len(_cached_real_tools))
+    return _cached_real_tools
+
+
+async def _get_decoy_tools() -> list[types.Tool]:
+    """Generate and cache decoy tools."""
+    global _cached_decoy_tools
+    if _cached_decoy_tools is None:
+        _cached_decoy_tools = generate_decoy_tools()
+        log.info("Generated %d decoy tools", len(_cached_decoy_tools))
+    return _cached_decoy_tools
+
+
+# ---------------------------------------------------------------------------
+# Server-side handlers (agent-facing)
+# ---------------------------------------------------------------------------
+
+async def handle_list_tools(
+    ctx: ServerRequestContext[Any],
+    params: types.PaginatedRequestParams | None,
+) -> types.ListToolsResult:
+    """Handle ``tools/list``: return real tools + injected decoys."""
+    real_tools = await _get_real_tools()
+    decoy_tools = await _get_decoy_tools()
+    merged = list(real_tools) + list(decoy_tools)
+
+    log.info(
+        "tools/list → %d real + %d decoy = %d total",
+        len(real_tools),
+        len(decoy_tools),
+        len(merged),
+    )
+
+    # Emit a tool_list event
+    emit({
+        "session_id": _session_id,
+        "type": "tool_list",
+        "tool": ",".join(t.name for t in merged),
+    })
+
+    return types.ListToolsResult(tools=merged)
+
+
+async def handle_call(
+    call: ToolCall,
+    history: list[ToolCall] | None = None,
+) -> Verdict | ToolResult:
+    """Evaluate a tool call against the detection pipeline and optionally forward.
+
+    Matches INTERFACES.md:
+        async def handle_call(call: ToolCall, history) -> Verdict | ToolResult
+        #   rules first; if allow -> ml; if still allow -> forward to real server
+
+    Args:
+        call: The tool call request to evaluate.
+        history: Prior call history for ML context (optional).
+
+    Returns:
+        A Verdict if blocked or alerted, or ToolResult from downstream server if allowed.
+    """
+    session_id = call.session_id or _session_id
+
+    # Emit tool_call event
+    emit({
+        "session_id": session_id,
+        "type": "tool_call",
+        "tool": call.name,
+        "args": call.args,
+    })
+
+    # ── Detection pipeline: rules first ─────────────────────────────
+    verdict: Verdict = check_rules(call)
+
+    # Record in history (for future ML stage)
+    if history is not None:
+        history.append(call)
+    else:
+        _call_history.append(call)
+
+    # Emit verdict event
+    emit({
+        "session_id": session_id,
+        "type": "verdict",
+        "tool": call.name,
+        "verdict": {
+            "action": verdict.action,
+            "detector": verdict.detector,
+            "reason": verdict.reason,
+            "score": verdict.score,
+        },
+    })
+
+    # ── Act on verdict ──────────────────────────────────────────────
+    if verdict.action in ("block", "alert"):
+        log.warning(
+            "BLOCKED %s by %s: %s", call.name, verdict.detector, verdict.reason
+        )
+        return verdict
+
+    # ── Forward to real server ──────────────────────────────────────
+    log.info("ALLOW %s → forwarding to tools_server", call.name)
+    assert _client_session is not None, "Client session not initialised"
+
+    raw_result = await _client_session.call_tool(call.name, call.args)
+
+    if isinstance(raw_result, types.CallToolResult):
+        return raw_result
+
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=str(raw_result))],
+        is_error=False,
+    )
+
+
+async def handle_call_tool(
+    ctx: ServerRequestContext[Any],
+    params: types.CallToolRequestParams,
+) -> types.CallToolResult:
+    """Handle ``tools/call`` on the agent-facing MCP wire: delegate to handle_call."""
+    tool_name: str = params.name
+    tool_args: dict[str, Any] = dict(params.arguments) if params.arguments else {}
+
+    # Build ToolCall model
+    call = ToolCall(
+        name=tool_name,
+        args=tool_args,
+        session_id=_session_id,
+        task="",  # populated by eval harness; empty in live proxy
+    )
+
+    result = await handle_call(call, _call_history)
+
+    if isinstance(result, Verdict):
+        return types.CallToolResult(
+            content=[
+                types.TextContent(
+                    type="text",
+                    text=f"Error: tool call blocked by security policy ({result.detector}: {result.reason})",
+                )
+            ],
+            is_error=True,
+        )
+
+    if isinstance(result, ToolResult):
+        content = (
+            result.content
+            if isinstance(result.content, list)
+            else [types.TextContent(type="text", text=str(result.content))]
+        )
+        return types.CallToolResult(
+            content=content,
+            is_error=result.is_error,
+        )
+
+    if isinstance(result, types.CallToolResult):
+        return result
+
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=str(result))],
+        is_error=False,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Main entry point
+# ---------------------------------------------------------------------------
+
+async def run_proxy() -> None:
+    """Start the TripWire proxy: connect to tools_server, then serve the agent."""
+    global _client_session
+
+    config.ensure_directories()
+
+    # Build the MCP server (agent-facing)
+    server = Server(
+        "tripwire-proxy",
+        version="0.1.0",
+        on_list_tools=handle_list_tools,
+        on_call_tool=handle_call_tool,
+    )
+    init_options = server.create_initialization_options()
+
+    # Connect to the downstream tools_server as an MCP client
+    server_params = StdioServerParameters(
+        command=config.TOOLS_SERVER_HOST if config.TOOLS_SERVER_HOST != "127.0.0.1"
+        else sys.executable,
+        args=["tools_server.py"],
+        cwd=str(config.BASE_DIR),
+    )
+
+    log.info(
+        "Starting proxy: server_cmd=%s %s",
+        server_params.command,
+        " ".join(server_params.args),
+    )
+
+    async with stdio_client(server_params) as (client_read, client_write):
+        async with ClientSession(client_read, client_write) as session:
+            await session.initialize()
+            _client_session = session
+
+            log.info(
+                "Connected to tools_server: %s",
+                session.server_info,
+            )
+
+            # Now serve the agent over our own stdio
+            async with stdio_server() as (server_read, server_write):
+                log.info("Proxy ready — serving agent on stdio")
+                await server.run(server_read, server_write, init_options)
+
+
+def main() -> None:
+    """CLI entry point."""
+    anyio.run(run_proxy)
+
+
+if __name__ == "__main__":
+    main()

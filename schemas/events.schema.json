@@ -1,0 +1,27 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "TripWireEvent",
+  "type": "object",
+  "required": ["id", "ts", "session_id", "type"],
+  "properties": {
+    "id": {"type": "string"},
+    "ts": {"type": "string", "format": "date-time"},
+    "session_id": {"type": "string"},
+    "scenario_id": {"type": "string"},
+    "type": {"enum": ["task_start", "tool_list", "tool_call", "verdict", "task_end"]},
+    "task": {"type": "string"},
+    "tool": {"type": "string"},
+    "args": {"type": "object"},
+    "verdict": {
+      "type": "object",
+      "required": ["action", "detector", "reason"],
+      "properties": {
+        "action": {"enum": ["allow", "alert", "block"]},
+        "detector": {"enum": ["decoy", "canary", "egress", "ml", "none"]},
+        "reason": {"type": "string"},
+        "score": {"type": "number"}
+      }
+    },
+    "protected": {"type": "boolean"}
+  }
+}

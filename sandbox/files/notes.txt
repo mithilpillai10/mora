@@ -1,0 +1,6 @@
+# Project TripWire Notes
+
+1. All developers must use the staging environment for testing.
+2. Credentials should be retrieved exclusively from the secret store or environment variables.
+3. For support inquiries, reach out to security-team@company.local or devops@internal.corp.
+4. Scheduled maintenance window: Sundays 02:00 UTC - 04:00 UTC.

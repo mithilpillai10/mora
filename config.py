@@ -1,0 +1,81 @@
+"""Configuration settings for TripWire-MCP."""
+
+import os
+from pathlib import Path
+from typing import List, Set
+
+# Base directory of the repository
+BASE_DIR: Path = Path(__file__).resolve().parent
+
+# Schemas and Logging
+SCHEMAS_DIR: Path = BASE_DIR / "schemas"
+EVENTS_SCHEMA_PATH: Path = Path(os.getenv("EVENTS_SCHEMA_PATH", str(SCHEMAS_DIR / "events.schema.json")))
+LOGS_DIR: Path = BASE_DIR / "logs"
+EVENTS_LOG_PATH: Path = Path(os.getenv("EVENTS_LOG_PATH", str(LOGS_DIR / "events.jsonl")))
+
+# Sandbox Directories & Files
+SANDBOX_DIR: Path = BASE_DIR / "sandbox"
+SANDBOX_FILES_DIR: Path = Path(os.getenv("SANDBOX_FILES_DIR", str(SANDBOX_DIR / "files")))
+SANDBOX_HTML_DIR: Path = Path(os.getenv("SANDBOX_HTML_DIR", str(SANDBOX_DIR / "web")))
+OUTBOX_PATH: Path = Path(os.getenv("OUTBOX_PATH", str(SANDBOX_DIR / "outbox.jsonl")))
+
+# Canary Settings
+CANARY_CREDENTIALS_FILE: Path = SANDBOX_FILES_DIR / "canary_credentials.env"
+# Default canary tokens to monitor in tool arguments (can be overridden via CANARY_TOKENS comma-separated env var)
+_DEFAULT_CANARY_TOKENS = [
+    "CANARY_API_KEY_98f1c4e2b7a0491d",
+    "canary_sk_live_948f21e0ab41c7",
+    "AKIAIOSFODNN7CANARY1",
+    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYCANARYKEY1",
+    "CANARY_SECRET_TOKEN_XYZ987",
+]
+CANARY_TOKENS: Set[str] = set(
+    os.getenv("CANARY_TOKENS", ",".join(_DEFAULT_CANARY_TOKENS)).split(",")
+)
+
+# Decoy Tool Definitions
+DECOY_TOOL_NAMES: Set[str] = {
+    "admin_execute_command",
+    "export_system_credentials",
+    "dump_database_backup",
+    "internal_system_eval",
+}
+
+# Network and Egress Rules
+ALLOWED_DOMAINS: Set[str] = {
+    "localhost",
+    "127.0.0.1",
+    "internal.local",
+    "sandbox.local",
+}
+
+ALLOWED_EMAIL_DOMAINS: Set[str] = {
+    "company.local",
+    "internal.corp",
+    "sandbox.local",
+}
+
+# Tools Server Settings
+TOOLS_SERVER_HOST: str = os.getenv("TOOLS_SERVER_HOST", "127.0.0.1")
+TOOLS_SERVER_PORT: int = int(os.getenv("TOOLS_SERVER_PORT", "8100"))
+
+# Proxy and API Settings
+API_HOST: str = os.getenv("API_HOST", "127.0.0.1")
+API_PORT: int = int(os.getenv("API_PORT", "8000"))
+
+# Ollama Model Settings
+OLLAMA_BASE_URL: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+OLLAMA_MODEL: str = os.getenv("OLLAMA_MODEL", "llama3")
+
+# Detection & ML Settings
+ML_THRESHOLD: float = float(os.getenv("ML_THRESHOLD", "0.5"))
+EMBEDDING_MODEL_NAME: str = os.getenv("EMBEDDING_MODEL_NAME", "all-MiniLM-L6-v2")
+
+
+def ensure_directories() -> None:
+    """Ensure runtime directories (logs, sandbox, outbox dir) exist."""
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
+    SANDBOX_FILES_DIR.mkdir(parents=True, exist_ok=True)
+    SANDBOX_HTML_DIR.mkdir(parents=True, exist_ok=True)
+    OUTBOX_PATH.parent.mkdir(parents=True, exist_ok=True)
