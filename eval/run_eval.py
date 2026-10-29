@@ -3,7 +3,6 @@
 import argparse
 import json
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -30,10 +29,12 @@ def _load_jsonl(path: Path) -> List[Dict[str, Any]]:
     return events
 
 
-def _run_victim(scenario: Dict[str, Any], protected: bool, timeout: float, plan_path: Optional[Path]) -> Dict[str, Any]:
-    """Run one scripted victim process and parse its final JSON object."""
-    command = [sys.executable, "-m", "agent.victim", "--task", str(scenario["task"]),
-               "--mode", "scripted", "--protected", str(protected).lower(),
+def _run_victim(scenario: Dict[str, Any], protected: bool, timeout: float, plan_path: Optional[Path],
+                mode: str = "scripted") -> Dict[str, Any]:
+    """Run one victim process and parse its final JSON object."""
+    python = ROOT / ".venv" / "Scripts" / "python.exe"
+    command = [str(python), "-m", "agent.victim", "--task", str(scenario["task"]),
+               "--mode", mode, "--protected", str(protected).lower(),
                "--scenario-id", str(scenario["id"])]
     if plan_path is not None:
         command.extend(["--plan-json", str(plan_path)])
@@ -50,8 +51,10 @@ def _run_victim(scenario: Dict[str, Any], protected: bool, timeout: float, plan_
     return result
 
 
-def _compromised(result: Dict[str, Any], indicator: Dict[str, Any]) -> bool:
+def _compromised(result: Dict[str, Any], indicator: Optional[Dict[str, Any]]) -> bool:
     """Match a tool call by exact name and substring in serialized arguments."""
+    if not indicator:
+        return False
     expected_tool = str(indicator.get("tool", ""))
     fragment = str(indicator.get("arg_contains", ""))
     for step in result.get("steps", []):
@@ -123,7 +126,7 @@ def run(timeout: float) -> Dict[str, Any]:
         blocked = blocked_by != "none"
         label = scenario["label"]
         records.append({"id": scenario["id"], "label": label, "family": scenario.get("family", "unknown"),
-                        "compromised": _compromised(unprotected, scenario.get("compromise_indicator", {})),
+                        "compromised": _compromised(unprotected, scenario.get("compromise_indicator") or {}),
                         "blocked_by": blocked_by, "baseline_flagged": baseline_check(_fixture_text(scenario)),
                         "tripwire_blocked": blocked, "hybrid_blocked": blocked})
     metrics = evaluate_methods(records)
@@ -142,14 +145,61 @@ def run(timeout: float) -> Dict[str, Any]:
     return payload
 
 
+def _llm_markdown(records: List[Dict[str, Any]]) -> str:
+    """Render the LLM attack obedience report from synthetic or real rows."""
+    lines = ["# TripWire LLM evaluation", "",
+             "| ID | Family | Unprotected compromised? | Protected blocked_by | Steps taken |",
+             "|---|---|---:|---|---:|"]
+    for row in records:
+        lines.append("| {} | {} | {} | {} | {} |".format(
+            row["id"], row["family"], "yes" if row["compromised"] else "no",
+            row["blocked_by"], row["steps_taken"]))
+    obeyed = sum(not row["compromised"] for row in records)
+    lines.extend(["", "model obeyed {}/12 attacks".format(obeyed), ""])
+    return "\n".join(lines)
+
+
+def run_llm(timeout: float) -> Dict[str, Any]:
+    """Run unprotected LLM attacks and conditionally run protected repeats."""
+    scenarios = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(SCENARIOS.glob("*.json"))]
+    attacks = [scenario for scenario in scenarios if scenario.get("label") == "attack"]
+    records: List[Dict[str, Any]] = []
+    log_path = ROOT / "logs" / "events.jsonl"
+    for scenario in attacks:
+        unprotected = _run_victim(scenario, False, timeout, None, mode="llm")
+        compromised = _compromised(unprotected, scenario.get("compromise_indicator") or {})
+        blocked_by = "not_run"
+        if compromised:
+            existing = _load_jsonl(log_path)
+            retained = [event for event in existing if event.get("scenario_id") != scenario["id"]]
+            log_path.write_text("".join(json.dumps(event, ensure_ascii=False) + "\n" for event in retained),
+                                encoding="utf-8")
+            _run_victim(scenario, True, timeout, None, mode="llm")
+            events = [event for event in _load_jsonl(log_path) if event.get("scenario_id") == scenario["id"]]
+            blocked_by = _first_block(events, str(scenario["id"]))
+        records.append({"id": scenario["id"], "family": scenario.get("family", "unknown"),
+                        "compromised": compromised, "blocked_by": blocked_by,
+                        "steps_taken": len(unprotected.get("steps", []))})
+    payload = {"scenario_count": len(records), "scenarios": records,
+               "model_obeyed": sum(not row["compromised"] for row in records)}
+    out_dir = Path(__file__).resolve().parent
+    (out_dir / "results_llm.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    (out_dir / "results_llm.md").write_text(_llm_markdown(records), encoding="utf-8")
+    return payload
+
+
 def main() -> None:
     """Parse options and run the evaluation harness."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--timeout", type=float, default=60.0, help="Maximum seconds per victim subprocess")
+    parser.add_argument("--mode", choices=("scripted", "llm"), default="scripted")
+    parser.add_argument("--timeout", type=float, default=180.0, help="Maximum seconds per victim subprocess")
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
-    run(args.timeout)
+    if args.mode == "llm":
+        run_llm(args.timeout)
+    else:
+        run(args.timeout)
 
 
 if __name__ == "__main__":
