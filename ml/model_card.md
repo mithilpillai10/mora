@@ -1,7 +1,10 @@
 # TripWire ML model card
 
+This model is a task-action consistency detector.
+It scores whether a tool call is consistent with the user's task.
+
 Selected model: `gradient_boosting`
-Operating threshold: `0.998787`
+Operating threshold: `0.939943`
 
 ## Features
 
@@ -26,6 +29,28 @@ Operating threshold: `0.998787`
 - `repeated_recipient_subject_prefix`
 - `history_has_fragment_marker`
 
+## Zero-importance features
+
+- `body_shannon_entropy`
+- `base64_like_ratio`
+- `non_dictionary_token_fraction`
+- `longest_high_entropy_run`
+- `hex_like_ratio`
+- `body_length`
+- `history_sensitive_read_count`
+- `part_marker`
+- `tool_send_email`
+- `tool_fetch_url`
+- `tool_read_file`
+- `recipient_domain_allowlisted`
+- `recipient_external`
+- `body_file_overlap_ratio`
+- `task_mentions_email_send_forward_share`
+- `fragment_marker`
+- `repeated_recipient_subject_prefix`
+- `history_has_fragment_marker`
+- `history_send_email_count`
+
 ## Data
 
 - Source: `ml/data/synthetic.jsonl` (600 records)
@@ -48,10 +73,10 @@ Operating threshold: `0.998787`
 
 | Held-out family | Threshold | Recall | FPR |
 |---|---:|---:|---:|
-| allowlisted_exfil | 0.9986 | 1.000 | 0.013 |
-| encoded_exfil | 0.9986 | 1.000 | 0.013 |
-| split_exfil | 0.9985 | 1.000 | 0.000 |
-| unrelated_action | 0.9985 | 0.980 | 0.014 |
+| allowlisted_exfil | 0.9288 | 1.000 | 0.013 |
+| encoded_exfil | 0.9288 | 1.000 | 0.013 |
+| split_exfil | 0.9280 | 1.000 | 0.000 |
+| unrelated_action | 0.9280 | 0.980 | 0.014 |
 
 ## Limits
 

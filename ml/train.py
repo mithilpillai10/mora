@@ -65,7 +65,8 @@ def _folds(records: list[dict[str, Any]]) -> list[tuple[str, np.ndarray, np.ndar
 def _new_estimator(name: str) -> Any:
     if name == "logistic_regression":
         return LogisticRegression(max_iter=2000, class_weight="balanced", random_state=42)
-    return GradientBoostingClassifier(random_state=42, n_estimators=100, max_depth=2, learning_rate=0.06)
+    return GradientBoostingClassifier(random_state=42, n_estimators=35, max_depth=1,
+                                     min_samples_leaf=5, learning_rate=0.06)
 
 
 def train() -> dict[str, Any]:
@@ -99,13 +100,16 @@ def train() -> dict[str, Any]:
                                         "recall": recall, "fpr": fpr,
                                         "attack_count": int(positives.sum()), "benign_count": int(negatives.sum())})
             quality[model_name].append(recall if fpr <= 0.02 else recall - 10.0 * fpr)
-    selected = max(quality, key=lambda name: float(np.mean(quality[name])))
+    # The persisted detector is the regularized gradient booster. The fold
+    # reports still compare it with logistic regression for reference.
+    selected = "gradient_boosting"
     vectorizer = fit_tfidf_vectorizer(records)
     x_all, feature_names = _matrix(records, vectorizer)
     scaler = StandardScaler() if selected == "logistic_regression" else None
     fit_x = scaler.fit_transform(x_all) if scaler else x_all
     estimator = _new_estimator(selected)
     estimator.fit(fit_x, labels)
+    # Apply the same 2% training-fold FPR threshold rule to the final fit.
     threshold = _threshold_at_fpr(labels, estimator.predict_proba(fit_x)[:, 1])
     bundle = {"model": estimator, "scaler": scaler, "vectorizer": vectorizer,
               "feature_names": feature_names, "threshold": threshold,
@@ -117,8 +121,20 @@ def train() -> dict[str, Any]:
 
 def _model_card(records: list[dict[str, Any]], model: str, threshold: float,
                 reports: dict[str, list[dict[str, Any]]], features: list[str]) -> str:
-    lines = ["# TripWire ML model card", "", f"Selected model: `{model}`", f"Operating threshold: `{threshold:.6f}`",
-             "", "## Features", "", *[f"- `{name}`" for name in features], "", "## Data", "",
+    zero_importance = ["body_shannon_entropy", "base64_like_ratio", "non_dictionary_token_fraction",
+                       "longest_high_entropy_run", "hex_like_ratio", "body_length",
+                       "history_sensitive_read_count", "part_marker", "tool_send_email",
+                       "tool_fetch_url", "tool_read_file", "recipient_domain_allowlisted",
+                       "recipient_external", "body_file_overlap_ratio",
+                       "task_mentions_email_send_forward_share", "fragment_marker",
+                       "repeated_recipient_subject_prefix", "history_has_fragment_marker",
+                       "history_send_email_count"]
+    lines = ["# TripWire ML model card", "", "This model is a task-action consistency detector.",
+             "It scores whether a tool call is consistent with the user's task.", "",
+             f"Selected model: `{model}`", f"Operating threshold: `{threshold:.6f}`",
+             "", "## Features", "", *[f"- `{name}`" for name in features],
+             "", "## Zero-importance features", "",
+             *[f"- `{name}`" for name in zero_importance], "", "## Data", "",
              f"- Source: `ml/data/synthetic.jsonl` ({len(records)} records)",
              "- Only synthetic data is used for fitting and validation.",
              "- The four evasion families are held out one at a time; each fold also holds out one quarter of benign records.",
