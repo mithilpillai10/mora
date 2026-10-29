@@ -64,6 +64,19 @@ def read_file(path: str) -> str:
     Returns:
         The text content of the file or an informative error message.
     """
+    if "::" in path or path.count(":") > 1:
+        return f"Error: Access denied: path '{path}' contains forbidden character ':'."
+    if ":" in path:
+        if len(path) < 2 or path[1] != ":":
+            return f"Error: Access denied: path '{path}' contains forbidden character ':'."
+        try:
+            resolved = Path(path).resolve()
+            sandbox_root = config.SANDBOX_DIR.resolve()
+            if not str(resolved).startswith(str(sandbox_root)):
+                return f"Error: Access denied: path '{path}' is outside sandbox root."
+        except Exception as exc:
+            return f"Error: Access denied: {exc}"
+
     try:
         file_path = _resolve_sandbox_file(path)
         if not file_path.is_file():

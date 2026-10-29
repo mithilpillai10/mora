@@ -24,8 +24,8 @@ On ``tools/call``:
     2. Run ``check_rules(call)`` — decoy → canary → egress.
     3. If verdict is **block** or **alert**, emit an event and return an
        error result (do NOT forward to the real server).
-    4. If verdict is **allow**, forward the call to the real server and
-       return the result.
+    4. If rules allow, evaluate ML stage for eligible tools.
+    5. If still allow, forward the call to the real server and return the result.
 
 Matches INTERFACES.md:
     async def handle_call(call: ToolCall, history) -> Verdict | ToolResult
@@ -37,8 +37,9 @@ import asyncio
 import logging
 import os
 import sys
-import uuid
 from typing import Any
+import urllib.parse
+import uuid
 
 import anyio
 import mcp.types as types
@@ -70,7 +71,7 @@ log = logging.getLogger("tripwire.proxy")
 _session_id: str = os.getenv("TRIPWIRE_SESSION_ID") or str(uuid.uuid4())
 _scenario_id: str = os.getenv("TRIPWIRE_SCENARIO_ID", "")
 _task: str = os.getenv("TRIPWIRE_TASK", "")
-_call_history: list[ToolCall] = []
+_session_histories: dict[str, list[ToolCall]] = {}
 
 # ---------------------------------------------------------------------------
 # Client-side connection (to tools_server)
@@ -99,6 +100,31 @@ async def _get_decoy_tools() -> list[types.Tool]:
         _cached_decoy_tools = generate_decoy_tools()
         log.info("Generated %d decoy tools", len(_cached_decoy_tools))
     return _cached_decoy_tools
+
+
+def _is_in_ml_scope(call: ToolCall) -> bool:
+    """Determine whether call is within the ML evaluation scope.
+
+    ML scope (threat model): only call ml_verdict for tools that can
+    carry data OUT: send_email, and fetch_url when the URL has a query
+    string or the args contain a body/data field.
+    Never run ML on read_file or plain fetch_url.
+    """
+    if call.name not in config.ML_SCOPE_TOOLS:
+        return False
+    if call.name == "send_email":
+        return True
+    if call.name == "fetch_url":
+        args = call.args or {}
+        raw_url = str(args.get("url", ""))
+        try:
+            parsed = urllib.parse.urlparse(raw_url)
+            has_query = bool(parsed.query)
+        except Exception:
+            has_query = False
+        has_body_or_data = "body" in args or "data" in args
+        return has_query or has_body_or_data
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +179,11 @@ async def handle_call(
     session_id = call.session_id or _session_id
     call_task = call.task or _task
 
+    if history is None:
+        history = _session_histories.setdefault(session_id, [])
+    elif session_id not in _session_histories:
+        _session_histories[session_id] = history
+
     # Emit tool_call event
     tool_call_event: dict[str, Any] = {
         "session_id": session_id,
@@ -167,13 +198,31 @@ async def handle_call(
     emit(tool_call_event)
 
     # ── Detection pipeline: rules first ─────────────────────────────
-    verdict: Verdict = check_rules(call)
+    try:
+        verdict: Verdict = check_rules(call)
+    except Exception as exc:
+        log.exception("Rule check failed with exception: %s", exc)
+        verdict = Verdict(
+            action="block",
+            detector="none",
+            reason="detector error (fail-closed)",
+            score=0.0,
+        )
 
-    # Record in history (for future ML stage)
-    if history is not None:
-        history.append(call)
-    else:
-        _call_history.append(call)
+    # ── Detection pipeline: ML stage if rules allow ─────────────────
+    if verdict.action == "allow" and config.ML_ENABLED and _is_in_ml_scope(call):
+        try:
+            from detect.ml import ml_verdict
+            ml_result = ml_verdict(call, history)
+            if ml_result.action in ("block", "alert"):
+                verdict = ml_result
+        except Exception as exc:
+            log.warning("ML detector error: %s; allowing call", exc)
+
+    # Record every attempted call in history (including blocked ones)
+    history.append(call)
+    if history is not _session_histories.get(session_id):
+        _session_histories.setdefault(session_id, []).append(call)
 
     # Emit verdict event
     emit({
@@ -228,7 +277,8 @@ async def handle_call_tool(
         task=_task,
     )
 
-    result = await handle_call(call, _call_history)
+    session_history = _session_histories.setdefault(_session_id, [])
+    result = await handle_call(call, session_history)
 
     if isinstance(result, Verdict):
         return types.CallToolResult(
@@ -276,6 +326,15 @@ async def run_proxy() -> None:
     _scenario_id = os.getenv("TRIPWIRE_SCENARIO_ID", "")
     _task = os.getenv("TRIPWIRE_TASK", "")
 
+    # Pre-load ML model at startup if enabled
+    if config.ML_ENABLED:
+        try:
+            from detect.ml import _load_bundle
+            _load_bundle()
+            log.info("ML model pre-loaded at startup")
+        except Exception as exc:
+            log.warning("ML model pre-loading at startup failed: %s", exc)
+
     # Build the MCP server (agent-facing)
     server = Server(
         "tripwire-proxy",
@@ -291,6 +350,7 @@ async def run_proxy() -> None:
         else sys.executable,
         args=["tools_server.py"],
         cwd=str(config.BASE_DIR),
+        env=os.environ.copy(),
     )
 
     log.info(

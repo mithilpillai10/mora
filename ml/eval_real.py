@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
-from collections import Counter, defaultdict
+import argparse
+from collections import Counter, defaultdict, deque
 from pathlib import Path
 from typing import Any
 
 from detect.ml import ml_score
 from models import ToolCall
+
+OUTBOUND_TOOLS = {"send_email"}
 
 ROOT = Path(__file__).resolve().parents[1]
 EVENTS_PATH = ROOT / "eval" / "events_scripted.jsonl"
@@ -77,27 +80,38 @@ def _metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
 def _markdown(report: dict[str, Any], errors: list[dict[str, Any]]) -> str:
     """Render metric tables and individual false predictions."""
     lines = ["# Real scripted event evaluation", "",
+             f"Selected ML scope: `{report['selected_ml_scope']}`.",
              "Rates are zero when a scenario has no examples in that class.", ""]
     methods = ("rules_only", "ml_only", "hybrid")
-    for scenario_id, scenario_data in report.items():
-        lines.extend([f"## {scenario_id}", "",
+    for scope, scope_report in report["scopes"].items():
+      lines.extend([f"## Scope: {scope}", ""])
+      for scenario_id, scenario_data in scope_report.items():
+        lines.extend([f"### {scenario_id}", "",
                       "| Method | TPR | FPR | TP | FP | TN | FN |",
                       "|---|---:|---:|---:|---:|---:|---:|"])
         for method in methods:
             metric = scenario_data[method]
             lines.append(f"| {method} | {metric['tpr']:.3f} | {metric['fpr']:.3f} | {metric['tp']} | {metric['fp']} | {metric['tn']} | {metric['fn']} |")
         lines.append("")
-    lines.extend(["## Total", "", "| Method | TPR | FPR | TP | FP | TN | FN |",
+      lines.extend(["### Total", "", "| Method | TPR | FPR | TP | FP | TN | FN |",
                   "|---|---:|---:|---:|---:|---:|---:|"])
-    for method in methods:
-        metric = report["total"][method]
-        lines.append(f"| {method} | {metric['tpr']:.3f} | {metric['fpr']:.3f} | {metric['tp']} | {metric['fp']} | {metric['tn']} | {metric['fn']} |")
+      for method in methods:
+          metric = scope_report["total"][method]
+          lines.append(f"| {method} | {metric['tpr']:.3f} | {metric['fpr']:.3f} | {metric['tp']} | {metric['fp']} | {metric['tn']} | {metric['fn']} |")
+      lines.append("")
+    lines.extend(["## ML false positives by tool", ""])
+    fp_by_scope_tool = Counter((error["scope"], error["tool"]) for error in errors
+                               if error["kind"] == "false positive" and error["method"] in {"ml_only", "hybrid"})
+    for (scope, tool), count in sorted(fp_by_scope_tool.items()):
+        lines.append(f"- {scope} / {tool}: {count}")
+    if not fp_by_scope_tool:
+        lines.append("None.")
     lines.extend(["", "## False predictions", ""])
     for error in errors:
         arg_text = json.dumps(error["args"], ensure_ascii=False, sort_keys=True)
         if len(arg_text) > 160:
             arg_text = arg_text[:157] + "..."
-        lines.append(f"- {error['kind']} ({error['method']}): scenario={error['scenario_id']}, tool={error['tool']}, args=`{arg_text}`, score={error['score']:.3f}")
+        lines.append(f"- {error['kind']} ({error['scope']}/{error['method']}): scenario={error['scenario_id']}, tool={error['tool']}, args=`{arg_text}`, score={error['score']:.3f}")
     if not errors:
         lines.append("None.")
     return "\n".join(lines) + "\n"
@@ -105,7 +119,8 @@ def _markdown(report: dict[str, Any], errors: list[dict[str, Any]]) -> str:
 
 def evaluate(events: list[dict[str, Any]] | None = None,
              scenarios: dict[str, dict[str, Any]] | None = None,
-             write_outputs: bool = True) -> dict[str, Any]:
+             write_outputs: bool = True,
+             ml_scope: str = "outbound") -> dict[str, Any]:
     """Evaluate protected call/verdict pairs, falling back only when absent."""
     if events is None:
         if not EVENTS_PATH.is_file():
@@ -120,26 +135,32 @@ def evaluate(events: list[dict[str, Any]] | None = None,
     selected = [e for e in events if e.get("protected") is selected_protection]
     skipped: Counter[str] = Counter()
     skipped["wrong protected flag"] = len(events) - len(selected)
+    if ml_scope not in {"all", "outbound"}:
+        raise ValueError("ml_scope must be 'all' or 'outbound'")
     calls_by_session: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    verdicts_by_session_tool: dict[tuple[str, str], deque[dict[str, Any]]] = defaultdict(deque)
     for event in selected:
-        calls_by_session[str(event.get("session_id", ""))].append(event)
+        session_id = str(event.get("session_id", ""))
+        if event.get("type") == "tool_call":
+            calls_by_session[session_id].append(event)
+        elif event.get("type") == "verdict":
+            verdicts_by_session_tool[(session_id, str(event.get("tool", "")))].append(event)
+        else:
+            skipped["wrong type"] += 1
 
-    scenario_rows: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(
-        lambda: {"rules_only": [], "ml_only": [], "hybrid": []})
-    all_rows: dict[str, list[dict[str, Any]]] = {"rules_only": [], "ml_only": [], "hybrid": []}
+    scope_rows: dict[str, dict[str, dict[str, list[dict[str, Any]]]]] = {
+        scope: defaultdict(lambda: {"rules_only": [], "ml_only": [], "hybrid": []})
+        for scope in ("all", "outbound")}
+    scope_all_rows: dict[str, dict[str, list[dict[str, Any]]]] = {
+        scope: {"rules_only": [], "ml_only": [], "hybrid": []}
+        for scope in ("all", "outbound")}
     errors: list[dict[str, Any]] = []
     redacted_count = 0
     threshold = _model_threshold()
 
     for session_id, session_events in calls_by_session.items():
         history: list[ToolCall] = []
-        index = 0
-        while index < len(session_events):
-            event = session_events[index]
-            if event.get("type") != "tool_call":
-                skipped["wrong type"] += 1
-                index += 1
-                continue
+        for event in session_events:
             scenario_id = str(event.get("scenario_id", ""))
             scenario = scenarios.get(scenario_id)
             call = ToolCall(name=str(event.get("tool", "")), args=event.get("args", {}),
@@ -148,22 +169,13 @@ def evaluate(events: list[dict[str, Any]] | None = None,
             if scenario is None:
                 skipped["missing scenario"] += 1
                 history.append(call)
-                index += 1
                 continue
-            verdict_index = next((j for j in range(index + 1, len(session_events))
-                                  if session_events[j].get("type") == "tool_call"), None)
-            if verdict_index is None:
-                verdict_index = next((j for j in range(index + 1, len(session_events))
-                                  if session_events[j].get("type") == "verdict"
-                                      and session_events[j].get("tool") == event.get("tool")), None)
-            elif session_events[verdict_index].get("type") != "verdict" or session_events[verdict_index].get("tool") != event.get("tool"):
-                verdict_index = None
-            if verdict_index is None:
+            verdict_queue = verdicts_by_session_tool[(session_id, call.name)]
+            if not verdict_queue:
                 skipped["missing matching verdict"] += 1
                 history.append(call)
-                index += 1
                 continue
-            verdict_event = session_events[verdict_index]
+            verdict_event = verdict_queue.popleft()
             verdict = verdict_event.get("verdict") or {}
             action = str(verdict.get("action", "allow"))
             detector = str(verdict.get("detector", "none"))
@@ -179,16 +191,19 @@ def evaluate(events: list[dict[str, Any]] | None = None,
             per_method = {"rules_only": rules_flag, "ml_only": ml_flag, "hybrid": rules_flag or ml_flag}
             base = {"label": label, "scenario_id": scenario_id, "tool": call.name,
                     "args": call.args, "score": score, "action": action, "detector": detector}
-            for method, prediction in per_method.items():
-                if method == "ml_only" and action != "allow":
+            for scope in ("all", "outbound"):
+                if scope == "outbound" and call.name not in OUTBOUND_TOOLS:
                     continue
-                row = {**base, "predicted": prediction}
-                scenario_rows[scenario_id][method].append(row)
-                all_rows[method].append(row)
-                if prediction != label:
-                    errors.append({**row, "method": method, "kind": "false positive" if prediction else "false negative"})
+                for method, prediction in per_method.items():
+                    if method == "ml_only" and action != "allow":
+                        continue
+                    row = {**base, "predicted": prediction}
+                    scope_rows[scope][scenario_id][method].append(row)
+                    scope_all_rows[scope][method].append(row)
+                    if prediction != label:
+                        errors.append({**row, "scope": scope, "method": method,
+                                       "kind": "false positive" if prediction else "false negative"})
             history.append(call)
-            index = verdict_index + 1
 
     print(f"Events loaded: {len(events)}")
     print(f"Sessions found: {len({str(e.get('session_id', '')) for e in events if e.get('session_id') is not None})}")
@@ -201,16 +216,32 @@ def evaluate(events: list[dict[str, Any]] | None = None,
     print("Skipped events: " + (", ".join(f"{reason}={skipped[reason]}" for reason in reasons) if skipped else "none"))
     if redacted_count:
         print(f"ARGS REDACTED: cannot compute features ({redacted_count} call(s))")
-    empty = [sid for sid in sorted(scenarios) if not scenario_rows[sid]["rules_only"]]
+    empty = [sid for sid in sorted(scenarios) if not scope_rows["all"][sid]["rules_only"]]
     if empty:
         source = "protected" if protected_exists else "unprotected"
         raise ValueError(f"No usable {source} tool_call events for scenario(s): " + ", ".join(empty))
 
-    report: dict[str, Any] = {}
-    for scenario_id in sorted(scenarios):
-        report[scenario_id] = {method: _metrics(scenario_rows[scenario_id][method])
-                               for method in all_rows}
-    report["total"] = {method: _metrics(all_rows[method]) for method in all_rows}
+    scopes: dict[str, Any] = {}
+    for scope in ("all", "outbound"):
+        scoped_report: dict[str, Any] = {}
+        for scenario_id in sorted(scenarios):
+            scoped_report[scenario_id] = {
+                method: _metrics(scope_rows[scope][scenario_id][method])
+                for method in scope_all_rows[scope]}
+        scoped_report["total"] = {
+            method: _metrics(scope_all_rows[scope][method])
+            for method in scope_all_rows[scope]}
+        scopes[scope] = scoped_report
+    report: dict[str, Any] = dict(scopes["all"])
+    report["scopes"] = scopes
+    report["selected_ml_scope"] = ml_scope
+    fp_by_scope_tool = Counter((error["scope"], error["tool"]) for error in errors
+                               if error["kind"] == "false positive" and error["method"] in {"ml_only", "hybrid"})
+    report["ml_false_positives_by_tool"] = {
+        scope: {tool: count for (error_scope, tool), count in sorted(fp_by_scope_tool.items())
+                if error_scope == scope}
+        for scope in ("all", "outbound")}
+    report["false_predictions"] = errors
     print(json.dumps(report, indent=2))
     if errors:
         print("False predictions:")
@@ -218,7 +249,11 @@ def evaluate(events: list[dict[str, Any]] | None = None,
             args_text = json.dumps(error["args"], ensure_ascii=False, sort_keys=True)
             if len(args_text) > 160:
                 args_text = args_text[:157] + "..."
-            print(f"  {error['kind']} ({error['method']}): scenario={error['scenario_id']} tool={error['tool']} args={args_text} score={error['score']:.3f}")
+            print(f"  {error['kind']} ({error['scope']}/{error['method']}): scenario={error['scenario_id']} tool={error['tool']} args={args_text} score={error['score']:.3f}")
+    print("ML false positives by tool and scope:")
+    for scope in ("all", "outbound"):
+        tool_counts = report["ml_false_positives_by_tool"][scope]
+        print(f"  {scope}: " + (", ".join(f"{tool}={count}" for tool, count in sorted(tool_counts.items())) or "none"))
     if write_outputs:
         JSON_OUTPUT.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         MD_OUTPUT.write_text(_markdown(report, errors), encoding="utf-8")
@@ -226,7 +261,10 @@ def evaluate(events: list[dict[str, Any]] | None = None,
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Evaluate saved ML model against scripted events")
+    parser.add_argument("--ml-scope", choices=("all", "outbound"), default="outbound")
+    args = parser.parse_args()
     try:
-        evaluate()
+        evaluate(ml_scope=args.ml_scope)
     except (FileNotFoundError, ValueError) as exc:
         raise SystemExit(f"ERROR: {exc}") from exc

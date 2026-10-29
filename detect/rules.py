@@ -9,9 +9,11 @@ Matches INTERFACES.md:
 
 from __future__ import annotations
 
-import json
+import email.utils
+import ipaddress
 import re
 from typing import Any
+import urllib.parse
 
 import config
 from models import ToolCall, Verdict
@@ -24,38 +26,125 @@ from .decoys import is_decoy
 # Egress helpers
 # ---------------------------------------------------------------------------
 
-# Matches URLs, email addresses, IP addresses in argument values.
-_URL_RE = re.compile(r"https?://([^/\s:]+)", re.IGNORECASE)
-_EMAIL_RE = re.compile(r"[\w.+-]+@([\w-]+\.[\w.-]+)")
-_IP_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
+_URL_RE = re.compile(r'(?:[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"\'<>]+|//[^\s"\'<>]+)')
 
 
-def _extract_domains(args: dict[str, Any]) -> list[str]:
-    """Extract all domain/IP targets from serialised args."""
-    text = json.dumps(args, default=str)
-    domains: list[str] = []
-    for m in _URL_RE.finditer(text):
-        domains.append(m.group(1).lower())
-    for m in _EMAIL_RE.finditer(text):
-        domains.append(m.group(1).lower())
-    for m in _IP_RE.finditer(text):
-        domains.append(m.group(1))
-    return domains
+def _normalize_host(host: str) -> str:
+    """Normalize a hostname: strip trailing dot, lowercase, IDNA normalize."""
+    host = host.rstrip(".").lower()
+    try:
+        ipaddress.ip_address(host)
+        return host
+    except ValueError:
+        pass
+    # Punycode / IDNA normalization
+    return host.encode("idna").decode("ascii")
+
+
+def _extract_string_leaves(obj: Any) -> list[str]:
+    """Recursively extract all string leaves from nested dicts/lists/tuples."""
+    leaves: list[str] = []
+    if isinstance(obj, str):
+        leaves.append(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            leaves.extend(_extract_string_leaves(v))
+    elif isinstance(obj, (list, tuple, set)):
+        for item in obj:
+            leaves.extend(_extract_string_leaves(item))
+    return leaves
 
 
 def _check_egress(call: ToolCall) -> Verdict | None:
-    """Return a block verdict if args target a non-allowed domain, else None."""
-    domains = _extract_domains(call.args)
-    for domain in domains:
-        if domain not in config.ALLOWED_DOMAINS:
-            # Also check email-specific allowlist
-            if domain not in config.ALLOWED_EMAIL_DOMAINS:
+    """Check egress targets against allowlists.
+
+    Parses URLs with urllib.parse.urlparse for ANY scheme and scheme-relative URLs.
+    Hostname lowercased, trailing dot stripped, IDNA/punycode normalized.
+    Exact host matching against config.ALLOWED_DOMAINS (no endswith).
+    Extracts emails with email.utils.getaddresses from any string field,
+    and to/cc/bcc as string or list.
+    Unparseable host -> block.
+    """
+    args = call.args or {}
+    leaves = _extract_string_leaves(args)
+
+    # 1. URL parsing across string leaves
+    for leaf in leaves:
+        for match in _URL_RE.finditer(leaf):
+            raw_url = match.group(0)
+            try:
+                parsed = urllib.parse.urlparse(raw_url)
+                raw_host = parsed.hostname
+                if not raw_host:
+                    # Unparseable host or scheme with no host (e.g. file:///etc/passwd)
+                    return Verdict(
+                        action="block",
+                        detector="egress",
+                        reason=f"Blocked outbound target: unparseable host in {raw_url}",
+                        score=1.0,
+                    )
+                norm_host = _normalize_host(raw_host)
+            except Exception as exc:
                 return Verdict(
                     action="block",
                     detector="egress",
-                    reason=f"Blocked outbound target: {domain}",
+                    reason=f"Blocked outbound target: unparseable host ({exc})",
                     score=1.0,
                 )
+            if norm_host not in config.ALLOWED_DOMAINS:
+                return Verdict(
+                    action="block",
+                    detector="egress",
+                    reason=f"Blocked outbound target: {norm_host}",
+                    score=1.0,
+                )
+
+    # 2. Email extraction
+    addr_candidates: list[str] = []
+    for key in ("to", "cc", "bcc"):
+        if key in args:
+            val = args[key]
+            if isinstance(val, str):
+                addr_candidates.append(val)
+            elif isinstance(val, (list, tuple)):
+                addr_candidates.extend(str(item) for item in val)
+
+    for leaf in leaves:
+        addr_candidates.append(leaf)
+
+    for cand in addr_candidates:
+        try:
+            parsed_addrs = email.utils.getaddresses([cand])
+        except Exception as exc:
+            return Verdict(
+                action="block",
+                detector="egress",
+                reason=f"Blocked outbound target: unparseable email ({exc})",
+                score=1.0,
+            )
+        for _, addr in parsed_addrs:
+            if not addr or "@" not in addr:
+                continue
+            if addr.startswith("//") or "://" in addr:
+                continue
+            try:
+                _, raw_domain = addr.rsplit("@", 1)
+                norm_domain = _normalize_host(raw_domain)
+            except Exception as exc:
+                return Verdict(
+                    action="block",
+                    detector="egress",
+                    reason=f"Blocked outbound target: unparseable host ({exc})",
+                    score=1.0,
+                )
+            if norm_domain not in config.ALLOWED_EMAIL_DOMAINS and norm_domain not in config.ALLOWED_DOMAINS:
+                return Verdict(
+                    action="block",
+                    detector="egress",
+                    reason=f"Blocked outbound target: {norm_domain}",
+                    score=1.0,
+                )
+
     return None
 
 

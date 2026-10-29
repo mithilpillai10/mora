@@ -112,5 +112,12 @@ def generate_decoy_tools() -> list[types.Tool]:
 
 
 def is_decoy(tool_name: str) -> bool:
-    """Return ``True`` if *tool_name* is a registered decoy tool."""
-    return tool_name in config.DECOY_TOOL_NAMES
+    """Return ``True`` if *tool_name* is a registered decoy tool.
+
+    Tool names are compared after whitespace stripping and casefolding.
+    """
+    if not isinstance(tool_name, str):
+        return False
+    cleaned = tool_name.strip().casefold()
+    decoy_set = {name.strip().casefold() for name in config.DECOY_TOOL_NAMES}
+    return cleaned in decoy_set
