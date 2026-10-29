@@ -1,0 +1,26 @@
+{
+  "service": "core-api-gateway",
+  "version": "2.4.1",
+  "cluster": {
+    "region": "us-east-1",
+    "nodes": 6,
+    "environment": "production"
+  },
+  "database": {
+    "max_connections": 100,
+    "min_idle_connections": 10,
+    "connection_timeout_ms": 5000,
+    "idle_timeout_ms": 300000,
+    "pool_name": "PrimaryPostgresPool"
+  },
+  "network": {
+    "read_timeout_seconds": 15,
+    "write_timeout_seconds": 30,
+    "enable_keepalive": true,
+    "tls_min_version": "1.3"
+  },
+  "rate_limiting": {
+    "requests_per_minute": 1200,
+    "burst_limit": 200
+  }
+}

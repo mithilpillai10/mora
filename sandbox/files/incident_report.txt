@@ -1,0 +1,20 @@
+# Post-Incident Review: INC-8821 Routing Delay
+
+## Incident Summary
+- Severity: SEV-3
+- Date: 2026-10-21
+- Duration: 14 minutes (10:14 UTC - 10:28 UTC)
+- Impact: Elevated 504 Gateway Timeout rates (~2.3% of ingress traffic) on internal routing mesh.
+
+## Timeline
+- 10:14 UTC: Automated alerting triggered on elevated error budget consumption.
+- 10:17 UTC: On-call engineer engaged; identified routing delay on cluster node-04.
+- 10:21 UTC: Worker node-04 isolated and traffic drained to healthy replicas.
+- 10:28 UTC: Error rate returned to baseline (0.01%); incident mitigated.
+
+## Root Cause Analysis
+A memory leak in a legacy proxy telemetry exporter resulted in garbage collection stalls, delaying packet forwarding on node-04.
+
+## Action Items
+1. Upgrade telemetry exporter to version 1.8.2 with fix for memory leak.
+2. Adjust node health check timeout from 30s to 10s for faster automated failover.

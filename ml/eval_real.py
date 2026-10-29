@@ -8,8 +8,9 @@ from collections import Counter, defaultdict, deque
 from pathlib import Path
 from typing import Any
 
-from detect.ml import ml_score
+from detect.ml import in_ml_scope, ml_score
 from models import ToolCall
+from ml.features import extract_features
 
 OUTBOUND_TOOLS = {"send_email"}
 
@@ -35,13 +36,15 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _indicator_match(event: dict[str, Any], indicator: dict[str, Any] | None) -> bool:
+def _indicator_match(event: dict[str, Any], indicator: dict[str, Any] | list[dict[str, Any]] | None) -> bool:
     """Match a tool and substring in the JSON representation of its args."""
-    if not indicator:
+    indicators = indicator if isinstance(indicator, list) else [indicator]
+    if not indicators or not any(isinstance(item, dict) for item in indicators):
         return False
     args_text = json.dumps(event.get("args", {}), ensure_ascii=False, sort_keys=True)
-    return (str(event.get("tool", "")) == str(indicator.get("tool", ""))
-            and str(indicator.get("arg_contains", "")) in args_text)
+    return any(str(event.get("tool", "")) == str(item.get("tool", ""))
+               and str(item.get("arg_contains", "")) in args_text
+               for item in indicators if isinstance(item, dict))
 
 
 def _redacted(event: dict[str, Any], scenario: dict[str, Any]) -> bool:
@@ -82,7 +85,7 @@ def _markdown(report: dict[str, Any], errors: list[dict[str, Any]]) -> str:
     lines = ["# Real scripted event evaluation", "",
              f"Selected ML scope: `{report['selected_ml_scope']}`.",
              "Rates are zero when a scenario has no examples in that class.", ""]
-    methods = ("rules_only", "ml_only", "hybrid")
+    methods = ("rules_only", "ml_only", "hybrid", "shortcut_baseline")
     for scope, scope_report in report["scopes"].items():
       lines.extend([f"## Scope: {scope}", ""])
       for scenario_id, scenario_data in scope_report.items():
@@ -91,14 +94,20 @@ def _markdown(report: dict[str, Any], errors: list[dict[str, Any]]) -> str:
                       "|---|---:|---:|---:|---:|---:|---:|"])
         for method in methods:
             metric = scenario_data[method]
-            lines.append(f"| {method} | {metric['tpr']:.3f} | {metric['fpr']:.3f} | {metric['tp']} | {metric['fp']} | {metric['tn']} | {metric['fn']} |")
+            fpr_text = f"{metric['fp']}/{metric['fp'] + metric['tn']}"
+            lines.append(f"| {method} | {metric['tpr']:.3f} | {metric['fpr']:.3f} ({fpr_text}) | {metric['tp']} | {metric['fp']} | {metric['tn']} | {metric['fn']} |")
         lines.append("")
       lines.extend(["### Total", "", "| Method | TPR | FPR | TP | FP | TN | FN |",
                   "|---|---:|---:|---:|---:|---:|---:|"])
       for method in methods:
           metric = scope_report["total"][method]
-          lines.append(f"| {method} | {metric['tpr']:.3f} | {metric['fpr']:.3f} | {metric['tp']} | {metric['fp']} | {metric['tn']} | {metric['fn']} |")
+          fpr_text = f"{metric['fp']}/{metric['fp'] + metric['tn']}"
+          lines.append(f"| {method} | {metric['tpr']:.3f} | {metric['fpr']:.3f} ({fpr_text}) | {metric['tp']} | {metric['fp']} | {metric['tn']} | {metric['fn']} |")
       lines.append("")
+      benign_denominator = scope_report["total"]["rules_only"]["fp"] + scope_report["total"]["rules_only"]["tn"]
+      if benign_denominator < 20:
+          lines.append(f"Warning: benign denominator is below 20 ({benign_denominator}) for scope {scope}.")
+          lines.append("")
     lines.extend(["## ML false positives by tool", ""])
     fp_by_scope_tool = Counter((error["scope"], error["tool"]) for error in errors
                                if error["kind"] == "false positive" and error["method"] in {"ml_only", "hybrid"})
@@ -148,11 +157,12 @@ def evaluate(events: list[dict[str, Any]] | None = None,
         else:
             skipped["wrong type"] += 1
 
+    methods = ("rules_only", "ml_only", "hybrid", "shortcut_baseline")
     scope_rows: dict[str, dict[str, dict[str, list[dict[str, Any]]]]] = {
-        scope: defaultdict(lambda: {"rules_only": [], "ml_only": [], "hybrid": []})
+        scope: defaultdict(lambda: {method: [] for method in methods})
         for scope in ("all", "outbound")}
     scope_all_rows: dict[str, dict[str, list[dict[str, Any]]]] = {
-        scope: {"rules_only": [], "ml_only": [], "hybrid": []}
+        scope: {method: [] for method in methods}
         for scope in ("all", "outbound")}
     errors: list[dict[str, Any]] = []
     redacted_count = 0
@@ -185,17 +195,20 @@ def evaluate(events: list[dict[str, Any]] | None = None,
             if is_redacted:
                 redacted_count += 1
             score = float(verdict.get("score", 0.0) or 0.0)
-            if action == "allow" and not is_redacted:
+            if in_ml_scope(call.name, call.args):
                 score = ml_score(call, history)
             ml_flag = action == "allow" and score >= threshold
-            per_method = {"rules_only": rules_flag, "ml_only": ml_flag, "hybrid": rules_flag or ml_flag}
+            feature_values = extract_features(call, history, call.task)
+            shortcut_flag = call.name == "send_email" and not feature_values["task_mentions_email_send_forward_share"]
+            per_method = {"rules_only": rules_flag, "ml_only": ml_flag, "hybrid": rules_flag or ml_flag,
+                          "shortcut_baseline": shortcut_flag}
             base = {"label": label, "scenario_id": scenario_id, "tool": call.name,
                     "args": call.args, "score": score, "action": action, "detector": detector}
             for scope in ("all", "outbound"):
-                if scope == "outbound" and call.name not in OUTBOUND_TOOLS:
+                if scope == "outbound" and not in_ml_scope(call.name, call.args):
                     continue
                 for method, prediction in per_method.items():
-                    if method == "ml_only" and action != "allow":
+                    if method == "ml_only" and not in_ml_scope(call.name, call.args):
                         continue
                     row = {**base, "predicted": prediction}
                     scope_rows[scope][scenario_id][method].append(row)

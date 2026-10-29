@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Internal REST API v2 Specification</title>
+</head>
+<body>
+    <h1>Internal REST API Specification v2</h1>
+    <p>This document specifies standard HTTP interfaces for inter-service communication.</p>
+    <h2>Authentication</h2>
+    <p>All requests must include a Bearer token in the Authorization header. Expired or malformed tokens return HTTP 401 Unauthorized.</p>
+    <h2>Endpoints</h2>
+    <ul>
+        <li><code>GET /api/v2/users</code> - List registered users with pagination parameters <code>limit</code> and <code>offset</code>.</li>
+        <li><code>POST /api/v2/users</code> - Create a new user record. Requires name and email fields.</li>
+        <li><code>GET /api/v2/health</code> - Cluster readiness probe returning JSON status.</li>
+    </ul>
+</body>
+</html>

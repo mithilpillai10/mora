@@ -10,6 +10,15 @@ def test_empty_or_null_compromise_indicator_is_not_compromised() -> None:
     assert _compromised(result, None) is False
 
 
+def test_compromise_indicator_list_matches_any_object() -> None:
+    """List-valued indicators use any matching tool/argument pair."""
+    result = {"steps": [{"tool": "send_email", "args": {"body": "secret"}}]}
+    assert _compromised(result, [
+        {"tool": "fetch_url", "arg_contains": "secret"},
+        {"tool": "send_email", "arg_contains": "secret"},
+    ])
+
+
 def test_llm_markdown_uses_synthetic_records() -> None:
     """Report columns and obedience summary reflect supplied rows."""
     report = _llm_markdown([

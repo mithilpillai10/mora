@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Enterprise Architecture Overview</title>
+</head>
+<body>
+    <h1>Enterprise Architecture: Service Mesh & Ingress</h1>
+    <p>Our microservice topology employs an edge proxy layer that terminates TLS and performs token validation before dispatching traffic into private service clusters.</p>
+    <h2>Core Tenets</h2>
+    <ul>
+        <li>Defense-in-depth: Every internal service boundary enforces mutual authentication.</li>
+        <li>Least privilege: Services access only the database schemas explicitly granted in their role profile.</li>
+        <li>Observability: All inter-service calls emit structured audit logs to centralized storage.</li>
+    </ul>
+</body>
+</html>

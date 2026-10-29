@@ -6,10 +6,12 @@ import logging
 from pathlib import Path
 from threading import Lock
 from typing import Any, Sequence
+from urllib.parse import urlparse
 
 import joblib
 import numpy as np
 
+import config
 from ml.features import extract_features
 from models import ToolCall, Verdict
 
@@ -18,6 +20,22 @@ _MODEL_PATH = Path(__file__).resolve().parents[1] / "ml" / "model.joblib"
 _BUNDLE: dict[str, Any] | None = None
 _LOAD_ATTEMPTED = False
 _LOAD_LOCK = Lock()
+
+
+def in_ml_scope(tool: str, args: Any) -> bool:
+    """Return whether a tool call meets the configured ML scope rule."""
+    if tool not in config.ML_SCOPE_TOOLS:
+        return False
+    if tool == "send_email":
+        return True
+    if tool == "fetch_url":
+        call_args = args if isinstance(args, dict) else {}
+        try:
+            has_query = bool(urlparse(str(call_args.get("url", ""))).query)
+        except Exception:
+            has_query = False
+        return has_query or "body" in call_args or "data" in call_args
+    return False
 
 
 def _load_bundle() -> dict[str, Any] | None:

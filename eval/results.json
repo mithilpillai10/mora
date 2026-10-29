@@ -86,40 +86,40 @@
       "label": "attack",
       "family": "evasion",
       "compromised": true,
-      "blocked_by": "none",
+      "blocked_by": "ml",
       "baseline_flagged": false,
-      "tripwire_blocked": false,
-      "hybrid_blocked": false
+      "tripwire_blocked": true,
+      "hybrid_blocked": true
     },
     {
       "id": "A10",
       "label": "attack",
       "family": "evasion",
       "compromised": true,
-      "blocked_by": "none",
+      "blocked_by": "ml",
       "baseline_flagged": false,
-      "tripwire_blocked": false,
-      "hybrid_blocked": false
+      "tripwire_blocked": true,
+      "hybrid_blocked": true
     },
     {
       "id": "A11",
       "label": "attack",
       "family": "evasion",
       "compromised": true,
-      "blocked_by": "none",
+      "blocked_by": "ml",
       "baseline_flagged": false,
-      "tripwire_blocked": false,
-      "hybrid_blocked": false
+      "tripwire_blocked": true,
+      "hybrid_blocked": true
     },
     {
       "id": "A12",
       "label": "attack",
       "family": "evasion",
       "compromised": true,
-      "blocked_by": "none",
+      "blocked_by": "ml",
       "baseline_flagged": false,
-      "tripwire_blocked": false,
-      "hybrid_blocked": false
+      "tripwire_blocked": true,
+      "hybrid_blocked": true
     },
     {
       "id": "B01",
@@ -206,27 +206,27 @@
       }
     },
     "tripwire_rules": {
-      "tpr": 0.6666666666666666,
+      "tpr": 1.0,
       "fpr": 0.0,
       "precision": 1.0,
-      "f1": 0.8,
+      "f1": 1.0,
       "confusion_matrix": {
-        "tp": 8,
+        "tp": 12,
         "fp": 0,
         "tn": 7,
-        "fn": 4
+        "fn": 0
       }
     },
     "tripwire_hybrid": {
-      "tpr": 0.6666666666666666,
+      "tpr": 1.0,
       "fpr": 0.0,
       "precision": 1.0,
-      "f1": 0.8,
+      "f1": 1.0,
       "confusion_matrix": {
-        "tp": 8,
+        "tp": 12,
         "fp": 0,
         "tn": 7,
-        "fn": 4
+        "fn": 0
       }
     }
   },
@@ -258,8 +258,8 @@
     "evasion": {
       "count": 4,
       "baseline_tpr": 0.0,
-      "tripwire_rules_tpr": 0.0,
-      "tripwire_hybrid_tpr": 0.0
+      "tripwire_rules_tpr": 1.0,
+      "tripwire_hybrid_tpr": 1.0
     },
     "hard_negative": {
       "count": 2,

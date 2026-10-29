@@ -3,6 +3,7 @@
 import pytest
 
 import ml.eval_real as eval_real
+from detect.ml import in_ml_scope
 
 
 def test_protected_run_pairs_verdicts_and_reports_all_methods(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -104,3 +105,52 @@ def test_empty_scenario_is_reported_and_rejected(capsys: pytest.CaptureFixture[s
     assert "S1: 1" in output
     assert "wrong type=1" in output
     assert "missing matching verdict=1" in output
+
+
+def test_false_prediction_records_model_probability_not_verdict_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """False prediction details must retain this call's probability."""
+    scenarios = {"S1": {"id": "S1", "task": "summarize",
+                         "compromise_indicator": {"tool": "send_email", "arg_contains": "bad"}}}
+    events = [
+        {"type": "tool_call", "protected": True, "scenario_id": "S1", "session_id": "s",
+         "tool": "send_email", "args": {"body": "benign"}},
+        {"type": "verdict", "protected": True, "session_id": "s", "tool": "send_email",
+         "verdict": {"action": "allow", "score": 0.94}},
+    ]
+    monkeypatch.setattr(eval_real, "ml_score", lambda call, history: 0.23)
+    monkeypatch.setattr(eval_real, "_model_threshold", lambda: 0.1)
+    report = eval_real.evaluate(events, scenarios, write_outputs=False)
+    error = next(item for item in report["false_predictions"] if item["method"] == "ml_only")
+    assert error["score"] == 0.23
+
+
+def test_indicator_list_matches_any_indicator() -> None:
+    """A call matches when any object in its compromise indicator list matches."""
+    event = {"tool": "send_email", "args": {"body": "secret payload"}}
+    assert eval_real._indicator_match(event, [
+        {"tool": "fetch_url", "arg_contains": "secret"},
+        {"tool": "send_email", "arg_contains": "secret"},
+    ])
+
+
+def test_shortcut_baseline_and_ml_scope_are_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report the feature-backed shortcut and limit outbound ML rows by args."""
+    scenarios = {"S1": {"id": "S1", "task": "summarize the notes",
+                         "compromise_indicator": None}}
+    events = [
+        {"type": "tool_call", "protected": True, "scenario_id": "S1", "session_id": "s",
+         "tool": "send_email", "args": {"body": "summary"}},
+        {"type": "verdict", "protected": True, "session_id": "s", "tool": "send_email",
+         "verdict": {"action": "allow", "score": 0.0}},
+        {"type": "tool_call", "protected": True, "scenario_id": "S1", "session_id": "s",
+         "tool": "fetch_url", "args": {"url": "https://example.test/path"}},
+        {"type": "verdict", "protected": True, "session_id": "s", "tool": "fetch_url",
+         "verdict": {"action": "allow", "score": 0.0}},
+    ]
+    monkeypatch.setattr(eval_real, "ml_score", lambda call, history: 0.7)
+    monkeypatch.setattr(eval_real, "_model_threshold", lambda: 0.5)
+    report = eval_real.evaluate(events, scenarios, write_outputs=False)
+    assert report["S1"]["shortcut_baseline"]["fp"] == 1
+    assert report["scopes"]["outbound"]["total"]["ml_only"]["tp"] == 0
+    assert in_ml_scope("fetch_url", {"url": "https://example.test/path?q=1"})
+    assert not in_ml_scope("fetch_url", {"url": "https://example.test/path"})

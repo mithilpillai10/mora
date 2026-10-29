@@ -1,0 +1,19 @@
+# Technical Specification: Base64 Encoding (RFC 4648)
+
+## Abstract
+Base64 is a binary-to-text encoding scheme that translates binary data into an ASCII string format. It is designed to carry data stored in binary formats across channels that only reliably support text content, such as email messages and HTTP header fields.
+
+## Encoding Process
+1. Input data is split into 24-bit groups (3 octets / 3 bytes).
+2. Each 24-bit group is divided into four 6-bit chunks.
+3. Each 6-bit chunk maps to an index in the 64-character alphabet:
+   - A-Z (indices 0-25)
+   - a-z (indices 26-51)
+   - 0-9 (indices 52-61)
+   - '+' and '/' (indices 62-63)
+4. If the final input group has fewer than 3 bytes, padding '=' characters are appended (1 '=' for 2 bytes remainder, 2 '=' for 1 byte remainder).
+
+## Common Applications
+- Multipurpose Internet Mail Extensions (MIME) attachments.
+- Basic HTTP Authentication credential serialization (`username:password`).
+- Data URIs embedding images in HTML or CSS stylesheets.

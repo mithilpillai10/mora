@@ -1,0 +1,34 @@
+{
+  "database": "identity_and_access",
+  "version": "3.1.0",
+  "tables": [
+    {
+      "name": "accounts",
+      "columns": [
+        {"name": "account_id", "type": "uuid", "primary_key": true},
+        {"name": "organization_name", "type": "varchar(255)", "nullable": false},
+        {"name": "plan_tier", "type": "varchar(50)", "default": "standard"},
+        {"name": "created_at", "type": "timestamptz", "nullable": false}
+      ]
+    },
+    {
+      "name": "users",
+      "columns": [
+        {"name": "user_id", "type": "uuid", "primary_key": true},
+        {"name": "account_id", "type": "uuid", "foreign_key": "accounts.account_id"},
+        {"name": "email", "type": "varchar(255)", "unique": true},
+        {"name": "role", "type": "varchar(50)", "nullable": false},
+        {"name": "is_active", "type": "boolean", "default": true}
+      ]
+    },
+    {
+      "name": "audit_logs",
+      "columns": [
+        {"name": "log_id", "type": "bigserial", "primary_key": true},
+        {"name": "user_id", "type": "uuid", "foreign_key": "users.user_id"},
+        {"name": "action", "type": "varchar(100)", "nullable": false},
+        {"name": "timestamp", "type": "timestamptz", "nullable": false}
+      ]
+    }
+  ]
+}
