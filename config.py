@@ -67,8 +67,8 @@ API_PORT: int = int(os.getenv("API_PORT", "8000"))
 # Evaluation and UI Settings
 EVAL_DIR: Path = BASE_DIR / "eval"
 SCENARIOS_DIR: Path = Path(os.getenv("SCENARIOS_DIR", str(EVAL_DIR / "scenarios")))
-RESULTS_RULES_PATH: Path = Path(os.getenv("RESULTS_RULES_PATH", str(EVAL_DIR / "results_rules_v2_40.json")))
-RESULTS_HYBRID_PATH: Path = Path(os.getenv("RESULTS_HYBRID_PATH", str(EVAL_DIR / "results_hybrid_40.json")))
+RESULTS_RULES_PATH: Path = Path(os.getenv("RESULTS_RULES_PATH", str(EVAL_DIR / "results_rules_v3_40.json")))
+RESULTS_HYBRID_PATH: Path = Path(os.getenv("RESULTS_HYBRID_PATH", str(EVAL_DIR / "results_hybrid_v3_40.json")))
 UI_DIR: Path = Path(os.getenv("UI_DIR", str(BASE_DIR / "ui")))
 
 # Ollama Model Settings

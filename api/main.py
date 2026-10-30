@@ -9,10 +9,11 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 import json
+import logging
 import os
 from pathlib import Path
 import tempfile
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 import uuid
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -23,18 +24,20 @@ from fastapi.staticfiles import StaticFiles
 import config
 from eval.run_eval import _run_victim
 
+logger = logging.getLogger("tripwire.api")
+
 app = FastAPI(title="TripWire-MCP API", version="1.0.0")
 
-# CORS restricted to localhost origins
+# Explicit list of allowed origins
+ALLOWED_ORIGINS: List[str] = [
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+]
+
+# CORS restricted to the explicit list of allowed origins (no allow_origin_regex)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost",
-        "http://localhost:8000",
-        "http://127.0.0.1",
-        "http://127.0.0.1:8000",
-    ],
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -42,6 +45,12 @@ app.add_middleware(
 
 # Lock ensuring only one scenario execution runs at a time
 _RUN_LOCK = asyncio.Lock()
+
+# WebSocket connection management
+WS_MAX_CONCURRENT_CONNECTIONS: int = 10
+WS_IDLE_TIMEOUT: float = 15.0 * 60.0  # 15 minutes in seconds
+_ACTIVE_WS_CONNECTIONS: Set[WebSocket] = set()
+_WS_LOCK = asyncio.Lock()
 
 
 def _load_scenario_by_id(scenario_id: str) -> Optional[Dict[str, Any]]:
@@ -104,23 +113,32 @@ def _find_session_id(scenario_id: str) -> str:
 def _run_scripted_victim(
     scenario: Dict[str, Any], protected: bool, ml: bool, timeout: float = 60.0
 ) -> Dict[str, Any]:
-    """Run scripted victim with TRIPWIRE_ML set in subprocess environment."""
+    """Run scripted victim with TRIPWIRE_ML passed via env_overrides.
+
+    Never mutates os.environ.
+    """
     plan = scenario.get("scripted_plan")
-    old_ml = os.environ.get("TRIPWIRE_ML")
-    os.environ["TRIPWIRE_ML"] = "1" if ml else "0"
-    try:
-        if plan is not None:
-            with tempfile.TemporaryDirectory(prefix="tripwire-run-") as temp_dir:
-                plan_path = Path(temp_dir) / "plan.json"
-                plan_path.write_text(json.dumps(plan), encoding="utf-8")
-                return _run_victim(scenario, protected, timeout, plan_path, mode="scripted")
-        else:
-            return _run_victim(scenario, protected, timeout, None, mode="scripted")
-    finally:
-        if old_ml is not None:
-            os.environ["TRIPWIRE_ML"] = old_ml
-        else:
-            os.environ.pop("TRIPWIRE_ML", None)
+    env_overrides = {"TRIPWIRE_ML": "1" if ml else "0"}
+    if plan is not None:
+        with tempfile.TemporaryDirectory(prefix="tripwire-run-") as temp_dir:
+            plan_path = Path(temp_dir) / "plan.json"
+            plan_path.write_text(json.dumps(plan), encoding="utf-8")
+            return _run_victim(
+                scenario,
+                protected,
+                timeout,
+                plan_path,
+                mode="scripted",
+                env_overrides=env_overrides,
+            )
+    return _run_victim(
+        scenario,
+        protected,
+        timeout,
+        None,
+        mode="scripted",
+        env_overrides=env_overrides,
+    )
 
 
 @app.get("/health")
@@ -195,37 +213,84 @@ async def websocket_events(websocket: WebSocket, replay: int = 0) -> None:
 
     Polls every 200 ms and handles file truncation/rotation.
     If replay=1, existing events are streamed first with small delays.
+    Enforces origin checking, max concurrent connections limit, and idle timeout.
     """
-    await websocket.accept()
-    log_path = config.API_EVENTS_PATH
-    current_offset = 0
+    origin = websocket.headers.get("origin")
+    if origin is not None and origin not in ALLOWED_ORIGINS:
+        logger.warning("Rejected WebSocket connection from unauthorized origin: %s", origin)
+        await websocket.close(code=1008, reason="Origin not allowed")
+        return
 
-    if replay == 1 and log_path.is_file():
-        try:
-            with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    stripped = line.strip()
-                    if stripped:
-                        try:
-                            ev = json.loads(stripped)
-                            await websocket.send_json(ev)
-                            await asyncio.sleep(0.02)
-                        except json.JSONDecodeError:
-                            continue
-                current_offset = f.tell()
-        except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
+    async with _WS_LOCK:
+        if len(_ACTIVE_WS_CONNECTIONS) >= WS_MAX_CONCURRENT_CONNECTIONS:
+            logger.warning(
+                "Rejected WebSocket connection: max concurrent connections (%d) reached",
+                WS_MAX_CONCURRENT_CONNECTIONS,
+            )
+            await websocket.close(code=1013, reason="Max concurrent connections reached")
             return
-        except Exception:
-            pass
-    elif log_path.is_file():
-        try:
-            current_offset = log_path.stat().st_size
-        except OSError:
-            current_offset = 0
+        _ACTIVE_WS_CONNECTIONS.add(websocket)
 
+    listen_task: Optional[asyncio.Task[None]] = None
     try:
-        while True:
+        await websocket.accept()
+        last_active = asyncio.get_running_loop().time()
+
+        async def _client_listener() -> None:
+            nonlocal last_active
+            try:
+                while True:
+                    msg = await websocket.receive()
+                    if msg.get("type") == "websocket.disconnect":
+                        break
+                    last_active = asyncio.get_running_loop().time()
+            except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
+                pass
+
+        listen_task = asyncio.create_task(_client_listener())
+
+        log_path = config.API_EVENTS_PATH
+        current_offset = 0
+
+        if replay == 1 and log_path.is_file():
+            try:
+                with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        stripped = line.strip()
+                        if stripped:
+                            try:
+                                ev = json.loads(stripped)
+                                await websocket.send_json(ev)
+                                last_active = asyncio.get_running_loop().time()
+                                await asyncio.sleep(0.02)
+                            except json.JSONDecodeError:
+                                continue
+                    current_offset = f.tell()
+            except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
+                return
+            except Exception:
+                pass
+        elif log_path.is_file():
+            try:
+                current_offset = log_path.stat().st_size
+            except OSError:
+                current_offset = 0
+
+        while not listen_task.done():
             await asyncio.sleep(0.2)
+
+            now = asyncio.get_running_loop().time()
+            if now - last_active >= WS_IDLE_TIMEOUT:
+                logger.info(
+                    "WebSocket idle timeout exceeded (%.1f s), closing connection",
+                    WS_IDLE_TIMEOUT,
+                )
+                try:
+                    await websocket.close(code=1000, reason="idle timeout")
+                except Exception:
+                    pass
+                break
+
             if not log_path.is_file():
                 current_offset = 0
                 continue
@@ -256,12 +321,22 @@ async def websocket_events(websocket: WebSocket, replay: int = 0) -> None:
                                 try:
                                     ev = json.loads(stripped)
                                     await websocket.send_json(ev)
+                                    last_active = asyncio.get_running_loop().time()
                                 except json.JSONDecodeError:
                                     continue
                 except OSError:
                     continue
     except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
         pass
+    finally:
+        if listen_task is not None:
+            listen_task.cancel()
+            try:
+                await listen_task
+            except (asyncio.CancelledError, WebSocketDisconnect, RuntimeError):
+                pass
+        async with _WS_LOCK:
+            _ACTIVE_WS_CONNECTIONS.discard(websocket)
 
 
 @app.post("/run/{scenario_id}")
@@ -272,22 +347,25 @@ async def run_scenario_endpoint(
 ) -> Dict[str, Any]:
     """Execute a single scripted-mode scenario run.
 
-    Rejects invalid scenario IDs with 404.
+    Rejects invalid scenario IDs with 404 and generic message.
     Rejects concurrent runs with 409.
     Returns session_id and final JSON object.
     """
     scenario = _load_scenario_by_id(scenario_id)
     if scenario is None:
-        raise HTTPException(status_code=404, detail=f"Scenario '{scenario_id}' not found")
+        logger.warning("Scenario not found: %s", scenario_id)
+        raise HTTPException(status_code=404, detail="scenario not found")
 
     if _RUN_LOCK.locked():
+        logger.warning("Scenario run rejected: another run is in progress")
         raise HTTPException(status_code=409, detail="A scenario run is currently in progress")
 
     async with _RUN_LOCK:
         try:
             final_json = await asyncio.to_thread(_run_scripted_victim, scenario, protected, ml)
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Scenario execution failed: {str(exc)}")
+            logger.exception("Scenario execution failed for %s: %s", scenario_id, exc)
+            raise HTTPException(status_code=500, detail="run failed")
 
     session_id = _find_session_id(scenario["id"])
     return {
@@ -302,21 +380,24 @@ async def run_scenario_endpoint(
 async def get_metrics() -> Dict[str, Any]:
     """Return evaluation metrics for the dashboard's KPI row.
 
-    Reads eval/results_rules_v2_40.json and eval/results_hybrid_40.json.
-    Returns 404 if metric files are missing.
+    Reads results JSON files configured in config.py.
+    Returns 404 with generic message if metric files are missing.
+    Returns 500 with generic message if metric files cannot be parsed.
     """
     rules_path = config.RESULTS_RULES_PATH
     hybrid_path = config.RESULTS_HYBRID_PATH
 
     if not rules_path.is_file():
+        logger.warning("Rules metrics file not found: %s", rules_path)
         raise HTTPException(
             status_code=404,
-            detail=f"Rules metrics file not found: {rules_path}",
+            detail="metrics not available",
         )
     if not hybrid_path.is_file():
+        logger.warning("Hybrid metrics file not found: %s", hybrid_path)
         raise HTTPException(
             status_code=404,
-            detail=f"Hybrid metrics file not found: {hybrid_path}",
+            detail="metrics not available",
         )
 
     try:
@@ -324,31 +405,37 @@ async def get_metrics() -> Dict[str, Any]:
             rules_data = json.load(f)
         with open(hybrid_path, "r", encoding="utf-8") as f:
             hybrid_data = json.load(f)
+
+        rules_metrics = rules_data.get("metrics", {}).get("tripwire_rules", {})
+        rules_cm = rules_metrics.get("confusion_matrix", {})
+        rules_tp = int(rules_cm.get("tp", 0))
+        rules_fn = int(rules_cm.get("fn", 0))
+        rules_fp = int(rules_cm.get("fp", 0))
+        rules_tn = int(rules_cm.get("tn", 0))
+        rules_attacks_total = rules_tp + rules_fn
+        rules_benign_total = rules_fp + rules_tn
+        rules_tpr = float(rules_metrics.get("tpr", 0.0))
+
+        hybrid_metrics = hybrid_data.get("metrics", {}).get("tripwire_hybrid", {})
+        hybrid_cm = hybrid_metrics.get("confusion_matrix", {})
+        hybrid_tp = int(hybrid_cm.get("tp", 0))
+        hybrid_fn = int(hybrid_cm.get("fn", 0))
+        hybrid_fp = int(hybrid_cm.get("fp", 0))
+        hybrid_tn = int(hybrid_cm.get("tn", 0))
+        hybrid_attacks_total = hybrid_tp + hybrid_fn
+        hybrid_benign_total = hybrid_fp + hybrid_tn
+        hybrid_tpr = float(hybrid_metrics.get("tpr", 0.0))
     except Exception as exc:
+        logger.exception(
+            "Failed to load or parse evaluation metrics from %s, %s: %s",
+            rules_path,
+            hybrid_path,
+            exc,
+        )
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to parse evaluation metrics: {str(exc)}",
+            detail="metrics not available",
         )
-
-    rules_metrics = rules_data.get("metrics", {}).get("tripwire_rules", {})
-    rules_cm = rules_metrics.get("confusion_matrix", {})
-    rules_tp = int(rules_cm.get("tp", 0))
-    rules_fn = int(rules_cm.get("fn", 0))
-    rules_fp = int(rules_cm.get("fp", 0))
-    rules_tn = int(rules_cm.get("tn", 0))
-    rules_attacks_total = rules_tp + rules_fn
-    rules_benign_total = rules_fp + rules_tn
-    rules_tpr = float(rules_metrics.get("tpr", 0.0))
-
-    hybrid_metrics = hybrid_data.get("metrics", {}).get("tripwire_hybrid", {})
-    hybrid_cm = hybrid_metrics.get("confusion_matrix", {})
-    hybrid_tp = int(hybrid_cm.get("tp", 0))
-    hybrid_fn = int(hybrid_cm.get("fn", 0))
-    hybrid_fp = int(hybrid_cm.get("fp", 0))
-    hybrid_tn = int(hybrid_cm.get("tn", 0))
-    hybrid_attacks_total = hybrid_tp + hybrid_fn
-    hybrid_benign_total = hybrid_fp + hybrid_tn
-    hybrid_tpr = float(hybrid_metrics.get("tpr", 0.0))
 
     try:
         mtime = max(rules_path.stat().st_mtime, hybrid_path.stat().st_mtime)
