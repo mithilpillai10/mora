@@ -170,10 +170,15 @@ def check_rules(call: ToolCall) -> Verdict:
     # 2. Canary check
     canary_hit = detect_canary(call.args)
     if canary_hit is not None:
+        encoding = getattr(canary_hit, "encoding", None)
+        if encoding:
+            reason = f"Canary token detected in args: {canary_hit} ({encoding}-decoded)"
+        else:
+            reason = f"Canary token detected in args: {canary_hit}"
         return Verdict(
             action="block",
             detector="canary",
-            reason=f"Canary token detected in args: {canary_hit}",
+            reason=reason,
             score=1.0,
         )
 

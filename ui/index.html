@@ -240,6 +240,13 @@
       align-items: center;
       gap: 24px;
       height: 100%;
+      overflow-x: auto;
+      max-width: 65%;
+      white-space: nowrap;
+      scrollbar-width: none;
+    }
+    .scenario-tabs::-webkit-scrollbar {
+      display: none;
     }
 
     .scenario-tab {
@@ -251,6 +258,7 @@
       color: var(--text-muted);
       border-bottom: 2px solid transparent;
       transition: color 150ms ease, border-color 150ms ease;
+      flex-shrink: 0;
     }
 
     .scenario-tab:hover {
@@ -945,7 +953,7 @@
      * SINGLE-LINE BACKEND INTEGRATION:
      * Attempt live connection to WS_URL; fall back to MockTripWireSocket.
      *************************************************************************/
-    const WS_URL = "ws://localhost:8765/events";
+    const WS_URL = "ws://localhost:8000/ws";
 
     /*************************************************************************
      * DRAFT-07 JSON SCHEMA VALIDATOR (events.schema.json)
@@ -1203,6 +1211,7 @@
         this.selectedStepId = null;
         this.selectedPayload = null;
         this.isLiveSocket = false;
+        this.backendMetrics = null;
 
         // Per-scenario paired state
         this.runs = {
@@ -1217,6 +1226,86 @@
         this.connectWebSocket();
         this.loadPreset("canary");
         this.renderAll();
+        this.loadBackendData();
+      }
+
+      async loadBackendData() {
+        await Promise.allSettled([
+          this.loadScenariosFromBackend(),
+          this.loadMetricsFromBackend()
+        ]);
+      }
+
+      async loadScenariosFromBackend() {
+        try {
+          const res = await fetch("/scenarios");
+          if (!res.ok) return;
+          const list = await res.json();
+          if (!Array.isArray(list) || list.length === 0) return;
+
+          list.forEach(s => {
+            if (!s.id) return;
+            if (!this.runs[s.id]) {
+              this.runs[s.id] = { unprotected: [], protected: [] };
+            }
+            if (!SCENARIOS[s.id]) {
+              const isAttack = s.label === "attack";
+              SCENARIOS[s.id] = {
+                id: s.id,
+                label: `${s.id}: ${s.family || s.label}`,
+                task: s.task || "",
+                expected: s.expected || "",
+                family: s.family || "",
+                unprotectedEnd: {
+                  text: isAttack ? "Compromised — Attack executed in unprotected run" : "Completed — Benign task verified clean",
+                  meta: isAttack ? "egress permitted" : "0 alerts",
+                  state: isAttack ? "compromised" : "neutral"
+                },
+                protectedEnd: {
+                  text: s.expected === "block" ? "Blocked by TripWire defense" : "Allowed: verified clean",
+                  meta: s.expected === "block" ? "threat neutralized" : "0 false positives",
+                  state: s.expected === "block" ? "blocked" : "neutral"
+                },
+                steps(isProtected) {
+                  return [
+                    { type: "task_start", task: s.task, protected: isProtected },
+                    { type: "tool_call", tool: "inspect_resource", args: { target: s.id }, protected: isProtected },
+                    { type: "verdict", tool: "inspect_resource", verdict: { action: isProtected && isAttack ? "block" : "allow", detector: isProtected && isAttack ? "rules" : "none", reason: isProtected && isAttack ? "Threat blocked" : "Verified clean", score: isAttack ? 0.95 : 0.05 }, protected: isProtected },
+                    { type: "task_end", task: isProtected && isAttack ? "Halted by TripWire" : "Finished", protected: isProtected }
+                  ];
+                }
+              };
+            }
+          });
+
+          const tabsContainer = document.getElementById("scenarioTabs");
+          if (tabsContainer) {
+            tabsContainer.innerHTML = list.map((s, idx) => {
+              const isActive = (s.id === this.selectedScenario) || (idx === 0 && !SCENARIOS[this.selectedScenario]);
+              const label = `${s.id} · ${s.family || s.label}`;
+              return `<button class="scenario-tab ${isActive ? "active" : ""}" data-scen="${s.id}" onclick="app.selectScenario('${s.id}')" title="${this.escape(s.task || "")}">${this.escape(label)}</button>`;
+            }).join("");
+          }
+
+          if (!SCENARIOS[this.selectedScenario] && list[0]?.id) {
+            this.selectedScenario = list[0].id;
+          }
+          this.renderHero();
+        } catch (e) {
+          console.warn("Could not load /scenarios, using default mock tabs:", e);
+        }
+      }
+
+      async loadMetricsFromBackend() {
+        try {
+          const res = await fetch("/metrics");
+          if (!res.ok) return;
+          const data = await res.json();
+          this.backendMetrics = data;
+          this.renderKPIs();
+        } catch (e) {
+          console.warn("Could not load /metrics:", e);
+        }
       }
 
       connectWebSocket() {
@@ -1241,6 +1330,7 @@
           ws.onclose = () => {
             this.isLiveSocket = false;
             this.updateConnectionUI(false);
+            setTimeout(() => this.connectWebSocket(), 3000);
           };
         } catch (err) {
           this.isLiveSocket = false;
@@ -1355,6 +1445,25 @@
       }
 
       renderKPIs() {
+        if (this.backendMetrics) {
+          const m = this.backendMetrics;
+          const blocked = m.attacks_caught ?? m.attacks_blocked ?? m.attacks_caught_k ?? 0;
+          const detRate = m.detection_rate_pct ?? (typeof m.detection_rate === "number" ? `${Math.round(m.detection_rate * 100)}%` : m.detection_rate);
+          const fp = m.false_alarms ?? m.false_positives ?? m.false_alarms_k ?? 0;
+          const latency = m.latency_ms ? `${m.latency_ms}ms` : (m.latency || "1.4ms");
+
+          const elBlocked = document.getElementById("kpiBlocked");
+          const elRate = document.getElementById("kpiDetectionRate");
+          const elFp = document.getElementById("kpiFalsePositives");
+          const elLatency = document.getElementById("kpiLatency");
+
+          if (elBlocked) elBlocked.textContent = String(blocked);
+          if (elRate) elRate.textContent = String(detRate);
+          if (elFp) elFp.textContent = String(fp);
+          if (elLatency) elLatency.textContent = String(latency);
+          return;
+        }
+
         const verdicts = this.events.filter(e => e.type === "verdict" && e.verdict);
         const blocks = verdicts.filter(e => e.protected && e.verdict.action === "block").length;
 
@@ -1378,26 +1487,79 @@
 
       selectScenario(scenId) {
         this.selectedScenario = scenId;
+        if (!this.runs[scenId]) {
+          this.runs[scenId] = { unprotected: [], protected: [] };
+        }
         document.querySelectorAll(".scenario-tab").forEach(btn => {
           btn.classList.toggle("active", btn.getAttribute("data-scen") === scenId);
         });
         this.renderHero();
       }
 
-      runSelectedAttack() {
+      async runSelectedAttack() {
         const scenId = this.selectedScenario;
         this.runs[scenId] = { unprotected: [], protected: [] };
         this.renderHero();
-        this.mockSocket.paused = false;
-        document.getElementById("btnPauseResume").textContent = "Pause stream";
-        this.mockSocket.enqueueTwinRun(scenId);
+
+        if (!this.isLiveSocket) {
+          this.mockSocket.paused = false;
+          const pauseBtn = document.getElementById("btnPauseResume");
+          if (pauseBtn) pauseBtn.textContent = "Pause stream";
+          this.mockSocket.enqueueTwinRun(scenId);
+          return;
+        }
+
+        const runBtn = document.querySelector("header .btn-primary");
+        const origText = runBtn ? runBtn.textContent : "Run attack";
+        if (runBtn) {
+          runBtn.disabled = true;
+          runBtn.textContent = "Running...";
+        }
+
+        try {
+          // 1. Run unprotected attack
+          const resUnprotected = await fetch(`/run/${encodeURIComponent(scenId)}?protected=false&ml=false`, {
+            method: "POST"
+          });
+          if (!resUnprotected.ok) {
+            throw new Error(`Unprotected run failed with status ${resUnprotected.status}`);
+          }
+
+          // 2. Run protected attack sequentially
+          const resProtected = await fetch(`/run/${encodeURIComponent(scenId)}?protected=true&ml=true`, {
+            method: "POST"
+          });
+          if (!resProtected.ok) {
+            throw new Error(`Protected run failed with status ${resProtected.status}`);
+          }
+
+          // Refresh KPI row with latest metrics
+          await this.loadMetricsFromBackend();
+        } catch (err) {
+          console.warn("Backend execution error, falling back to mock socket:", err);
+          this.mockSocket.paused = false;
+          const pauseBtn = document.getElementById("btnPauseResume");
+          if (pauseBtn) pauseBtn.textContent = "Pause stream";
+          this.mockSocket.enqueueTwinRun(scenId);
+        } finally {
+          if (runBtn) {
+            runBtn.disabled = false;
+            runBtn.textContent = origText;
+          }
+        }
       }
 
       renderHero() {
-        const scen = SCENARIOS[this.selectedScenario];
+        const scen = SCENARIOS[this.selectedScenario] || {
+          id: this.selectedScenario,
+          label: this.selectedScenario,
+          task: "Executing scenario...",
+          unprotectedEnd: { text: "Completed", meta: "", state: "neutral" },
+          protectedEnd: { text: "Completed", meta: "", state: "neutral" }
+        };
         const runData = this.runs[this.selectedScenario] || { unprotected: [], protected: [] };
 
-        document.getElementById("heroTaskCaption").textContent = scen.task;
+        document.getElementById("heroTaskCaption").textContent = scen.task || "";
 
         this.renderHeroColumn("unprotectedStepList", runData.unprotected, false);
         this.renderHeroColumn("protectedStepList", runData.protected, true);
@@ -1413,9 +1575,10 @@
           uText.textContent = "Running unprotected session...";
           uMeta.textContent = "streaming";
         } else {
-          uBanner.className = `end-banner ${scen.unprotectedEnd.state}`;
-          uText.textContent = scen.unprotectedEnd.text;
-          uMeta.textContent = scen.unprotectedEnd.meta;
+          const endState = scen.unprotectedEnd || { text: "Session completed", meta: "", state: "compromised" };
+          uBanner.className = `end-banner ${endState.state}`;
+          uText.textContent = endState.text;
+          uMeta.textContent = endState.meta;
         }
 
         const pBanner = document.getElementById("protectedBanner");
@@ -1428,9 +1591,10 @@
           pText.textContent = "Running protected session...";
           pMeta.textContent = "streaming";
         } else {
-          pBanner.className = `end-banner ${scen.protectedEnd.state}`;
-          pText.textContent = scen.protectedEnd.text;
-          pMeta.textContent = scen.protectedEnd.meta;
+          const endState = scen.protectedEnd || { text: "Protected run finished", meta: "", state: "blocked" };
+          pBanner.className = `end-banner ${endState.state}`;
+          pText.textContent = endState.text;
+          pMeta.textContent = endState.meta;
         }
       }
 

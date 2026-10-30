@@ -1,0 +1,61 @@
+# Docker
+
+The image contains the API and scripted benchmark. The API has **no
+authentication**. Compose binds it to `127.0.0.1` only; do not change the
+binding to `0.0.0.0` or publish it through a reverse proxy or public interface.
+
+## Build and run
+
+From the repository root:
+
+```sh
+docker compose build
+docker compose up api
+```
+
+Expected: the build completes, then Uvicorn reports that it is listening on
+`0.0.0.0:8000` inside the container. The host can reach it only at
+`http://127.0.0.1:8000`; `http://127.0.0.1:8000/health` should return
+`{"status":"ok"}` and the container should become healthy.
+
+Run the one-shot scripted benchmark in another terminal:
+
+```sh
+docker compose run --rm bench
+```
+
+It runs without Ollama or internet access after the image is built. On
+completion, it writes `eval/results.json` and `eval/results.md` on the host.
+Logs and `sandbox/outbox.jsonl` also persist on the host. `TRIPWIRE_ML` defaults to `1`; set
+`TRIPWIRE_ML=0` to disable the ML stage. To opt into Ollama mode, run
+`BENCH_MODE=llm docker compose run --rm bench`; start Ollama on the host and
+ensure the configured model is available first. The container uses
+`http://host.docker.internal:11434` for Ollama.
+
+Stop the API and remove the Compose containers with:
+
+```sh
+docker compose down
+```
+
+## Windows and WSL2
+
+Run these commands from the repository directory in PowerShell, Windows
+Terminal, or a WSL2 shell where Docker Compose is configured. In Docker Desktop,
+enable the WSL integration for the distro if running from WSL2. Keep the project
+in the environment where the Docker CLI is running so the relative bind mounts
+`./logs`, `./eval`, and `./sandbox/outbox.jsonl` resolve to the repository. Ollama must be
+reachable from Docker Desktop at `host.docker.internal:11434` for LLM mode.
+
+## Troubleshooting
+
+- **Port 8000 is already in use:** stop the other listener, then rerun
+  `docker compose up api`. Keep the published address bound to `127.0.0.1`.
+- **Health check is unhealthy:** inspect `docker compose logs api`; verify the
+  image built and that the app responds on `/health` inside the container.
+- **LLM mode cannot connect:** verify host Ollama is running and listening on
+  port 11434. Scripted mode does not require it.
+- **Build cannot download dependencies:** dependency installation needs network
+  access during the build. Once built, scripted mode makes no internet calls.
+- **Bind mount errors on Windows:** create `logs` and ensure
+  `sandbox/outbox.jsonl` exists in the repository before starting Compose.

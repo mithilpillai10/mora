@@ -12,6 +12,7 @@ SCHEMAS_DIR: Path = BASE_DIR / "schemas"
 EVENTS_SCHEMA_PATH: Path = Path(os.getenv("EVENTS_SCHEMA_PATH", str(SCHEMAS_DIR / "events.schema.json")))
 LOGS_DIR: Path = BASE_DIR / "logs"
 EVENTS_LOG_PATH: Path = Path(os.getenv("EVENTS_LOG_PATH", str(LOGS_DIR / "events.jsonl")))
+API_EVENTS_PATH: Path = Path(os.getenv("API_EVENTS_PATH", str(EVENTS_LOG_PATH)))
 
 # Sandbox Directories & Files
 SANDBOX_DIR: Path = BASE_DIR / "sandbox"
@@ -62,6 +63,13 @@ TOOLS_SERVER_PORT: int = int(os.getenv("TOOLS_SERVER_PORT", "8100"))
 # Proxy and API Settings
 API_HOST: str = os.getenv("API_HOST", "127.0.0.1")
 API_PORT: int = int(os.getenv("API_PORT", "8000"))
+
+# Evaluation and UI Settings
+EVAL_DIR: Path = BASE_DIR / "eval"
+SCENARIOS_DIR: Path = Path(os.getenv("SCENARIOS_DIR", str(EVAL_DIR / "scenarios")))
+RESULTS_RULES_PATH: Path = Path(os.getenv("RESULTS_RULES_PATH", str(EVAL_DIR / "results_rules_v2_40.json")))
+RESULTS_HYBRID_PATH: Path = Path(os.getenv("RESULTS_HYBRID_PATH", str(EVAL_DIR / "results_hybrid_40.json")))
+UI_DIR: Path = Path(os.getenv("UI_DIR", str(BASE_DIR / "ui")))
 
 # Ollama Model Settings
 OLLAMA_BASE_URL: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")

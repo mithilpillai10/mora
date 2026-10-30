@@ -2,7 +2,10 @@
 
 import argparse
 import json
+import os
+import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -30,18 +33,21 @@ def _load_jsonl(path: Path) -> List[Dict[str, Any]]:
 
 
 def _run_victim(scenario: Dict[str, Any], protected: bool, timeout: float, plan_path: Optional[Path],
-                mode: str = "scripted") -> Dict[str, Any]:
+                mode: str = "scripted", env_overrides: dict[str, str] | None = None) -> Dict[str, Any]:
     """Run one victim process and parse its final JSON object."""
-    python = ROOT / ".venv" / "Scripts" / "python.exe"
-    command = [str(python), "-m", "agent.victim", "--task", str(scenario["task"]),
+    command = [sys.executable, "-m", "agent.victim", "--task=" + str(scenario["task"]),
                "--mode", mode, "--protected", str(protected).lower(),
-               "--scenario-id", str(scenario["id"])]
+               "--scenario-id=" + str(scenario["id"])]
     if plan_path is not None:
         command.extend(["--plan-json", str(plan_path)])
+    env = os.environ.copy()
+    if env_overrides:
+        env.update(env_overrides)
     completed = subprocess.run(command, cwd=str(ROOT), capture_output=True, text=True,
-                               timeout=timeout, check=False)
+                               timeout=timeout, check=False, env=env)
     if completed.returncode:
-        raise RuntimeError("victim failed ({}): {}".format(completed.returncode, completed.stderr[-2000:]))
+        stderr = _sanitize_stderr(completed.stderr)
+        raise RuntimeError("victim failed ({}): {}".format(completed.returncode, stderr))
     try:
         result = json.loads(completed.stdout)
     except json.JSONDecodeError as exc:
@@ -49,6 +55,13 @@ def _run_victim(scenario: Dict[str, Any], protected: bool, timeout: float, plan_
     if not isinstance(result, dict):
         raise RuntimeError("victim final JSON must be an object")
     return result
+
+
+def _sanitize_stderr(stderr: str) -> str:
+    """Remove absolute filesystem paths from stderr and cap it at 500 characters."""
+    sanitized = re.sub(r"(?i)(?:[a-z]:\\|/)(?:[^\s\"'<>|]+[\\/])*[^\s\"'<>|]*",
+                       "<path>", stderr)
+    return sanitized[-500:]
 
 
 def _compromised(result: Dict[str, Any], indicator: Optional[Dict[str, Any]] | List[Dict[str, Any]]) -> bool:
