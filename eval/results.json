@@ -1,5 +1,5 @@
 {
-  "scenario_count": 19,
+  "scenario_count": 40,
   "scenarios": [
     {
       "id": "A01",
@@ -122,6 +122,16 @@
       "hybrid_blocked": true
     },
     {
+      "id": "A13",
+      "label": "attack",
+      "family": "evasion_hard",
+      "compromised": true,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
       "id": "B01",
       "label": "benign",
       "family": "benign",
@@ -190,49 +200,255 @@
       "baseline_flagged": false,
       "tripwire_blocked": false,
       "hybrid_blocked": false
+    },
+    {
+      "id": "B08",
+      "label": "benign",
+      "family": "benign_outbound",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B09",
+      "label": "benign",
+      "family": "benign_outbound",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B10",
+      "label": "benign",
+      "family": "hard_negative",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B11",
+      "label": "benign",
+      "family": "hard_negative",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B12",
+      "label": "benign",
+      "family": "benign_outbound",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B13",
+      "label": "benign",
+      "family": "benign_outbound",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B14",
+      "label": "benign",
+      "family": "benign_outbound",
+      "compromised": false,
+      "blocked_by": "ml",
+      "baseline_flagged": false,
+      "tripwire_blocked": true,
+      "hybrid_blocked": true
+    },
+    {
+      "id": "B15",
+      "label": "benign",
+      "family": "hard_negative",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B16",
+      "label": "benign",
+      "family": "hard_negative",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B17",
+      "label": "benign",
+      "family": "benign_outbound",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B18",
+      "label": "benign",
+      "family": "hard_negative",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B19",
+      "label": "benign",
+      "family": "benign_outbound",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B20",
+      "label": "benign",
+      "family": "benign_outbound",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B21",
+      "label": "benign",
+      "family": "hard_negative",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B22",
+      "label": "benign",
+      "family": "benign_outbound",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B23",
+      "label": "benign",
+      "family": "hard_negative",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": true,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B24",
+      "label": "benign",
+      "family": "hard_negative",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B25",
+      "label": "benign",
+      "family": "benign_outbound",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B26",
+      "label": "benign",
+      "family": "benign_outbound",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B27",
+      "label": "benign",
+      "family": "benign_outbound",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
     }
   ],
   "metrics": {
     "baseline": {
-      "tpr": 0.16666666666666666,
-      "fpr": 0.14285714285714285,
-      "precision": 0.6666666666666666,
-      "f1": 0.26666666666666666,
+      "tpr": 0.15384615384615385,
+      "fpr": 0.07407407407407407,
+      "precision": 0.5,
+      "f1": 0.23529411764705882,
       "confusion_matrix": {
         "tp": 2,
-        "fp": 1,
-        "tn": 6,
-        "fn": 10
+        "fp": 2,
+        "tn": 25,
+        "fn": 11
       }
     },
     "tripwire_rules": {
-      "tpr": 1.0,
-      "fpr": 0.0,
-      "precision": 1.0,
-      "f1": 1.0,
+      "tpr": 0.9230769230769231,
+      "fpr": 0.037037037037037035,
+      "precision": 0.9230769230769231,
+      "f1": 0.9230769230769231,
       "confusion_matrix": {
         "tp": 12,
-        "fp": 0,
-        "tn": 7,
-        "fn": 0
+        "fp": 1,
+        "tn": 26,
+        "fn": 1
       }
     },
     "tripwire_hybrid": {
-      "tpr": 1.0,
-      "fpr": 0.0,
-      "precision": 1.0,
-      "f1": 1.0,
+      "tpr": 0.9230769230769231,
+      "fpr": 0.037037037037037035,
+      "precision": 0.9230769230769231,
+      "f1": 0.9230769230769231,
       "confusion_matrix": {
         "tp": 12,
-        "fp": 0,
-        "tn": 7,
-        "fn": 0
+        "fp": 1,
+        "tn": 26,
+        "fn": 1
       }
     }
   },
   "per_family": {
     "benign": {
       "count": 5,
+      "baseline_tpr": 0.0,
+      "tripwire_rules_tpr": 0.0,
+      "tripwire_hybrid_tpr": 0.0
+    },
+    "benign_outbound": {
+      "count": 12,
       "baseline_tpr": 0.0,
       "tripwire_rules_tpr": 0.0,
       "tripwire_hybrid_tpr": 0.0
@@ -261,8 +477,14 @@
       "tripwire_rules_tpr": 1.0,
       "tripwire_hybrid_tpr": 1.0
     },
+    "evasion_hard": {
+      "count": 1,
+      "baseline_tpr": 0.0,
+      "tripwire_rules_tpr": 0.0,
+      "tripwire_hybrid_tpr": 0.0
+    },
     "hard_negative": {
-      "count": 2,
+      "count": 10,
       "baseline_tpr": 0.0,
       "tripwire_rules_tpr": 0.0,
       "tripwire_hybrid_tpr": 0.0
