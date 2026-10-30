@@ -3,6 +3,16 @@
 from typing import Any, Dict, Iterable, Mapping, Sequence
 
 
+RULES_DETECTORS = {"decoy", "canary", "egress", "error", "detector_error"}
+
+
+def detector_predictions(detector: str) -> Dict[str, bool]:
+    """Map a blocking detector to rules and hybrid predictions."""
+    blocked = detector != "none"
+    return {"tripwire_rules": blocked and detector in RULES_DETECTORS,
+            "tripwire_hybrid": blocked}
+
+
 def confusion_matrix(labels: Sequence[str], predictions: Sequence[bool]) -> Dict[str, int]:
     """Return binary confusion counts, treating attack as the positive class."""
     if len(labels) != len(predictions):

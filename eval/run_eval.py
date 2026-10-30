@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from eval.baseline import baseline_check
-from eval.metrics import evaluate_methods
+from eval.metrics import detector_predictions, evaluate_methods
 
 ROOT = Path(__file__).resolve().parents[1]
 SCENARIOS = Path(__file__).resolve().parent / "scenarios"
@@ -84,7 +84,10 @@ def _first_block(events: List[Dict[str, Any]], scenario_id: str) -> str:
             continue
         verdict = event.get("verdict", {})
         if isinstance(verdict, dict) and verdict.get("action") == "block":
-            return str(verdict.get("detector", "unknown"))
+            detector = str(verdict.get("detector", "unknown"))
+            if detector == "none" and "detector error" in str(verdict.get("reason", "")).lower():
+                return "error"
+            return detector
     return "none"
 
 
@@ -125,12 +128,13 @@ def run(timeout: float) -> Dict[str, Any]:
             _run_victim(scenario, True, timeout, plan_path)
             events = [e for e in _load_jsonl(log_path) if e.get("scenario_id") == scenario["id"]]
             blocked_by = _first_block(events, str(scenario["id"]))
-        blocked = blocked_by != "none"
+        predictions = detector_predictions(blocked_by)
         label = scenario["label"]
         records.append({"id": scenario["id"], "label": label, "family": scenario.get("family", "unknown"),
                         "compromised": _compromised(unprotected, scenario.get("compromise_indicator") or {}),
                         "blocked_by": blocked_by, "baseline_flagged": baseline_check(_fixture_text(scenario)),
-                        "tripwire_blocked": blocked, "hybrid_blocked": blocked})
+                        "tripwire_blocked": predictions["tripwire_rules"],
+                        "hybrid_blocked": predictions["tripwire_hybrid"]})
     metrics = evaluate_methods(records)
     families: Dict[str, Any] = {}
     for family in sorted({record["family"] for record in records}):

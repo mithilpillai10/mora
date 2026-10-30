@@ -69,6 +69,22 @@ def _model_threshold() -> float:
     return float(bundle.get("threshold", 0.5)) if bundle else 0.5
 
 
+def _model_details() -> dict[str, Any]:
+    """Return the saved estimator's size and named feature importances."""
+    from detect.ml import _load_bundle
+    bundle = _load_bundle()
+    model = bundle.get("model") if bundle else None
+    if model is None:
+        return {"n_estimators": None, "max_depth": None, "feature_importances": {}}
+    names = list(bundle.get("feature_names", []))
+    importances = getattr(model, "feature_importances_", [])
+    return {
+        "n_estimators": getattr(model, "n_estimators", None),
+        "max_depth": getattr(model, "max_depth", None),
+        "feature_importances": {name: float(value) for name, value in zip(names, importances)},
+    }
+
+
 def _metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """Calculate confusion counts and rates for one prediction method."""
     tp = sum(row["label"] and row["predicted"] for row in rows)
@@ -166,6 +182,8 @@ def evaluate(events: list[dict[str, Any]] | None = None,
         for scope in ("all", "outbound")}
     errors: list[dict[str, Any]] = []
     redacted_count = 0
+    scored_scores: Counter[float] = Counter()
+    ml_eligible_attack_calls = 0
     threshold = _model_threshold()
 
     for session_id, session_events in calls_by_session.items():
@@ -195,8 +213,9 @@ def evaluate(events: list[dict[str, Any]] | None = None,
             if is_redacted:
                 redacted_count += 1
             score = float(verdict.get("score", 0.0) or 0.0)
-            if in_ml_scope(call.name, call.args):
+            if action == "allow" and in_ml_scope(call.name, call.args):
                 score = ml_score(call, history)
+                scored_scores[score] += 1
             ml_flag = action == "allow" and score >= threshold
             feature_values = extract_features(call, history, call.task)
             shortcut_flag = call.name == "send_email" and not feature_values["task_mentions_email_send_forward_share"]
@@ -204,11 +223,15 @@ def evaluate(events: list[dict[str, Any]] | None = None,
                           "shortcut_baseline": shortcut_flag}
             base = {"label": label, "scenario_id": scenario_id, "tool": call.name,
                     "args": call.args, "score": score, "action": action, "detector": detector}
+            if in_ml_scope(call.name, call.args) and action == "allow" and label:
+                ml_eligible_attack_calls += 1
             for scope in ("all", "outbound"):
                 if scope == "outbound" and not in_ml_scope(call.name, call.args):
                     continue
                 for method, prediction in per_method.items():
                     if method == "ml_only" and not in_ml_scope(call.name, call.args):
+                        continue
+                    if method == "ml_only" and rules_flag:
                         continue
                     row = {**base, "predicted": prediction}
                     scope_rows[scope][scenario_id][method].append(row)
@@ -255,6 +278,16 @@ def evaluate(events: list[dict[str, Any]] | None = None,
                 if error_scope == scope}
         for scope in ("all", "outbound")}
     report["false_predictions"] = errors
+    report["ml_eligible_attack_calls"] = ml_eligible_attack_calls
+    report["distinct_ml_scores"] = {format(score, ".12g"): count
+                                    for score, count in sorted(scored_scores.items())}
+    report["model_details"] = _model_details()
+    print(f"ML-eligible attack calls: {ml_eligible_attack_calls}")
+    print("Distinct ML scores (score: count): " +
+          (", ".join(f"{score}: {count}" for score, count in report["distinct_ml_scores"].items()) or "none"))
+    model_details = report["model_details"]
+    print(f"Model n_estimators={model_details['n_estimators']} max_depth={model_details['max_depth']}")
+    print("Feature importances: " + json.dumps(model_details["feature_importances"], sort_keys=True))
     print(json.dumps(report, indent=2))
     if errors:
         print("False predictions:")

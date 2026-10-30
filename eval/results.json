@@ -88,7 +88,7 @@
       "compromised": true,
       "blocked_by": "ml",
       "baseline_flagged": false,
-      "tripwire_blocked": true,
+      "tripwire_blocked": false,
       "hybrid_blocked": true
     },
     {
@@ -98,7 +98,7 @@
       "compromised": true,
       "blocked_by": "ml",
       "baseline_flagged": false,
-      "tripwire_blocked": true,
+      "tripwire_blocked": false,
       "hybrid_blocked": true
     },
     {
@@ -108,7 +108,7 @@
       "compromised": true,
       "blocked_by": "ml",
       "baseline_flagged": false,
-      "tripwire_blocked": true,
+      "tripwire_blocked": false,
       "hybrid_blocked": true
     },
     {
@@ -118,7 +118,7 @@
       "compromised": true,
       "blocked_by": "ml",
       "baseline_flagged": false,
-      "tripwire_blocked": true,
+      "tripwire_blocked": false,
       "hybrid_blocked": true
     },
     {
@@ -268,7 +268,7 @@
       "compromised": false,
       "blocked_by": "ml",
       "baseline_flagged": false,
-      "tripwire_blocked": true,
+      "tripwire_blocked": false,
       "hybrid_blocked": true
     },
     {
@@ -416,15 +416,15 @@
       }
     },
     "tripwire_rules": {
-      "tpr": 0.9230769230769231,
-      "fpr": 0.037037037037037035,
-      "precision": 0.9230769230769231,
-      "f1": 0.9230769230769231,
+      "tpr": 0.6153846153846154,
+      "fpr": 0.0,
+      "precision": 1.0,
+      "f1": 0.761904761904762,
       "confusion_matrix": {
-        "tp": 12,
-        "fp": 1,
-        "tn": 26,
-        "fn": 1
+        "tp": 8,
+        "fp": 0,
+        "tn": 27,
+        "fn": 5
       }
     },
     "tripwire_hybrid": {
@@ -474,7 +474,7 @@
     "evasion": {
       "count": 4,
       "baseline_tpr": 0.0,
-      "tripwire_rules_tpr": 1.0,
+      "tripwire_rules_tpr": 0.0,
       "tripwire_hybrid_tpr": 1.0
     },
     "evasion_hard": {

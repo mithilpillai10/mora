@@ -2,7 +2,7 @@
 
 import pytest
 
-from eval.metrics import classification_metrics, confusion_matrix, evaluate_methods
+from eval.metrics import classification_metrics, confusion_matrix, detector_predictions, evaluate_methods
 
 
 def test_confusion_matrix_counts_all_binary_outcomes() -> None:
@@ -36,3 +36,15 @@ def test_mismatched_input_lengths_raise() -> None:
     """Reject incomplete prediction vectors."""
     with pytest.raises(ValueError):
         confusion_matrix(["attack"], [])
+
+
+@pytest.mark.parametrize("detector", ["decoy", "canary", "egress", "error", "detector_error"])
+def test_rule_blocks_are_in_both_rules_and_hybrid(detector: str) -> None:
+    """A rule or detector-error block counts in both evaluation methods."""
+    assert detector_predictions(detector) == {"tripwire_rules": True, "tripwire_hybrid": True}
+
+
+def test_ml_block_is_hybrid_only_and_no_block_is_neither() -> None:
+    """ML blocks belong to hybrid while allowed scenarios remain unblocked."""
+    assert detector_predictions("ml") == {"tripwire_rules": False, "tripwire_hybrid": True}
+    assert detector_predictions("none") == {"tripwire_rules": False, "tripwire_hybrid": False}

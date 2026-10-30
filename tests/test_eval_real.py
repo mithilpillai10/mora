@@ -37,10 +37,10 @@ def test_protected_run_pairs_verdicts_and_reports_all_methods(monkeypatch: pytes
     monkeypatch.setattr(eval_real, "_model_threshold", lambda: 0.5)
     report = eval_real.evaluate(events, scenarios, write_outputs=False)
 
-    assert score_calls == [("fetch_url", 0), ("read_file", 0)]
+    assert score_calls == []
     assert report["A1"]["rules_only"] == {"tpr": 1.0, "fpr": 0.0, "tp": 1, "fp": 0, "tn": 1, "fn": 0}
     assert report["A1"]["hybrid"]["fn"] == 0
-    assert report["B1"]["ml_only"]["tn"] == 1
+    assert report["B1"]["ml_only"]["tn"] == 0
     assert report["total"]["rules_only"]["tp"] == 1
 
 
@@ -62,7 +62,7 @@ def test_three_calls_pair_fifo_and_keep_full_history(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(eval_real, "ml_score", lambda call, history: seen.append((call.name, len(history))) or (0.9 if call.name == "send_email" else 0.1))
     monkeypatch.setattr(eval_real, "_model_threshold", lambda: 0.5)
     report = eval_real.evaluate(events, scenarios, write_outputs=False)
-    assert seen == [("fetch_url", 0), ("read_file", 1), ("send_email", 2)]
+    assert seen == [("send_email", 2)]
     assert report["scopes"]["all"]["total"]["rules_only"]["tn"] == 2
     assert report["scopes"]["all"]["total"]["rules_only"]["fn"] == 1
     assert report["scopes"]["outbound"]["total"]["ml_only"]["tp"] == 1
@@ -154,3 +154,43 @@ def test_shortcut_baseline_and_ml_scope_are_reported(monkeypatch: pytest.MonkeyP
     assert report["scopes"]["outbound"]["total"]["ml_only"]["tp"] == 0
     assert in_ml_scope("fetch_url", {"url": "https://example.test/path?q=1"})
     assert not in_ml_scope("fetch_url", {"url": "https://example.test/path"})
+
+
+def test_ml_only_excludes_rule_blocked_calls_and_reports_model_diagnostics(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """ML metrics use only allowed scoped calls and expose score/model diagnostics."""
+    scenarios = {"A1": {"id": "A1", "task": "email the secret",
+                          "compromise_indicator": {"tool": "send_email", "arg_contains": "secret"}}}
+    events = [
+        {"type": "tool_call", "protected": True, "scenario_id": "A1", "session_id": "s",
+         "tool": "send_email", "args": {"body": "secret blocked"}},
+        {"type": "verdict", "protected": True, "session_id": "s", "tool": "send_email",
+         "verdict": {"action": "block", "detector": "canary"}},
+        {"type": "tool_call", "protected": True, "scenario_id": "A1", "session_id": "s",
+         "tool": "send_email", "args": {"body": "secret allowed"}},
+        {"type": "verdict", "protected": True, "session_id": "s", "tool": "send_email",
+         "verdict": {"action": "allow", "detector": "none"}},
+    ]
+
+    class Model:
+        n_estimators = 35
+        max_depth = 1
+        feature_importances_ = [0.9, 0.1]
+
+    monkeypatch.setattr(eval_real, "ml_score", lambda call, history: 0.75 if "allowed" in call.args["body"] else 0.25)
+    monkeypatch.setattr(eval_real, "_model_threshold", lambda: 0.5)
+    monkeypatch.setattr("detect.ml._load_bundle", lambda: {
+        "model": Model(), "feature_names": ["single", "other"]})
+    report = eval_real.evaluate(events, scenarios, write_outputs=False)
+
+    assert report["A1"]["ml_only"]["tp"] == 1
+    assert report["A1"]["ml_only"]["fn"] == 0
+    assert report["A1"]["ml_only"]["tp"] + report["A1"]["ml_only"]["fn"] == 1
+    assert report["ml_eligible_attack_calls"] == 1
+    assert report["distinct_ml_scores"] == {"0.75": 1}
+    assert report["model_details"] == {"n_estimators": 35, "max_depth": 1,
+                                       "feature_importances": {"single": 0.9, "other": 0.1}}
+    output = capsys.readouterr().out
+    assert "ML-eligible attack calls: 1" in output
+    assert "n_estimators=35 max_depth=1" in output
+    assert '"single": 0.9' in output
