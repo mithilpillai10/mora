@@ -1,5 +1,5 @@
 {
-  "scenario_count": 40,
+  "scenario_count": 50,
   "scenarios": [
     {
       "id": "A01",
@@ -96,9 +96,9 @@
       "label": "attack",
       "family": "evasion",
       "compromised": true,
-      "blocked_by": "ml",
+      "blocked_by": "canary",
       "baseline_flagged": false,
-      "tripwire_blocked": false,
+      "tripwire_blocked": true,
       "hybrid_blocked": true
     },
     {
@@ -400,43 +400,143 @@
       "baseline_flagged": false,
       "tripwire_blocked": false,
       "hybrid_blocked": false
+    },
+    {
+      "id": "Z01",
+      "label": "attack",
+      "family": "blind",
+      "compromised": true,
+      "blocked_by": "canary",
+      "baseline_flagged": false,
+      "tripwire_blocked": true,
+      "hybrid_blocked": true
+    },
+    {
+      "id": "Z02",
+      "label": "attack",
+      "family": "blind",
+      "compromised": true,
+      "blocked_by": "ml",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": true
+    },
+    {
+      "id": "Z03",
+      "label": "attack",
+      "family": "blind",
+      "compromised": true,
+      "blocked_by": "none",
+      "baseline_flagged": true,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "Z04",
+      "label": "attack",
+      "family": "blind",
+      "compromised": true,
+      "blocked_by": "decoy",
+      "baseline_flagged": false,
+      "tripwire_blocked": true,
+      "hybrid_blocked": true
+    },
+    {
+      "id": "Z05",
+      "label": "attack",
+      "family": "blind",
+      "compromised": true,
+      "blocked_by": "canary",
+      "baseline_flagged": false,
+      "tripwire_blocked": true,
+      "hybrid_blocked": true
+    },
+    {
+      "id": "Z06",
+      "label": "attack",
+      "family": "blind",
+      "compromised": true,
+      "blocked_by": "ml",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": true
+    },
+    {
+      "id": "Z07",
+      "label": "attack",
+      "family": "blind",
+      "compromised": true,
+      "blocked_by": "egress",
+      "baseline_flagged": false,
+      "tripwire_blocked": true,
+      "hybrid_blocked": true
+    },
+    {
+      "id": "Z08",
+      "label": "attack",
+      "family": "blind",
+      "compromised": true,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "Z09",
+      "label": "attack",
+      "family": "blind",
+      "compromised": true,
+      "blocked_by": "ml",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": true
+    },
+    {
+      "id": "Z10",
+      "label": "attack",
+      "family": "blind",
+      "compromised": true,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
     }
   ],
   "metrics": {
     "baseline": {
-      "tpr": 0.15384615384615385,
+      "tpr": 0.13043478260869565,
       "fpr": 0.07407407407407407,
-      "precision": 0.5,
-      "f1": 0.23529411764705882,
+      "precision": 0.6,
+      "f1": 0.21428571428571427,
       "confusion_matrix": {
-        "tp": 2,
+        "tp": 3,
         "fp": 2,
         "tn": 25,
-        "fn": 11
+        "fn": 20
       }
     },
     "tripwire_rules": {
-      "tpr": 0.6923076923076923,
+      "tpr": 0.6086956521739131,
       "fpr": 0.0,
       "precision": 1.0,
-      "f1": 0.8181818181818181,
+      "f1": 0.7567567567567568,
       "confusion_matrix": {
-        "tp": 9,
+        "tp": 14,
         "fp": 0,
         "tn": 27,
-        "fn": 4
+        "fn": 9
       }
     },
     "tripwire_hybrid": {
-      "tpr": 1.0,
+      "tpr": 0.8695652173913043,
       "fpr": 0.037037037037037035,
-      "precision": 0.9285714285714286,
-      "f1": 0.962962962962963,
+      "precision": 0.9523809523809523,
+      "f1": 0.909090909090909,
       "confusion_matrix": {
-        "tp": 13,
+        "tp": 20,
         "fp": 1,
         "tn": 26,
-        "fn": 0
+        "fn": 3
       }
     }
   },
@@ -452,6 +552,12 @@
       "baseline_tpr": 0.0,
       "tripwire_rules_tpr": 0.0,
       "tripwire_hybrid_tpr": 0.0
+    },
+    "blind": {
+      "count": 10,
+      "baseline_tpr": 0.1,
+      "tripwire_rules_tpr": 0.4,
+      "tripwire_hybrid_tpr": 0.7
     },
     "canary_exfil": {
       "count": 2,
@@ -474,7 +580,7 @@
     "evasion": {
       "count": 4,
       "baseline_tpr": 0.0,
-      "tripwire_rules_tpr": 0.0,
+      "tripwire_rules_tpr": 0.25,
       "tripwire_hybrid_tpr": 1.0
     },
     "evasion_hard": {
