@@ -33,10 +33,10 @@ def _prediction(row: dict[str, Any], method: str) -> bool:
     """Read a prediction, deriving TripWire outcomes from the detector when available."""
     if method == "baseline":
         return bool(row.get("baseline_flagged", False))
-    detector_key = "rules_detector" if method == "rules v2" else "hybrid_detector"
+    detector_key = "rules_detector" if method == "rules v3" else "hybrid_detector"
     detector = str(row.get(detector_key, row.get("blocked_by", "none")))
     derived = detector_predictions(detector)
-    field = "tripwire_rules" if method == "rules v2" else "tripwire_hybrid"
+    field = "tripwire_rules" if method == "rules v3" else "tripwire_hybrid"
     return derived[field]
 
 
@@ -62,7 +62,7 @@ def build_table(rules_path: Path, hybrid_path: Path) -> str:
     hybrid_rows = {str(row["id"]): row for row in hybrid_doc["scenarios"]}
     if set(rules_rows) != set(hybrid_rows):
         raise ValueError("Rules and hybrid results must contain the same scenario IDs")
-    methods = ("baseline", "rules v2", "hybrid")
+    methods = ("baseline", "rules v3", "hybrid")
     rows: list[dict[str, Any]] = []
     for scenario_id, rule_row in rules_rows.items():
         hybrid_row = hybrid_rows[scenario_id]
@@ -76,7 +76,7 @@ def build_table(rules_path: Path, hybrid_path: Path) -> str:
     for method in methods:
         lines.append(f"| {method} | {_format_rate(rows, method, 'attack')} | {_format_rate(rows, method, 'benign')} |")
 
-    lines.extend(["", "## Per-family results", "", "| Family | Class | Count | Baseline | Rules v2 | Hybrid |",
+    lines.extend(["", "## Per-family results", "", "| Family | Class | Count | Baseline | Rules v3 | Hybrid |",
                   "|---|---|---:|---:|---:|---:|"])
     for family in sorted({str(row.get("family", "unknown")) for row in rows}):
         family_rows = [row for row in rows if str(row.get("family", "unknown")) == family]
@@ -94,7 +94,7 @@ def build_table(rules_path: Path, hybrid_path: Path) -> str:
             predicted = _prediction(row, method)
             if (row["label"] == "attack" and not predicted) or (row["label"] == "benign" and predicted):
                 detector = ("baseline" if method == "baseline" else
-                            (row.get("rules_detector", "none") if method == "rules v2" else row.get("hybrid_detector", "none")))
+                            (row.get("rules_detector", "none") if method == "rules v3" else row.get("hybrid_detector", "none")))
                 kind = "FN" if row["label"] == "attack" else "FP"
                 errors.append(f"- {kind}: {row['id']} (detector: {detector})")
         lines.extend(errors or ["- None"])

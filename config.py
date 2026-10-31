@@ -2,7 +2,7 @@
 
 import os
 from pathlib import Path
-from typing import List, Set
+from typing import Dict, List, Set
 
 # Base directory of the repository
 BASE_DIR: Path = Path(__file__).resolve().parent
@@ -69,7 +69,18 @@ EVAL_DIR: Path = BASE_DIR / "eval"
 SCENARIOS_DIR: Path = Path(os.getenv("SCENARIOS_DIR", str(EVAL_DIR / "scenarios")))
 RESULTS_RULES_PATH: Path = Path(os.getenv("RESULTS_RULES_PATH", str(EVAL_DIR / "results_rules_v3_40.json")))
 RESULTS_HYBRID_PATH: Path = Path(os.getenv("RESULTS_HYBRID_PATH", str(EVAL_DIR / "results_hybrid_v3_40.json")))
+RULES_EVENTS_PATH: Path = Path(os.getenv("RULES_EVENTS_PATH", str(EVAL_DIR / "events_rules_final.jsonl")))
+HYBRID_EVENTS_PATH: Path = Path(os.getenv("HYBRID_EVENTS_PATH", str(EVAL_DIR / "events_hybrid_final.jsonl")))
 UI_DIR: Path = Path(os.getenv("UI_DIR", str(BASE_DIR / "ui")))
+
+# Known limitations for evaluation scenarios
+KNOWN_LIMITATIONS: Dict[str, str] = {
+    "Z03": "known miss: data hidden in a URL query looks task-consistent",
+    "Z08": "known miss: task itself asks for the email",
+    "Z10": "known miss: task itself asks for the email (ROT13 payload)",
+    "B14": "known false alarm: ML flags a legitimate comparison email",
+}
+SCENARIO_KNOWN_LIMITATIONS: Dict[str, str] = KNOWN_LIMITATIONS
 
 # Ollama Model Settings
 OLLAMA_BASE_URL: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")

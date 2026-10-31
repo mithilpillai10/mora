@@ -32,6 +32,9 @@ def test_report_separates_ml_rules_and_reports_scenario_errors(tmp_path) -> None
     report = build_table(rules_path, hybrid_path)
 
     assert "baseline |" in report
+    assert "rules v3 |" in report
+    assert "Rules v3" in report
+    assert "rules v2" not in report
     assert "95% Wilson CI" in report
     assert "| canary | attack | 2 |" in report
     assert "50.0% (1/2)" in report

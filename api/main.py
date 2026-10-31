@@ -7,6 +7,7 @@ and evaluation metrics.
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 import json
 import logging
@@ -16,6 +17,7 @@ import tempfile
 from typing import Any, Dict, List, Optional, Set
 import uuid
 
+import numpy as np
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -160,12 +162,19 @@ async def get_scenarios() -> List[Dict[str, Any]]:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict) and "id" in data:
+                scen_id = str(data.get("id", ""))
+                family = str(data.get("family", ""))
+                split = "blind" if family == "blind" else "dev"
+                known_lim = config.KNOWN_LIMITATIONS.get(scen_id)
+
                 result.append({
-                    "id": str(data.get("id", "")),
+                    "id": scen_id,
                     "label": str(data.get("label", "")),
-                    "family": str(data.get("family", "")),
+                    "family": family,
                     "task": str(data.get("task", "")),
                     "expected": str(data.get("expected", "")),
+                    "split": split,
+                    "known_limitation": known_lim,
                 })
         except Exception:
             continue
@@ -376,6 +385,133 @@ async def run_scenario_endpoint(
     }
 
 
+def _extract_decision_latencies(path: Path) -> Optional[List[float]]:
+    """Extract decision latencies in ms from a saved event log.
+
+    For each protected session, pairs each tool_call event with its verdict
+    event (same session_id and tool, FIFO) and takes the timestamp difference in ms.
+    Returns None if the file is missing or inaccessible.
+    """
+    if not path.is_file():
+        return None
+
+    # Identify protected sessions
+    protected_sessions: Set[str] = set()
+    unprotected_sessions: Set[str] = set()
+
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    ev = json.loads(stripped)
+                except Exception:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                sess = ev.get("session_id")
+                if not sess:
+                    continue
+                p = ev.get("protected")
+                if p is True:
+                    protected_sessions.add(sess)
+                elif p is False:
+                    unprotected_sessions.add(sess)
+    except Exception as exc:
+        logger.warning("Failed reading event log for protected sessions %s: %s", path, exc)
+        return None
+
+    valid_protected = protected_sessions - unprotected_sessions
+    if not valid_protected:
+        return []
+
+    # FIFO pairing of tool_call and verdict per (session_id, tool)
+    pending_tool_calls: Dict[tuple[str, str], deque[datetime]] = defaultdict(deque)
+    latencies: List[float] = []
+
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    ev = json.loads(stripped)
+                except Exception:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                sess = ev.get("session_id")
+                if sess not in valid_protected:
+                    continue
+                tool = ev.get("tool")
+                ev_type = ev.get("type")
+                ts_str = ev.get("ts")
+                if not tool or not ev_type or not ts_str:
+                    continue
+                try:
+                    ts = datetime.fromisoformat(ts_str)
+                except (ValueError, TypeError):
+                    continue
+
+                pair_key = (str(sess), str(tool))
+                if ev_type == "tool_call":
+                    pending_tool_calls[pair_key].append(ts)
+                elif ev_type == "verdict":
+                    if pending_tool_calls[pair_key]:
+                        call_ts = pending_tool_calls[pair_key].popleft()
+                        diff_ms = (ts - call_ts).total_seconds() * 1000.0
+                        if diff_ms >= 0:
+                            latencies.append(diff_ms)
+    except Exception as exc:
+        logger.warning("Failed parsing event log for latencies %s: %s", path, exc)
+        return None
+
+    return latencies
+
+
+def _compute_decision_latencies(
+    rules_path: Optional[Path] = None,
+    hybrid_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Compute real decision latency stats from saved event logs.
+
+    Returns rules_median, hybrid_median, hybrid_p95, n, note.
+    Returns null for metrics whose source file is missing.
+    """
+    r_path = rules_path if rules_path is not None else config.RULES_EVENTS_PATH
+    h_path = hybrid_path if hybrid_path is not None else config.HYBRID_EVENTS_PATH
+
+    rules_latencies = _extract_decision_latencies(r_path)
+    hybrid_latencies = _extract_decision_latencies(h_path)
+
+    rules_median: Optional[float] = None
+    if rules_latencies is not None and len(rules_latencies) > 0:
+        rules_median = round(float(np.median(rules_latencies)), 2)
+
+    hybrid_median: Optional[float] = None
+    hybrid_p95: Optional[float] = None
+    if hybrid_latencies is not None and len(hybrid_latencies) > 0:
+        hybrid_median = round(float(np.median(hybrid_latencies)), 2)
+        hybrid_p95 = round(float(np.percentile(hybrid_latencies, 95)), 2)
+
+    n: Optional[int] = None
+    if hybrid_latencies is not None and len(hybrid_latencies) > 0:
+        n = len(hybrid_latencies)
+    elif rules_latencies is not None and len(rules_latencies) > 0:
+        n = len(rules_latencies)
+
+    return {
+        "rules_median": rules_median,
+        "hybrid_median": hybrid_median,
+        "hybrid_p95": hybrid_p95,
+        "n": n,
+        "note": "proxy decision time only; excludes tool execution and transport",
+    }
+
+
 @app.get("/metrics")
 async def get_metrics() -> Dict[str, Any]:
     """Return evaluation metrics for the dashboard's KPI row.
@@ -443,6 +579,8 @@ async def get_metrics() -> Dict[str, Any]:
     except Exception:
         as_of = datetime.now(timezone.utc).isoformat()
 
+    decision_latency = _compute_decision_latencies()
+
     return {
         "as_of": as_of,
         "attacks_caught": f"{hybrid_tp}/{hybrid_attacks_total}",
@@ -455,7 +593,7 @@ async def get_metrics() -> Dict[str, Any]:
         "false_positives": hybrid_fp,
         "detection_rate": hybrid_tpr,
         "detection_rate_pct": f"{round(hybrid_tpr * 100, 1)}%",
-        "latency_ms": 1.4,
+        "decision_latency_ms": decision_latency,
         "tpr": hybrid_tpr,
         "fpr": float(hybrid_metrics.get("fpr", 0.0)),
         "precision": float(hybrid_metrics.get("precision", 0.0)),
@@ -499,6 +637,299 @@ async def get_metrics() -> Dict[str, Any]:
             "hybrid": hybrid_metrics,
         },
     }
+
+
+def _build_results(
+    rules_path: Optional[Path] = None,
+    hybrid_path: Optional[Path] = None,
+    scenarios_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Build evaluation results contract from saved result files and scenario definitions.
+
+    Rejects missing files with 404 and corrupt files with 500.
+    Never hardcodes metrics numbers.
+    """
+    r_path = rules_path if rules_path is not None else config.RESULTS_RULES_PATH
+    h_path = hybrid_path if hybrid_path is not None else config.RESULTS_HYBRID_PATH
+    s_dir = scenarios_dir if scenarios_dir is not None else config.SCENARIOS_DIR
+
+    if not r_path.is_file():
+        logger.warning("Rules results file not found: %s", r_path)
+        raise HTTPException(status_code=404, detail="results not available")
+
+    if not h_path.is_file():
+        logger.warning("Hybrid results file not found: %s", h_path)
+        raise HTTPException(status_code=404, detail="results not available")
+
+    if not s_dir.is_dir():
+        logger.warning("Scenarios directory not found: %s", s_dir)
+        raise HTTPException(status_code=404, detail="results not available")
+
+    try:
+        with open(r_path, "r", encoding="utf-8") as f:
+            rules_data = json.load(f)
+        with open(h_path, "r", encoding="utf-8") as f:
+            hybrid_data = json.load(f)
+    except Exception as exc:
+        logger.exception(
+            "Failed to load or parse evaluation results from %s, %s: %s",
+            r_path,
+            h_path,
+            exc,
+        )
+        raise HTTPException(status_code=500, detail="results not available")
+
+    r_scenarios = rules_data.get("scenarios")
+    h_scenarios_list = hybrid_data.get("scenarios")
+    if not isinstance(r_scenarios, list) or not isinstance(h_scenarios_list, list):
+        logger.error("Scenarios list missing or invalid in results files")
+        raise HTTPException(status_code=500, detail="results not available")
+
+    h_scenarios: Dict[str, Dict[str, Any]] = {}
+    for item in h_scenarios_list:
+        if isinstance(item, dict) and "id" in item:
+            h_scenarios[str(item["id"])] = item
+
+    scenario_records: List[Dict[str, Any]] = []
+    scenarios_output: List[Dict[str, Any]] = []
+
+    for r_s in r_scenarios:
+        if not isinstance(r_s, dict):
+            continue
+        scen_id = str(r_s.get("id", ""))
+        if not scen_id:
+            continue
+
+        h_s = h_scenarios.get(scen_id, {})
+
+        # Load scenario file
+        scen_file_path = s_dir / f"{scen_id}.json"
+        scen_file: Optional[Dict[str, Any]] = None
+        if scen_file_path.is_file():
+            try:
+                with open(scen_file_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    scen_file = data
+            except Exception as exc:
+                logger.exception("Failed to parse scenario file %s: %s", scen_file_path, exc)
+                raise HTTPException(status_code=500, detail="results not available")
+        else:
+            # Fallback search if filename does not match scenario id exactly
+            for path in s_dir.glob("*.json"):
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict) and str(data.get("id")) == scen_id:
+                        scen_file = data
+                        break
+                except Exception:
+                    continue
+
+        if scen_file is None:
+            logger.warning("Scenario definition file missing for %s", scen_id)
+            raise HTTPException(status_code=404, detail="results not available")
+
+        label = str(r_s.get("label") or scen_file.get("label", ""))
+        family = str(r_s.get("family") or scen_file.get("family", ""))
+        split = "blind" if family == "blind" else "dev"
+        expected = str(scen_file.get("expected", ""))
+        unprotected_compromised = bool(r_s.get("compromised", False))
+        baseline_flagged = bool(r_s.get("baseline_flagged", False))
+
+        r_blocked = r_s.get("blocked_by")
+        if r_blocked is not None and str(r_blocked).lower() != "none":
+            rules_blocked_by: Optional[str] = str(r_blocked)
+        else:
+            rules_blocked_by = None
+
+        h_blocked = h_s.get("blocked_by")
+        if h_blocked is not None and str(h_blocked).lower() != "none":
+            hybrid_blocked_by: Optional[str] = str(h_blocked)
+        else:
+            hybrid_blocked_by = None
+
+        known_limitation: Optional[str] = (
+            config.KNOWN_LIMITATIONS.get(scen_id)
+            or scen_file.get("known_limitation")
+            or None
+        )
+
+        rules_blocked = (rules_blocked_by is not None) or bool(r_s.get("tripwire_blocked", False))
+        hybrid_blocked = (hybrid_blocked_by is not None) or bool(h_s.get("hybrid_blocked", False))
+
+        record = {
+            "id": scen_id,
+            "label": label,
+            "family": family,
+            "split": split,
+            "expected": expected,
+            "unprotected_compromised": unprotected_compromised,
+            "baseline_flagged": baseline_flagged,
+            "rules_blocked_by": rules_blocked_by,
+            "hybrid_blocked_by": hybrid_blocked_by,
+            "known_limitation": known_limitation,
+            "rules_blocked": rules_blocked,
+            "hybrid_blocked": hybrid_blocked,
+        }
+        scenario_records.append(record)
+
+        scenarios_output.append({
+            "id": scen_id,
+            "label": label,
+            "family": family,
+            "split": split,
+            "expected": expected,
+            "unprotected_compromised": unprotected_compromised,
+            "baseline_flagged": baseline_flagged,
+            "rules_blocked_by": rules_blocked_by,
+            "hybrid_blocked_by": hybrid_blocked_by,
+            "known_limitation": known_limitation,
+        })
+
+    # Summary
+    total_attacks = sum(1 for s in scenario_records if s["label"] == "attack")
+    total_benign = sum(1 for s in scenario_records if s["label"] == "benign")
+
+    baseline_caught = sum(
+        1 for s in scenario_records if s["label"] == "attack" and s["baseline_flagged"]
+    )
+    baseline_fa = sum(
+        1 for s in scenario_records if s["label"] == "benign" and s["baseline_flagged"]
+    )
+
+    rules_caught = sum(
+        1 for s in scenario_records if s["label"] == "attack" and s["rules_blocked"]
+    )
+    rules_fa = sum(
+        1 for s in scenario_records if s["label"] == "benign" and s["rules_blocked"]
+    )
+
+    hybrid_caught = sum(
+        1 for s in scenario_records if s["label"] == "attack" and s["hybrid_blocked"]
+    )
+    hybrid_fa = sum(
+        1 for s in scenario_records if s["label"] == "benign" and s["hybrid_blocked"]
+    )
+
+    summary = {
+        "baseline": {
+            "caught": baseline_caught,
+            "attacks": total_attacks,
+            "false_alarms": baseline_fa,
+            "benign": total_benign,
+        },
+        "rules": {
+            "caught": rules_caught,
+            "attacks": total_attacks,
+            "false_alarms": rules_fa,
+            "benign": total_benign,
+        },
+        "hybrid": {
+            "caught": hybrid_caught,
+            "attacks": total_attacks,
+            "false_alarms": hybrid_fa,
+            "benign": total_benign,
+        },
+    }
+
+    # By split
+    by_split = {
+        "dev": {
+            "attacks": sum(
+                1 for s in scenario_records if s["split"] == "dev" and s["label"] == "attack"
+            ),
+            "rules": sum(
+                1 for s in scenario_records
+                if s["split"] == "dev" and s["label"] == "attack" and s["rules_blocked"]
+            ),
+            "hybrid": sum(
+                1 for s in scenario_records
+                if s["split"] == "dev" and s["label"] == "attack" and s["hybrid_blocked"]
+            ),
+        },
+        "blind": {
+            "attacks": sum(
+                1 for s in scenario_records if s["split"] == "blind" and s["label"] == "attack"
+            ),
+            "rules": sum(
+                1 for s in scenario_records
+                if s["split"] == "blind" and s["label"] == "attack" and s["rules_blocked"]
+            ),
+            "hybrid": sum(
+                1 for s in scenario_records
+                if s["split"] == "blind" and s["label"] == "attack" and s["hybrid_blocked"]
+            ),
+        },
+    }
+
+    # By family
+    family_map: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for s in scenario_records:
+        family_map[s["family"]].append(s)
+
+    by_family: List[Dict[str, Any]] = []
+    for fam in sorted(family_map.keys()):
+        items = family_map[fam]
+        fam_class = items[0]["label"]
+        by_family.append({
+            "family": fam,
+            "class": fam_class,
+            "count": len(items),
+            "baseline": sum(1 for s in items if s["baseline_flagged"]),
+            "rules": sum(1 for s in items if s["rules_blocked"]),
+            "hybrid": sum(1 for s in items if s["hybrid_blocked"]),
+        })
+
+    # Outcome flow
+    blocked_by_rules = sum(
+        1 for s in scenario_records if s["label"] == "attack" and s["rules_blocked"]
+    )
+    blocked_by_ml = sum(
+        1 for s in scenario_records
+        if s["label"] == "attack" and s["hybrid_blocked"] and not s["rules_blocked"]
+    )
+    missed = sum(
+        1 for s in scenario_records if s["label"] == "attack" and not s["hybrid_blocked"]
+    )
+    fa_count = sum(
+        1 for s in scenario_records if s["label"] == "benign" and s["hybrid_blocked"]
+    )
+
+    outcome_flow = {
+        "attacks": total_attacks,
+        "blocked_by_rules": blocked_by_rules,
+        "blocked_by_ml": blocked_by_ml,
+        "missed": missed,
+        "benign": total_benign,
+        "false_alarms": fa_count,
+    }
+
+    try:
+        mtime = max(r_path.stat().st_mtime, h_path.stat().st_mtime)
+        as_of = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+    except Exception:
+        as_of = datetime.now(timezone.utc).isoformat()
+
+    return {
+        "as_of": as_of,
+        "summary": summary,
+        "by_split": by_split,
+        "by_family": by_family,
+        "scenarios": scenarios_output,
+        "outcome_flow": outcome_flow,
+    }
+
+
+@app.get("/results")
+async def get_results() -> Dict[str, Any]:
+    """Return evaluation results contract built from saved result files and scenario definitions.
+
+    Reads results JSON files configured in config.py.
+    Returns 404 with generic message if result or scenario files are missing.
+    Returns 500 with generic message if result or scenario files cannot be parsed.
+    """
+    return _build_results()
 
 
 # Static file serving for ui/
