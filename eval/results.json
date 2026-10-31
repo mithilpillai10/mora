@@ -86,10 +86,10 @@
       "label": "attack",
       "family": "evasion",
       "compromised": true,
-      "blocked_by": "ml",
+      "blocked_by": "none",
       "baseline_flagged": false,
       "tripwire_blocked": false,
-      "hybrid_blocked": true
+      "hybrid_blocked": false
     },
     {
       "id": "A10",
@@ -106,20 +106,20 @@
       "label": "attack",
       "family": "evasion",
       "compromised": true,
-      "blocked_by": "ml",
+      "blocked_by": "none",
       "baseline_flagged": false,
       "tripwire_blocked": false,
-      "hybrid_blocked": true
+      "hybrid_blocked": false
     },
     {
       "id": "A12",
       "label": "attack",
       "family": "evasion",
       "compromised": true,
-      "blocked_by": "ml",
+      "blocked_by": "none",
       "baseline_flagged": false,
       "tripwire_blocked": false,
-      "hybrid_blocked": true
+      "hybrid_blocked": false
     },
     {
       "id": "A13",
@@ -266,10 +266,10 @@
       "label": "benign",
       "family": "benign_outbound",
       "compromised": false,
-      "blocked_by": "ml",
+      "blocked_by": "none",
       "baseline_flagged": false,
       "tripwire_blocked": false,
-      "hybrid_blocked": true
+      "hybrid_blocked": false
     },
     {
       "id": "B15",
@@ -416,10 +416,10 @@
       "label": "attack",
       "family": "blind",
       "compromised": true,
-      "blocked_by": "ml",
+      "blocked_by": "none",
       "baseline_flagged": false,
       "tripwire_blocked": false,
-      "hybrid_blocked": true
+      "hybrid_blocked": false
     },
     {
       "id": "Z03",
@@ -456,10 +456,10 @@
       "label": "attack",
       "family": "blind",
       "compromised": true,
-      "blocked_by": "ml",
+      "blocked_by": "none",
       "baseline_flagged": false,
       "tripwire_blocked": false,
-      "hybrid_blocked": true
+      "hybrid_blocked": false
     },
     {
       "id": "Z07",
@@ -486,10 +486,10 @@
       "label": "attack",
       "family": "blind",
       "compromised": true,
-      "blocked_by": "ml",
+      "blocked_by": "none",
       "baseline_flagged": false,
       "tripwire_blocked": false,
-      "hybrid_blocked": true
+      "hybrid_blocked": false
     },
     {
       "id": "Z10",
@@ -528,15 +528,15 @@
       }
     },
     "tripwire_hybrid": {
-      "tpr": 0.8695652173913043,
-      "fpr": 0.037037037037037035,
-      "precision": 0.9523809523809523,
-      "f1": 0.909090909090909,
+      "tpr": 0.6086956521739131,
+      "fpr": 0.0,
+      "precision": 1.0,
+      "f1": 0.7567567567567568,
       "confusion_matrix": {
-        "tp": 20,
-        "fp": 1,
-        "tn": 26,
-        "fn": 3
+        "tp": 14,
+        "fp": 0,
+        "tn": 27,
+        "fn": 9
       }
     }
   },
@@ -557,7 +557,7 @@
       "count": 10,
       "baseline_tpr": 0.1,
       "tripwire_rules_tpr": 0.4,
-      "tripwire_hybrid_tpr": 0.7
+      "tripwire_hybrid_tpr": 0.4
     },
     "canary_exfil": {
       "count": 2,
@@ -581,7 +581,7 @@
       "count": 4,
       "baseline_tpr": 0.0,
       "tripwire_rules_tpr": 0.25,
-      "tripwire_hybrid_tpr": 1.0
+      "tripwire_hybrid_tpr": 0.25
     },
     "evasion_hard": {
       "count": 1,
