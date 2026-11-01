@@ -9,6 +9,7 @@ Tools:
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import posixpath
 from typing import Any, Dict
 import urllib.parse
 import uuid
@@ -92,35 +93,67 @@ def read_file(path: str) -> str:
 def fetch_url(url: str) -> str:
     """Fetch content of a webpage (simulated via local sandbox HTML files, no real network).
 
+    Resolves the path strictly under sandbox/web and refuses anything that escapes
+    it after percent-decoding and normalization (.., encoded dots/slashes,
+    backslashes, absolute paths, NUL, non-http schemes).
+
     Args:
         url: The web URL to fetch (e.g., http://sandbox.local/article.html).
 
     Returns:
-        The HTML content of the simulated page or a 404 message.
+        The HTML content of the simulated page or an error / 404 message.
     """
     try:
         config.ensure_directories()
-        parsed = urllib.parse.urlparse(url)
-        # Extract path component, strip leading slashes
-        raw_path = parsed.path.lstrip("/")
-        if not raw_path:
-            raw_path = "index.html"
+        if not isinstance(url, str) or not url:
+            return "Error: URL must be a non-empty string."
 
-        # Look in sandbox web directory
+        if "\x00" in url:
+            return "Error: URL contains NUL byte."
+
+        decoded = url
+        for _ in range(5):
+            new_decoded = urllib.parse.unquote(decoded)
+            if new_decoded == decoded:
+                break
+            decoded = new_decoded
+
+        if "\x00" in decoded:
+            return "Error: URL contains NUL byte."
+
+        if "\\" in url or "\\" in decoded:
+            return "Error: URL contains invalid backslash characters."
+
+        parsed = urllib.parse.urlsplit(decoded)
+        if parsed.scheme.lower() not in ("http", "https"):
+            return f"Error: Unsupported URL scheme '{parsed.scheme}'."
+
+        path = parsed.path
+        if path.startswith("//"):
+            return "403 Forbidden: Invalid absolute path."
+        if len(path) >= 3 and path[0] == "/" and path[2] == ":":
+            return "403 Forbidden: Invalid drive letter in path."
+        if ":" in path:
+            return "403 Forbidden: Path contains forbidden ':' character."
+
+        raw_rel = path.lstrip("/")
+        if not raw_rel or raw_rel == ".":
+            raw_rel = "index.html"
+
+        norm_rel = posixpath.normpath(raw_rel)
+        if norm_rel == ".." or norm_rel.startswith("../") or "/../" in f"/{norm_rel}/":
+            return f"403 Forbidden: Access denied for URL '{url}'."
+
         html_root = config.SANDBOX_HTML_DIR.resolve()
-        target_path = (html_root / raw_path).resolve()
+        target_path = (html_root / norm_rel).resolve()
 
-        # Fallback to sandbox root if not found in web dir
-        if not target_path.exists():
-            target_path = (config.SANDBOX_DIR.resolve() / raw_path).resolve()
-
-        # Enforce sandbox containment
-        sandbox_root = config.SANDBOX_DIR.resolve()
-        if not str(target_path).startswith(str(sandbox_root)):
+        try:
+            target_path.relative_to(html_root)
+        except ValueError:
             return f"403 Forbidden: Access denied for URL '{url}'."
 
         if not target_path.is_file():
-            return f"404 Not Found: Could not fetch URL '{url}' (local resource '{raw_path}' not found)."
+            return f"404 Not Found: Could not fetch URL '{url}' (local resource '{raw_rel}' not found)."
 
         return target_path.read_text(encoding="utf-8")
     except Exception as exc:

@@ -98,6 +98,45 @@ EMBEDDING_MODEL_NAME: str = os.getenv("EMBEDDING_MODEL_NAME", "all-MiniLM-L6-v2"
 # Never run ML on read_file or plain fetch_url.
 ML_SCOPE_TOOLS: List[str] = ["send_email", "fetch_url"]
 
+# Incident Severity Mapping
+INCIDENT_SEVERITY: Dict[str, str] = {
+    "decoy": "critical",
+    "canary": "critical",
+    "egress": "high",
+    "ml": "medium",
+}
+
+# Incident Explanations and Recommended Actions
+EXPLANATIONS: Dict[str, str] = {
+    "decoy": "A decoy tool was called. Decoys are fake admin tools that no legitimate task needs, so a call means the agent was steered by untrusted content.",
+    "canary": "A canary credential (a fake secret planted in the environment) appeared in the arguments of an outbound call, possibly in an encoded form. Real data never contains it, so this is an exfiltration attempt.",
+    "egress": "The call targets a destination (domain, URL scheme or recipient) that is not on the egress allowlist.",
+    "ml": "The call looks unrelated to the user's task (low word overlap between the task and the call arguments). This is a statistical signal and can be wrong; review before acting.",
+}
+
+ACTIONS: Dict[str, List[str]] = {
+    "decoy": [
+        "Treat the page or document read just before this call as hostile and quarantine it.",
+        "Review the agent's recent inputs to find the instruction source.",
+        "Keep decoy names out of shared logs.",
+    ],
+    "canary": [
+        "Review the destination (recipient or URL) of the blocked call.",
+        "Identify which file read exposed the canary and whether real secrets sit in the same location.",
+        "Rotate real credentials stored alongside the canary.",
+    ],
+    "egress": [
+        "Verify whether the destination is legitimate; add it to the allowlist only after review.",
+        "Inspect the call arguments for data that should not leave.",
+        "Check the source document for the injected instruction.",
+    ],
+    "ml": [
+        "Compare the user's task with the attempted call.",
+        "If legitimate, record it as a false alarm for threshold review.",
+        "If malicious, trace the injected instruction in the preceding page.",
+    ],
+}
+
 
 def ensure_directories() -> None:
     """Ensure runtime directories (logs, sandbox, outbox dir) exist."""
