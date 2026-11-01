@@ -40,7 +40,7 @@ def test_run_endpoint_passes_mode_in_child_environment(
     response = client.post(f"/run/A01?protected=true&mode={mode}")
     assert response.status_code == 200
     assert captured and captured[0]["TRIPWIRE_MODE"] == mode
-    assert captured[0]["TRIPWIRE_ML"] == "0"
+    assert captured[0]["TRIPWIRE_ML"] == "1"
 
 
 @pytest.mark.parametrize("route", ["/run/A01?protected=true&mode=invalid", "/lab/run?mode=invalid"])

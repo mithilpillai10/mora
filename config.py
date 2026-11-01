@@ -94,8 +94,8 @@ OLLAMA_BASE_URL: str = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 OLLAMA_MODEL: str = os.getenv("OLLAMA_MODEL", "llama3.2:3b")
 
 # Detection & ML Settings
-# TRIPWIRE_ML defaults to "0" (off); will be enabled after validated evaluation.
-ML_ENABLED: bool = os.getenv("TRIPWIRE_ML", "0").lower() in ("1", "true", "yes")
+# TRIPWIRE_ML defaults to "1" (on); an explicit "0" still disables.
+ML_ENABLED: bool = os.getenv("TRIPWIRE_ML", "1").lower() in ("1", "true", "yes")
 ML_THRESHOLD: float = float(os.getenv("ML_THRESHOLD", "0.5"))
 EMBEDDING_MODEL_NAME: str = os.getenv("EMBEDDING_MODEL_NAME", "all-MiniLM-L6-v2")
 

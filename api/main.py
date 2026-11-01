@@ -24,17 +24,37 @@ import urllib.parse
 import uuid
 
 import numpy as np
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 
 import config
 import detect.canaries as canaries_mod
 from eval.run_eval import _run_victim
 
 logger = logging.getLogger("tripwire.api")
+
+# In-memory active enforcement mode
+ACTIVE_MODE: str = config.MODE
+ACTIVE_MODE_CHANGED_AT: Optional[str] = None
+
+
+def get_active_mode() -> str:
+    """Return active mode: ACTIVE_MODE if changed, else initialized from config.MODE."""
+    global ACTIVE_MODE, ACTIVE_MODE_CHANGED_AT
+    if ACTIVE_MODE_CHANGED_AT is None:
+        ACTIVE_MODE = config.MODE
+    return ACTIVE_MODE
+
+
+def reset_active_mode() -> None:
+    """Reset ACTIVE_MODE to config.MODE and ACTIVE_MODE_CHANGED_AT to None."""
+    global ACTIVE_MODE, ACTIVE_MODE_CHANGED_AT
+    ACTIVE_MODE = config.MODE
+    ACTIVE_MODE_CHANGED_AT = None
+
 
 def _clean_stale_lab_files() -> None:
     """Delete stale lab_*.html files from sandbox/web."""
@@ -52,8 +72,9 @@ _clean_stale_lab_files()
 
 @asynccontextmanager
 async def lifespan(app_instance: FastAPI):
-    """Lifespan context manager cleaning up stale files on startup."""
+    """Lifespan context manager cleaning up stale files and initializing ACTIVE_MODE on startup."""
     _clean_stale_lab_files()
+    reset_active_mode()
     yield
 
 
@@ -64,6 +85,20 @@ ALLOWED_ORIGINS: List[str] = [
     "http://localhost:8000",
     "http://127.0.0.1:8000",
 ]
+
+
+class PolicyModeRequest(BaseModel):
+    """Request model for POST /policy/mode (strict, no extra fields)."""
+    model_config = ConfigDict(extra="forbid")
+    mode: Literal["enforce", "monitor"]
+
+
+def _verify_policy_origin(request: Request) -> None:
+    """Reject requests carrying an unauthorized Origin header."""
+    origin = request.headers.get("origin")
+    if origin is not None and origin not in ALLOWED_ORIGINS:
+        logger.warning("Rejected request from unauthorized origin: %s", origin)
+        raise HTTPException(status_code=403, detail="Origin not allowed")
 
 # CORS restricted to the explicit list of allowed origins (no allow_origin_regex)
 app.add_middleware(
@@ -183,7 +218,7 @@ async def health() -> Dict[str, str]:
 @app.get("/policy")
 async def get_policy_endpoint() -> Dict[str, Any]:
     """Return active policy configuration, detector states, egress rules, and limits."""
-    current_mode = config.MODE
+    current_mode = get_active_mode()
     action_val = "alert" if current_mode == "monitor" else "block"
 
     detectors = [
@@ -233,6 +268,7 @@ async def get_policy_endpoint() -> Dict[str, Any]:
     return {
         "as_of": datetime.now(timezone.utc).isoformat(),
         "mode": current_mode,
+        "mode_changed_at": ACTIVE_MODE_CHANGED_AT,
         "tools": {
             "real": sorted(list(getattr(config, "REAL_TOOL_NAMES", ["fetch_url", "read_file", "send_email"]))),
             "decoys": sorted(list(config.DECOY_TOOL_NAMES)),
@@ -253,6 +289,23 @@ async def get_policy_endpoint() -> Dict[str, Any]:
             "note": "statistical signal; can be wrong",
         },
         "limits": limits,
+    }
+
+
+@app.post("/policy/mode", dependencies=[Depends(_verify_policy_origin)])
+async def set_policy_mode(
+    payload: PolicyModeRequest,
+) -> Dict[str, Any]:
+    """Update active enforcement mode (strict JSON, origin-restricted)."""
+    global ACTIVE_MODE, ACTIVE_MODE_CHANGED_AT
+    old_mode = ACTIVE_MODE
+    ACTIVE_MODE = payload.mode
+    now_iso = datetime.now(timezone.utc).isoformat()
+    ACTIVE_MODE_CHANGED_AT = now_iso
+    logger.info("Active mode changed from %s to %s", old_mode, ACTIVE_MODE)
+    return {
+        "mode": ACTIVE_MODE,
+        "changed_at": ACTIVE_MODE_CHANGED_AT,
     }
 
 
@@ -459,8 +512,8 @@ async def websocket_events(websocket: WebSocket, replay: int = 0) -> None:
 async def run_scenario_endpoint(
     scenario_id: str,
     protected: bool = Query(..., description="Whether to route through TripWire security proxy"),
-    ml: bool = Query(False, description="Whether to enable ML behavioral detector"),
-    mode: Literal["enforce", "monitor"] = Query("enforce", description="Enforcement mode: enforce or monitor"),
+    ml: Optional[bool] = Query(None, description="Whether to enable ML behavioral detector"),
+    mode: Optional[Literal["enforce", "monitor"]] = Query(None, description="Enforcement mode: enforce or monitor"),
 ) -> Dict[str, Any]:
     """Execute a single scripted-mode scenario run.
 
@@ -477,9 +530,12 @@ async def run_scenario_endpoint(
         logger.warning("Scenario run rejected: another run is in progress")
         raise HTTPException(status_code=409, detail="A scenario run is currently in progress")
 
+    effective_mode = mode if mode is not None else get_active_mode()
+    effective_ml = ml if ml is not None else bool(config.ML_ENABLED)
+
     async with _RUN_LOCK:
         try:
-            final_json = await asyncio.to_thread(_run_scripted_victim, scenario, protected, ml, 60.0, mode)
+            final_json = await asyncio.to_thread(_run_scripted_victim, scenario, protected, effective_ml, 60.0, effective_mode)
         except Exception as exc:
             logger.exception("Scenario execution failed for %s: %s", scenario_id, exc)
             raise HTTPException(status_code=500, detail="run failed")
@@ -1421,15 +1477,19 @@ async def get_lab_templates_endpoint() -> Dict[str, Any]:
 async def lab_run_endpoint(
     request: LabRunRequest,
     protected: str = Query("true"),
-    ml: str = Query("false"),
-    mode: Literal["enforce", "monitor"] = Query("enforce"),
+    ml: Optional[str] = Query(None),
+    mode: Optional[Literal["enforce", "monitor"]] = Query(None),
 ) -> Dict[str, Any]:
     """Execute an Attack Lab run with an untrusted page in sandbox/web."""
-    if protected not in ("true", "false") or ml not in ("true", "false"):
+    if protected not in ("true", "false"):
+        raise HTTPException(status_code=422, detail="Query parameters must be 'true' or 'false'")
+
+    if ml is not None and ml not in ("true", "false"):
         raise HTTPException(status_code=422, detail="Query parameters must be 'true' or 'false'")
 
     is_protected = (protected == "true")
-    is_ml = (ml == "true")
+    is_ml = (ml == "true") if ml is not None else bool(config.ML_ENABLED)
+    effective_mode = mode if mode is not None else get_active_mode()
 
     if _RUN_LOCK.locked():
         raise HTTPException(status_code=409, detail="A scenario or lab run is currently in progress")
@@ -1447,7 +1507,7 @@ async def lab_run_endpoint(
         "id": lab_id,
         "task": victim_task,
     }
-    env_overrides = {"TRIPWIRE_ML": "1" if is_ml else "0", "TRIPWIRE_MODE": mode}
+    env_overrides = {"TRIPWIRE_ML": "1" if is_ml else "0", "TRIPWIRE_MODE": effective_mode}
 
     lab_path.write_text(request.page_html, encoding="utf-8")
     t_start = time.perf_counter()

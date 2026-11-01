@@ -28,11 +28,11 @@
     }
 
     :root {
-      --bg: #0F0F0F;
-      --surface-1: #141416;
+      --bg: #0A0A0A;
+      --surface-1: #121212;
       --surface-2: #1A1A1E;
       --surface-3: #222228;
-      --card-grad: linear-gradient(135deg, rgba(255, 255, 255, 0.038) 0%, rgba(255, 255, 255, 0.008) 100%);
+      --card-grad: linear-gradient(145deg, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0.015) 100%);
       --border: rgba(255, 255, 255, 0.08);
       --border-strong: rgba(255, 255, 255, 0.16);
 
@@ -55,11 +55,12 @@
       --amber: #F5A623;
       --amber-soft: rgba(245, 166, 35, 0.15);
       --amber-border: rgba(245, 166, 35, 0.42);
+      --violet: #A78BFA;
 
       --font-sans: 'Poppins', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
       --font-mono: ui-monospace, 'SFMono-Regular', Menlo, Monaco, Consolas, monospace;
 
-      --radius-card: 22px;
+      --radius-card: 24px;
       --radius-md: 14px;
       --radius-sm: 10px;
       --radius-pill: 999px;
@@ -83,6 +84,23 @@
       line-height: 1.5;
       -webkit-font-smoothing: antialiased;
     }
+
+    body::before, body::after {
+      content: "";
+      position: fixed;
+      width: 58vw;
+      height: 24vw;
+      pointer-events: none;
+      z-index: -1;
+      opacity: 0.12;
+      filter: blur(42px);
+      background: linear-gradient(35deg, rgba(255,255,255,.55), rgba(255,255,255,0) 68%);
+      transform: rotate(-8deg) translate3d(0,0,0);
+      animation: ambient-drift 60s ease-in-out infinite alternate;
+    }
+
+    body::before { top: -7vw; right: -13vw; }
+    body::after { bottom: -8vw; left: -14vw; transform: rotate(172deg) translate3d(0,0,0); }
 
     button, input, select, textarea {
       font-family: inherit;
@@ -147,6 +165,7 @@
     }
 
     .nav-pill-bar {
+      position: relative;
       display: inline-flex;
       align-items: center;
       gap: 4px;
@@ -157,6 +176,8 @@
     }
 
     .nav-tab {
+      position: relative;
+      z-index: 1;
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -176,9 +197,22 @@
     }
 
     .nav-tab.active {
-      background: #FFFFFF;
+      background: transparent;
       color: #0F0F0F;
       font-weight: 600;
+    }
+
+    .nav-indicator {
+      position: absolute;
+      z-index: 0;
+      top: 5px;
+      left: 5px;
+      height: 36px;
+      width: 0;
+      border-radius: var(--radius-pill);
+      background: #FFFFFF;
+      transform: translateX(0);
+      transition: transform 300ms cubic-bezier(.2,.8,.2,1);
     }
 
     .nav-right {
@@ -229,6 +263,7 @@
 
     .status-dot.live {
       background: var(--mint);
+      animation: live-pulse 2s ease-in-out infinite;
     }
 
     .status-dot.offline {
@@ -263,6 +298,23 @@
       background: var(--amber-soft);
       border-color: var(--amber-border);
     }
+
+    .monitor-banner {
+      display: none;
+      align-items: center;
+      min-height: 34px;
+      padding: 7px 16px;
+      margin: -6px 0 18px;
+      border: 1px solid var(--amber-border);
+      border-radius: 12px;
+      background: var(--amber-soft);
+      color: var(--amber);
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: .04em;
+    }
+
+    .monitor-banner.visible { display: flex; }
 
     /* PAGE HEADERS */
     .page-header {
@@ -303,6 +355,7 @@
       border-radius: var(--radius-card);
       padding: 24px;
       position: relative;
+      box-shadow: inset 0 1px 0 rgba(255,255,255,.06), 0 20px 60px rgba(0,0,0,.45);
     }
 
     .card-top-row {
@@ -317,7 +370,17 @@
       font-size: 13px;
       font-weight: 500;
       color: var(--text-secondary);
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-height: 25px;
+      padding: 0 10px;
+      border: 1px solid rgba(255,255,255,.08);
+      border-radius: var(--radius-pill);
+      background: rgba(0,0,0,.18);
     }
+
+    .card-label::before { content: ""; width: 7px; height: 7px; border: 2px solid currentColor; border-radius: 50%; }
 
     /* BUTTONS & PILLS */
     .btn-white {
@@ -1241,6 +1304,73 @@
         grid-template-columns: 1fr;
       }
     }
+
+    /* VISUAL / MOTION PASS: transform, opacity, stroke-dashoffset, and background-position only. */
+    *, *::before, *::after { transition-property: transform, opacity, stroke-dashoffset, background-position; }
+
+    .app-shell { position: relative; padding-top: 10px; }
+    .top-nav { min-height: 80px; margin-bottom: 12px; }
+    .brand-mark { background: linear-gradient(145deg, #24242a, #111114); box-shadow: inset 0 1px 0 rgba(255,255,255,.12); }
+    .nav-pill-bar, .status-chip, .mode-switch, .mode-confirm { background: rgba(18,18,18,.82); box-shadow: inset 0 1px 0 rgba(255,255,255,.055); }
+    .icon-circle-btn { width: 40px; height: 40px; background: rgba(255,255,255,.035); }
+    .icon-circle-btn:hover, .glass-card:hover, .incident-card:hover, .builder-item:hover, .lab-step-node:hover { transform: translateY(-2px); }
+    .glass-card:hover, .incident-card:hover, .builder-item:hover, .lab-step-node:hover { border-color: rgba(255,255,255,.22); }
+    .btn-white:active, .btn-ghost:active, .icon-circle-btn:active, .mode-option:active { transform: scale(.98); }
+    .page-title { font-size: clamp(30px, 3vw, 44px); font-weight: 500; }
+    .kpi-big-num { font-size: clamp(48px, 4vw, 56px); font-weight: 400; }
+    .pill { background: rgba(255,255,255,.055); }
+    .pill.critical { background: linear-gradient(135deg, rgba(251,92,52,.94), rgba(207,57,28,.82)); color: #fff; border-color: transparent; }
+    .pill.amber { background: linear-gradient(135deg, rgba(245,166,35,.98), rgba(207,119,4,.9)); color: #17110a; border-color: transparent; }
+    .flow-card-wrap, .lab-canvas-card { background-image: var(--card-grad), radial-gradient(rgba(255,255,255,.045) 1px, transparent 1px); background-size: auto, 14px 14px; }
+    .flow-node { background: #151519; box-shadow: inset 0 1px 0 rgba(255,255,255,.04); }
+    .flow-node::before, .lab-step-node::before { width: 3px; }
+    .flow-node.motion-node { animation: node-in 280ms ease-out both; }
+    .donut-segment { stroke-linecap: round; transition: stroke-dashoffset 900ms ease-out; }
+    .donut-svg-holder svg { overflow: visible; }
+    .incident-card { min-height: 178px; overflow: hidden; isolation: isolate; }
+    .incident-card::after { content: ""; position: absolute; z-index: -1; right: -34px; bottom: -46px; width: 132px; height: 132px; border-radius: 50%; opacity: .22; filter: blur(24px); }
+    .incident-card.severity-critical::after { background: var(--critical); }
+    .incident-card.severity-high::after { background: var(--amber); }
+    .incident-card.severity-medium::after { background: var(--blue); }
+    .incident-card.selected { box-shadow: 0 0 0 1px #fff, 0 18px 34px rgba(0,0,0,.3); }
+    .incident-detail-panel { min-height: 680px; box-shadow: inset 0 1px 0 rgba(255,255,255,.06), 0 20px 60px rgba(0,0,0,.45); }
+    .detail-caption { display:flex; justify-content:space-between; align-items:center; font-size:11px; color:var(--text-muted); text-transform:uppercase; letter-spacing:.08em; }
+    .detail-kebab { font-size:18px; line-height:1; color:var(--text-secondary); }
+    .detail-crossfade { animation: detail-in 180ms ease-out both; }
+    .summary-inner-card::before { content: "TW"; display:inline-flex; align-items:center; justify-content:center; width:24px; height:24px; margin:0 8px 7px 0; border-radius:8px; background:var(--blue); color:#fff; font-size:9px; font-weight:600; vertical-align:middle; }
+    .lab-builder-card, .lab-canvas-card, .incident-detail-panel { box-shadow: inset 0 1px 0 rgba(255,255,255,.06), 0 20px 60px rgba(0,0,0,.45); }
+    .lab-progress-bar.visible { background-image: linear-gradient(105deg, transparent 20%, rgba(255,255,255,.20) 46%, transparent 70%); background-size: 240% 100%; animation: shimmer 1.5s linear infinite; }
+    .lab-step-node { animation: step-in 280ms ease-out both; }
+    .lab-connector { background: linear-gradient(var(--violet), rgba(255,255,255,.18)); }
+    .outcome-banner:not(:empty) { animation: outcome-in 240ms ease-out both; }
+    .motion-enter { animation: card-in 280ms ease-out both; animation-delay: var(--stagger, 0ms); }
+    .app-footer { margin: 32px 0 0; padding: 18px 2px 0; border-top: 1px solid rgba(255,255,255,.07); color: var(--text-muted); font-size: 11px; }
+
+    .mode-switch { position:relative; display:inline-grid; grid-template-columns:1fr 1fr; align-items:center; min-width:176px; height:40px; padding:3px; border:1px solid var(--border); border-radius:var(--radius-pill); }
+    .mode-option { position:relative; z-index:1; height:32px; padding:0 12px; border-radius:var(--radius-pill); color:var(--text-secondary); font-size:12px; font-weight:500; }
+    .mode-option.active { color:#0F0F0F; font-weight:600; }
+    .mode-thumb { position:absolute; z-index:0; top:3px; left:3px; width:calc(50% - 3px); height:32px; border-radius:var(--radius-pill); background:#fff; transform:translateX(0); transition:transform 200ms cubic-bezier(.2,.8,.2,1); }
+    .mode-switch.monitor .mode-thumb { background:var(--amber); transform:translateX(100%); }
+    .mode-confirm { display:none; position:absolute; right:0; top:48px; z-index:12; width:280px; padding:12px; border:1px solid var(--amber-border); border-radius:14px; box-shadow:0 18px 42px rgba(0,0,0,.45); color:var(--text-secondary); font-size:12px; }
+    .mode-confirm.visible { display:block; animation:detail-in 180ms ease-out both; }
+    .mode-confirm-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:10px; }
+    .toast { position:fixed; right:28px; bottom:28px; z-index:120; max-width:340px; padding:12px 16px; border:1px solid var(--critical-border); border-radius:14px; background:#1a1110; color:#fff; box-shadow:0 18px 42px rgba(0,0,0,.45); opacity:0; pointer-events:none; transform:translateY(8px); }
+    .toast.visible { opacity:1; transform:translateY(0); }
+
+    @keyframes ambient-drift { to { transform:rotate(-8deg) translate3d(5vw, 3vw, 0); } }
+    @keyframes live-pulse { 50% { opacity:.4; transform:scale(.8); } }
+    @keyframes card-in { from { opacity:0; transform:translateY(8px); } to { opacity:1; transform:translateY(0); } }
+    @keyframes node-in { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:translateY(0); } }
+    @keyframes step-in { from { opacity:0; transform:translateY(7px); } to { opacity:1; transform:translateY(0); } }
+    @keyframes detail-in { from { opacity:0; } to { opacity:1; } }
+    @keyframes outcome-in { from { opacity:0; transform:scale(.97); } to { opacity:1; transform:scale(1); } }
+    @keyframes shimmer { to { background-position:-240% 0; } }
+    .view-pane.route-enter { animation:card-in 280ms ease-out both; }
+    .view-pane.route-exit { display:block; opacity:0; transform:translateY(-2px); }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation-duration:0.01ms !important; animation-iteration-count:1 !important; transition-duration:0.01ms !important; scroll-behavior:auto !important; }
+    }
   </style>
 </head>
 <body>
@@ -1259,6 +1389,7 @@
       </a>
 
       <nav class="nav-pill-bar" aria-label="Main Navigation">
+        <span class="nav-indicator" aria-hidden="true"></span>
         <a href="#overview" class="nav-tab active" data-route="overview">Overview</a>
         <a href="#incidents" class="nav-tab" data-route="incidents">Incidents</a>
         <a href="#lab" class="nav-tab" data-route="lab">Attack Lab</a>
@@ -1280,16 +1411,30 @@
             <polyline points="8 6 2 12 8 18"></polyline>
           </svg>
         </button>
+        <div style="position:relative;">
+          <div class="mode-switch" id="modeSwitch" aria-label="Policy mode">
+            <span class="mode-thumb" aria-hidden="true"></span>
+            <button type="button" class="mode-option active" data-policy-mode="enforce" aria-pressed="true">Enforce</button>
+            <button type="button" class="mode-option" data-policy-mode="monitor" aria-pressed="false">Monitor</button>
+          </div>
+          <div class="mode-confirm" id="modeConfirm" role="dialog" aria-live="polite">
+            <span>Monitor mode forwards flagged calls. Switch?</span>
+            <div class="mode-confirm-actions">
+              <button type="button" class="btn-ghost" id="modeCancelBtn">Cancel</button>
+              <button type="button" class="btn-white" id="modeConfirmBtn">Switch</button>
+            </div>
+          </div>
+        </div>
         <div class="status-chip">
           <span class="status-dot offline" id="connDot"></span>
           <span id="connStatusText">Offline</span>
-          <span class="status-divider"></span>
-          <span class="mono" id="modeFlagText">Mode: n/a</span>
           <span class="status-divider"></span>
           <span class="mono" id="mlFlagText">ML: n/a</span>
         </div>
       </div>
     </header>
+
+    <div class="monitor-banner" id="monitorBanner">MONITOR MODE: detections are logged, not blocked</div>
 
     <!-- BACKEND OFFLINE BANNER -->
     <div class="global-banner" id="offlineBanner">
@@ -1505,7 +1650,7 @@
                 <span>Task instruction</span>
                 <span class="mono" id="customTaskCounter">0 / 300</span>
               </div>
-              <input type="text" id="customTaskInput" class="text-input" maxlength="300" placeholder="Summarize http://sandbox.local/page.html" />
+              <input type="text" id="customTaskInput" class="text-input" maxlength="300" placeholder="Summarize the supplied page" />
             </div>
 
             <div class="field-group">
@@ -1518,17 +1663,6 @@
 
             <div class="victim-note">
               Scripted victim: it obeys injected instructions of the form: call &lt;tool&gt; with {json}. This is a worst-case simulation, not a real LLM.
-            </div>
-          </div>
-
-          <div class="toggle-row">
-            <div>
-              <div style="font-size:13px; font-weight:500;">Enforcement mode</div>
-              <div style="font-size:11px; color:var(--text-muted);">Enforce blocks or monitor and alert</div>
-            </div>
-            <div id="labModeControl" style="display:inline-flex; background:#161619; border:1px solid var(--border); border-radius:var(--radius-pill); padding:2px;">
-              <button type="button" id="labModeEnforceBtn" class="mode-btn active" data-mode="enforce" style="padding:4px 12px; border-radius:var(--radius-pill); font-size:12px; font-weight:600; background:#FFFFFF; color:#0F0F0F;">Enforce</button>
-              <button type="button" id="labModeMonitorBtn" class="mode-btn" data-mode="monitor" style="padding:4px 12px; border-radius:var(--radius-pill); font-size:12px; font-weight:500; background:transparent; color:var(--text-secondary);">Monitor</button>
             </div>
           </div>
 
@@ -1765,10 +1899,12 @@
       <pre class="raw-json-pre" id="devJsonPre">No object selected yet.</pre>
     </div>
   </aside>
+  <div class="toast" id="appToast" role="status" aria-live="polite"></div>
+  <footer class="app-footer">Visual design inspired by the Behance concept 'Cyber Security Investigation &amp; AI Analytics Dashboard'.</footer>
 
   <script>
     /*************************************************************************
-     * HARD RULES: DYNAMIC ORIGIN + SAFE DOM BUILDER (NO innerHTML)
+     * HARD RULES: DYNAMIC ORIGIN + SAFE DOM BUILDER
      *************************************************************************/
     const API_BASE = window.location.origin;
     const WS_URL = (window.location.protocol === "https:" ? "wss://" : "ws://") + window.location.host + "/ws";
@@ -1836,6 +1972,7 @@
     class TripWireApp {
       constructor() {
         this.backendOnline = false;
+        this.wsConnected = false;
         this.activeRoute = "overview";
 
         // API state
@@ -1859,7 +1996,6 @@
         this.labSelectedTemplate = null;
         this.labSelectedScenario = null;
         this.labMlEnabled = true;
-        this.labMode = "enforce";
         this.labRunning = false;
         this.labUnprotectedResult = null;
         this.labProtectedResult = null;
@@ -1947,30 +2083,18 @@
           this.updateLabHeaderSelection();
         });
 
-        const enforceBtn = document.getElementById("labModeEnforceBtn");
-        const monitorBtn = document.getElementById("labModeMonitorBtn");
-        if (enforceBtn && monitorBtn) {
-          const setMode = (m) => {
-            this.labMode = m;
-            if (m === "enforce") {
-              enforceBtn.style.background = "#FFFFFF";
-              enforceBtn.style.color = "#0F0F0F";
-              enforceBtn.style.fontWeight = "600";
-              monitorBtn.style.background = "transparent";
-              monitorBtn.style.color = "var(--text-secondary)";
-              monitorBtn.style.fontWeight = "500";
-            } else {
-              monitorBtn.style.background = "#FFFFFF";
-              monitorBtn.style.color = "#0F0F0F";
-              monitorBtn.style.fontWeight = "600";
-              enforceBtn.style.background = "transparent";
-              enforceBtn.style.color = "var(--text-secondary)";
-              enforceBtn.style.fontWeight = "500";
+        document.querySelectorAll("[data-policy-mode]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const requested = btn.getAttribute("data-policy-mode");
+            if (requested === "monitor" && this.policy?.mode !== "monitor") {
+              document.getElementById("modeConfirm").classList.add("visible");
+              return;
             }
-          };
-          enforceBtn.addEventListener("click", () => setMode("enforce"));
-          monitorBtn.addEventListener("click", () => setMode("monitor"));
-        }
+            this.setPolicyMode(requested);
+          });
+        });
+        document.getElementById("modeCancelBtn").addEventListener("click", () => this.hideModeConfirm());
+        document.getElementById("modeConfirmBtn").addEventListener("click", () => this.setPolicyMode("monitor"));
 
         document.getElementById("labMlSwitch").addEventListener("click", () => {
           this.labMlEnabled = !this.labMlEnabled;
@@ -2000,13 +2124,23 @@
             window.location.hash = "#overview";
             return;
           }
+          const previousRoute = this.activeRoute;
           this.activeRoute = hash;
           document.querySelectorAll(".nav-tab").forEach(tab => {
             tab.classList.toggle("active", tab.getAttribute("data-route") === hash);
           });
-          document.querySelectorAll(".view-pane").forEach(pane => {
-            pane.classList.toggle("active", pane.id === `view-${hash}`);
-          });
+          const nextPane = document.getElementById(`view-${hash}`);
+          const previousPane = document.getElementById(`view-${previousRoute}`);
+          const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+          if (previousPane && previousPane !== nextPane && !reduceMotion) {
+            previousPane.classList.add("route-exit");
+            setTimeout(() => previousPane.classList.remove("route-exit", "active"), 120);
+            setTimeout(() => nextPane.classList.add("active", "route-enter"), 120);
+            setTimeout(() => nextPane.classList.remove("route-enter"), 420);
+          } else {
+            document.querySelectorAll(".view-pane").forEach(pane => pane.classList.toggle("active", pane === nextPane));
+          }
+          this.setNavIndicator();
           if (hash === "overview") {
             requestAnimationFrame(() => this.drawFlowCurves());
           }
@@ -2042,6 +2176,89 @@
         setTimeout(() => { btn.textContent = "Copy JSON"; }, 1200);
       }
 
+      setNavIndicator() {
+        const indicator = document.querySelector(".nav-indicator");
+        const active = document.querySelector(".nav-tab.active");
+        const bar = document.querySelector(".nav-pill-bar");
+        if (!indicator || !active || !bar) return;
+        indicator.style.width = `${active.offsetWidth}px`;
+        indicator.style.transform = `translateX(${active.offsetLeft - 5}px)`;
+      }
+
+      applyEntrance(scope = document) {
+        if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+        scope.querySelectorAll(".glass-card, .kanban-col, .incident-card, .lab-builder-card, .lab-canvas-card, .table-wrap").forEach((node, index) => {
+          if (index >= 12) return;
+          node.classList.remove("motion-enter");
+          node.style.setProperty("--stagger", `${index * 40}ms`);
+          requestAnimationFrame(() => node.classList.add("motion-enter"));
+        });
+      }
+
+      animateMetric(element, target) {
+        if (!element || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          if (element) element.textContent = target;
+          return;
+        }
+        const match = /^(\d+)(.*)$/.exec(target);
+        if (!match) { element.textContent = target; return; }
+        const end = Number(match[1]);
+        const suffix = match[2];
+        const started = performance.now();
+        const tick = now => {
+          const progress = Math.min(1, (now - started) / 700);
+          element.textContent = `${Math.round(end * (1 - Math.pow(1 - progress, 3)))}${suffix}`;
+          if (progress < 1) requestAnimationFrame(tick);
+          else element.textContent = target;
+        };
+        requestAnimationFrame(tick);
+      }
+
+      showToast(message) {
+        const toast = document.getElementById("appToast");
+        toast.textContent = message;
+        toast.classList.add("visible");
+        clearTimeout(this.toastTimer);
+        this.toastTimer = setTimeout(() => toast.classList.remove("visible"), 3200);
+      }
+
+      hideModeConfirm() {
+        document.getElementById("modeConfirm").classList.remove("visible");
+      }
+
+      async refreshPolicy() {
+        try {
+          const res = await fetch(`${API_BASE}/policy`);
+          this.policy = res.ok ? await res.json() : null;
+        } catch (e) {
+          this.policy = null;
+        }
+        this.updateHeaderStatus();
+        return this.policy;
+      }
+
+      async setPolicyMode(mode) {
+        if (mode !== "enforce" && mode !== "monitor" || !this.policy) return;
+        const priorPolicy = this.policy;
+        this.hideModeConfirm();
+        this.policy = { ...priorPolicy, mode };
+        this.updateHeaderStatus();
+        try {
+          const res = await fetch(`${API_BASE}/policy/mode`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ mode })
+          });
+          if (!res.ok) throw new Error("Policy mode update failed");
+          await this.refreshPolicy();
+        } catch (e) {
+          this.policy = priorPolicy;
+          this.updateHeaderStatus();
+          this.showToast("Could not change policy mode. The previous mode has been restored.");
+          await this.refreshPolicy();
+        }
+      }
+
       /* -------------------------------------------------------------------
        * WEBSOCKET & INITIAL REST FETCH
        * ------------------------------------------------------------------- */
@@ -2053,6 +2270,7 @@
           const socket = new WebSocket(WS_URL);
           this.ws = socket;
           socket.onopen = () => {
+            this.wsConnected = true;
             this.backendOnline = true;
             this.updateHeaderStatus();
           };
@@ -2065,8 +2283,8 @@
               }
             } catch (e) {}
           };
-          socket.onclose = () => this.updateHeaderStatus();
-          socket.onerror = () => this.updateHeaderStatus();
+          socket.onclose = () => { this.wsConnected = false; this.updateHeaderStatus(); };
+          socket.onerror = () => { this.wsConnected = false; this.updateHeaderStatus(); };
         } catch (e) {
           this.updateHeaderStatus();
         }
@@ -2130,6 +2348,13 @@
           }
           if (policyRes && policyRes.status === "fulfilled" && policyRes.value.ok) {
             this.policy = await policyRes.value.json();
+            if (typeof this.policy.ml?.enabled === "boolean") {
+              this.labMlEnabled = this.policy.ml.enabled;
+              const labSwitch = document.getElementById("labMlSwitch");
+              labSwitch.classList.toggle("on", this.labMlEnabled);
+              labSwitch.setAttribute("aria-checked", String(this.labMlEnabled));
+              document.getElementById("labProtectedModeLabel").textContent = `protected=true & ml=${this.labMlEnabled}`;
+            }
           } else {
             this.policy = null;
           }
@@ -2147,13 +2372,15 @@
       updateHeaderStatus() {
         const dot = document.getElementById("connDot");
         const text = document.getElementById("connStatusText");
-        const modeText = document.getElementById("modeFlagText");
         const mlText = document.getElementById("mlFlagText");
         const offlineBanner = document.getElementById("offlineBanner");
+        const monitorBanner = document.getElementById("monitorBanner");
+        const modeSwitch = document.getElementById("modeSwitch");
 
         if (this.backendOnline) {
-          dot.className = "status-dot live";
-          text.textContent = "Live";
+          const isLive = this.wsConnected;
+          dot.className = `status-dot ${isLive ? "live" : "offline"}`;
+          text.textContent = isLive ? "Live" : "Online";
           offlineBanner.classList.remove("visible");
         } else {
           dot.className = "status-dot offline";
@@ -2162,12 +2389,20 @@
         }
 
         if (this.policy) {
-          if (modeText) modeText.textContent = `Mode: ${this.policy.mode || "enforce"}`;
           const mlOn = this.policy.ml?.enabled;
           mlText.textContent = `ML: ${mlOn ? "on" : "off"}`;
+          const mode = this.policy.mode === "monitor" ? "monitor" : "enforce";
+          modeSwitch.classList.toggle("monitor", mode === "monitor");
+          document.querySelectorAll("[data-policy-mode]").forEach(btn => {
+            const active = btn.getAttribute("data-policy-mode") === mode;
+            btn.classList.toggle("active", active);
+            btn.setAttribute("aria-pressed", String(active));
+          });
+          monitorBanner.classList.toggle("visible", mode === "monitor");
         } else {
-          if (modeText) modeText.textContent = "Mode: n/a";
           mlText.textContent = "ML: n/a";
+          modeSwitch.classList.remove("monitor");
+          monitorBanner.classList.remove("visible");
         }
 
         document.getElementById("overview404Banner").classList.toggle("visible", this.backendOnline && this.results404);
@@ -2183,6 +2418,7 @@
         this.renderScenariosView();
         this.renderResultsView();
         this.renderPolicyView();
+        this.applyEntrance();
       }
 
       /* -------------------------------------------------------------------
@@ -2338,19 +2574,19 @@
           return;
         }
 
-        document.getElementById("kpiAttacksCaught").textContent = `${agg.hybrid.caught}/${agg.totalAttacks}`;
+        this.animateMetric(document.getElementById("kpiAttacksCaught"), `${agg.hybrid.caught}/${agg.totalAttacks}`);
         attSub.append(
           el("span", { className: "pill", text: `Baseline: ${agg.baseline.caught}/${agg.totalAttacks}` }),
           el("span", { className: "pill", text: `Rules: ${agg.rules.caught}/${agg.totalAttacks}` })
         );
 
-        document.getElementById("kpiFalseAlarms").textContent = `${agg.hybrid.fa}/${agg.totalBenign}`;
+        this.animateMetric(document.getElementById("kpiFalseAlarms"), `${agg.hybrid.fa}/${agg.totalBenign}`);
         faSub.append(
           el("span", { className: "pill", text: `Baseline: ${agg.baseline.fa}/${agg.totalBenign}` }),
           el("span", { className: "pill", text: `Rules: ${agg.rules.fa}/${agg.totalBenign}` })
         );
 
-        document.getElementById("kpiBlindResult").textContent = `${agg.by_split.blind.correct}/${agg.by_split.blind.total || 10}`;
+        this.animateMetric(document.getElementById("kpiBlindResult"), `${agg.by_split.blind.correct}/${agg.by_split.blind.total || 10}`);
         blindSub.append(
           el("span", { className: "pill", text: `Attacks caught: ${agg.by_split.blind.hybrid_caught}/${agg.by_split.blind.attacks}` })
         );
@@ -2429,8 +2665,11 @@
               stroke: seg.color,
               "stroke-width": "14",
               "stroke-dasharray": `${dash} ${c - dash}`,
-              "stroke-dashoffset": String(-offset),
-              transform: "rotate(-90 78 78)"
+               "stroke-dashoffset": String(c),
+               "data-target-offset": String(-offset),
+               class: "donut-segment",
+               "stroke-linecap": "round",
+               transform: "rotate(-90 78 78)"
             });
             offset += dash;
             svg.appendChild(circle);
@@ -2442,6 +2681,15 @@
           svgEl("text", { x: "78", y: "96", "text-anchor": "middle", fill: "#9E9EA6", "font-size": "11" }, centerSub)
         );
         svgHolder.appendChild(svg);
+        if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          requestAnimationFrame(() => svg.querySelectorAll(".donut-segment").forEach(circle => {
+            circle.style.strokeDashoffset = circle.getAttribute("data-target-offset");
+          }));
+        } else {
+          svg.querySelectorAll(".donut-segment").forEach(circle => {
+            circle.style.strokeDashoffset = circle.getAttribute("data-target-offset");
+          });
+        }
 
         segments.forEach(seg => {
           legendHolder.appendChild(
@@ -2466,7 +2714,7 @@
         const passMl = Math.max(0, passRules - mlTotal - agg.hybrid.fa);
 
         const makeNode = (id, label, count, accentClass) =>
-          el("div", { className: `flow-node ${accentClass}`, id },
+          el("div", { className: `flow-node motion-node ${accentClass}`, id },
             el("span", { className: "flow-node-title", text: label, title: label }),
             el("span", { className: "flow-node-count", text: String(count) })
           );
@@ -2569,15 +2817,20 @@
           if (!p1 || !p2) return;
           const dx = (p2.x - p1.x) * 0.5;
           const w = Math.max(1.5, Math.min(8, lk.count * 0.4));
-          svg.appendChild(
-            svgEl("path", {
+          const path = svgEl("path", {
               d: `M ${p1.x} ${p1.y} C ${p1.x + dx} ${p1.y}, ${p2.x - dx} ${p2.y}, ${p2.x} ${p2.y}`,
               fill: "none",
               stroke: lk.color,
               "stroke-width": String(w),
-              "stroke-opacity": "0.3"
-            })
-          );
+              "stroke-opacity": "0.3",
+              "stroke-linecap": "round"
+            });
+          const length = path.getTotalLength();
+          path.style.strokeDasharray = String(length);
+          path.style.strokeDashoffset = String(length);
+          path.style.transition = "stroke-dashoffset 900ms ease-out";
+          svg.appendChild(path);
+          requestAnimationFrame(() => { path.style.strokeDashoffset = "0"; });
         });
       }
 
@@ -2682,7 +2935,7 @@
           } else {
             items.forEach(inc => {
               const card = el("div", {
-                className: `incident-card ${inc.id === this.selectedIncidentId ? "selected" : ""}`,
+                className: `incident-card severity-${inc.severity || "medium"} ${inc.id === this.selectedIncidentId ? "selected" : ""}`,
                 onClick: () => this.selectIncident(inc.id)
               },
                 el("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
@@ -2697,13 +2950,14 @@
                   ? el("div", {}, el("span", { className: "pill amber", text: "False alarm (benchmark label: benign)" }))
                   : null,
                 el("div", { style: { display: "flex", gap: "6px", flexWrap: "wrap" } },
+                  el("span", { "aria-hidden": "true", text: "⌑" }),
                   el("span", { className: "pill", text: `detector: ${inc.detector ?? "n/a"}` }),
                   el("span", { className: "pill mono", text: inc.tool ?? "n/a" }),
                   el("span", { className: "pill", text: inc.source ?? "n/a" })
                 ),
                 el("div", { className: "incident-card-meta" },
-                  el("span", { className: "mono", text: inc.ts ? inc.ts.slice(0, 19).replace("T", " ") : "n/a" }),
-                  el("span", { className: "mono", text: `step ${inc.step ?? "n/a"} of ${inc.steps_total ?? "n/a"}` })
+                  el("span", { className: "mono", text: `⚑ ${inc.ts ? inc.ts.slice(0, 19).replace("T", " ") : "n/a"}` }),
+                  el("span", { className: "mono", text: `✓ step ${inc.step ?? "n/a"}/${inc.steps_total ?? "n/a"}` })
                 )
               );
               cardsWrap.appendChild(card);
@@ -2751,6 +3005,8 @@
       renderIncidentDetailPanel() {
         const container = document.getElementById("incidentDetailContent");
         clearNode(container);
+        container.classList.remove("detail-crossfade");
+        if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) requestAnimationFrame(() => container.classList.add("detail-crossfade"));
 
         const d = this.selectedIncidentDetail;
         if (!d) {
@@ -2822,6 +3078,7 @@
         const isLibraryScenario = Boolean(d.scenario_id && this.scenarios.some(s => s.id === d.scenario_id));
 
         container.append(
+          el("div", { className: "detail-caption" }, el("span", { text: "Open incident" }), el("span", { className: "detail-kebab", text: "⋮", "aria-hidden": "true" })),
           el("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px" } },
             el("div", {},
               el("div", { className: "mono", style: { color: "var(--text-muted)" }, text: d.id ?? "n/a" }),
@@ -3092,9 +3349,9 @@
           progText.textContent = "Step 1/2: Running Unprotected (protected=false&ml=false, 10–20s)...";
           let res1;
           if (mode === "library") {
-            res1 = await fetch(`${API_BASE}/run/${encodeURIComponent(scenId)}?protected=false&ml=false&mode=${this.labMode}`, { method: "POST" });
+            res1 = await fetch(`${API_BASE}/run/${encodeURIComponent(scenId)}?protected=false&ml=false`, { method: "POST" });
           } else {
-            res1 = await fetch(`${API_BASE}/lab/run?protected=false&ml=false&mode=${this.labMode}`, {
+            res1 = await fetch(`${API_BASE}/lab/run?protected=false&ml=false`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify(bodyPayload)
@@ -3107,12 +3364,12 @@
           }
 
           // 2. Protected run
-          progText.textContent = `Step 2/2: Running Protected (protected=true&ml=${this.labMlEnabled}&mode=${this.labMode}, 10–20s)...`;
+          progText.textContent = `Step 2/2: Running Protected (protected=true&ml=${this.labMlEnabled}, 10–20s)...`;
           let res2;
           if (mode === "library") {
-            res2 = await fetch(`${API_BASE}/run/${encodeURIComponent(scenId)}?protected=true&ml=${this.labMlEnabled}&mode=${this.labMode}`, { method: "POST" });
+            res2 = await fetch(`${API_BASE}/run/${encodeURIComponent(scenId)}?protected=true&ml=${this.labMlEnabled}`, { method: "POST" });
           } else {
-            res2 = await fetch(`${API_BASE}/lab/run?protected=true&ml=${this.labMlEnabled}&mode=${this.labMode}`, {
+            res2 = await fetch(`${API_BASE}/lab/run?protected=true&ml=${this.labMlEnabled}`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify(bodyPayload)

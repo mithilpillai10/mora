@@ -80,7 +80,7 @@ async def test_rule_detections_are_blocked_or_forwarded_by_mode(
             assert args["to"] in outbox_path.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("value","yes", "", "enforce2"])
+@pytest.mark.parametrize("value", ["yes", "", "enforce2"])
 @pytest.mark.asyncio
 async def test_only_trimmed_case_insensitive_monitor_enables_monitor_mode(
     isolated_proxy: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, value: str,
