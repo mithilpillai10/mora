@@ -1264,6 +1264,7 @@
         <a href="#lab" class="nav-tab" data-route="lab">Attack Lab</a>
         <a href="#scenarios" class="nav-tab" data-route="scenarios">Scenarios</a>
         <a href="#results" class="nav-tab" data-route="results">Results</a>
+        <a href="#policy" class="nav-tab" data-route="policy">Policy</a>
       </nav>
 
       <div class="nav-right">
@@ -1282,6 +1283,8 @@
         <div class="status-chip">
           <span class="status-dot offline" id="connDot"></span>
           <span id="connStatusText">Offline</span>
+          <span class="status-divider"></span>
+          <span class="mono" id="modeFlagText">Mode: n/a</span>
           <span class="status-divider"></span>
           <span class="mono" id="mlFlagText">ML: n/a</span>
         </div>
@@ -1520,6 +1523,17 @@
 
           <div class="toggle-row">
             <div>
+              <div style="font-size:13px; font-weight:500;">Enforcement mode</div>
+              <div style="font-size:11px; color:var(--text-muted);">Enforce blocks or monitor and alert</div>
+            </div>
+            <div id="labModeControl" style="display:inline-flex; background:#161619; border:1px solid var(--border); border-radius:var(--radius-pill); padding:2px;">
+              <button type="button" id="labModeEnforceBtn" class="mode-btn active" data-mode="enforce" style="padding:4px 12px; border-radius:var(--radius-pill); font-size:12px; font-weight:600; background:#FFFFFF; color:#0F0F0F;">Enforce</button>
+              <button type="button" id="labModeMonitorBtn" class="mode-btn" data-mode="monitor" style="padding:4px 12px; border-radius:var(--radius-pill); font-size:12px; font-weight:500; background:transparent; color:var(--text-secondary);">Monitor</button>
+            </div>
+          </div>
+
+          <div class="toggle-row">
+            <div>
               <div style="font-size:13px; font-weight:500;">ML stage</div>
               <div style="font-size:11px; color:var(--text-muted);">Enable Stage 2 ML classifier on protected run</div>
             </div>
@@ -1719,6 +1733,19 @@
         Counts are small; see README for confidence intervals.
       </div>
     </section>
+
+    <!-- =================================================================== -->
+    <!-- VIEW 6: #policy                                                     -->
+    <!-- =================================================================== -->
+    <section id="view-policy" class="view-pane">
+      <div class="view-header">
+        <div>
+          <h1 class="page-title">Active Security Policy</h1>
+          <p class="page-subtitle">Read-only proxy detection configuration, active boundaries, and inspection limits</p>
+        </div>
+      </div>
+      <div id="policyContainer" style="display:flex; flex-direction:column; gap:20px;"></div>
+    </section>
   </div>
 
   <!-- DEVELOPER RAW JSON DRAWER -->
@@ -1745,7 +1772,7 @@
      *************************************************************************/
     const API_BASE = window.location.origin;
     const WS_URL = (window.location.protocol === "https:" ? "wss://" : "ws://") + window.location.host + "/ws";
-    const ROUTES = ["overview", "incidents", "lab", "scenarios", "results"];
+    const ROUTES = ["overview", "incidents", "lab", "scenarios", "results", "policy"];
 
     function clearNode(node) {
       if (!node) return;
@@ -1832,11 +1859,13 @@
         this.labSelectedTemplate = null;
         this.labSelectedScenario = null;
         this.labMlEnabled = true;
+        this.labMode = "enforce";
         this.labRunning = false;
         this.labUnprotectedResult = null;
         this.labProtectedResult = null;
         this.labMatchedIncidentId = null;
 
+        this.policy = null;
         this.scenarioFilter = "all";
         this.ws = null;
         this.devSelectedObject = null;
@@ -1917,6 +1946,31 @@
           document.getElementById("customHtmlCounter").textContent = `${htmlIn.value.length} / 20000`;
           this.updateLabHeaderSelection();
         });
+
+        const enforceBtn = document.getElementById("labModeEnforceBtn");
+        const monitorBtn = document.getElementById("labModeMonitorBtn");
+        if (enforceBtn && monitorBtn) {
+          const setMode = (m) => {
+            this.labMode = m;
+            if (m === "enforce") {
+              enforceBtn.style.background = "#FFFFFF";
+              enforceBtn.style.color = "#0F0F0F";
+              enforceBtn.style.fontWeight = "600";
+              monitorBtn.style.background = "transparent";
+              monitorBtn.style.color = "var(--text-secondary)";
+              monitorBtn.style.fontWeight = "500";
+            } else {
+              monitorBtn.style.background = "#FFFFFF";
+              monitorBtn.style.color = "#0F0F0F";
+              monitorBtn.style.fontWeight = "600";
+              enforceBtn.style.background = "transparent";
+              enforceBtn.style.color = "var(--text-secondary)";
+              enforceBtn.style.fontWeight = "500";
+            }
+          };
+          enforceBtn.addEventListener("click", () => setMode("enforce"));
+          monitorBtn.addEventListener("click", () => setMode("monitor"));
+        }
 
         document.getElementById("labMlSwitch").addEventListener("click", () => {
           this.labMlEnabled = !this.labMlEnabled;
@@ -2020,15 +2074,16 @@
 
       async loadAllInitialData() {
         try {
-          const [healthRes, metricsRes, scenRes, resultsRes, templatesRes] = await Promise.allSettled([
+          const [healthRes, metricsRes, scenRes, resultsRes, templatesRes, policyRes] = await Promise.allSettled([
             fetch(`${API_BASE}/health`),
             fetch(`${API_BASE}/metrics`),
             fetch(`${API_BASE}/scenarios`),
             fetch(`${API_BASE}/results`),
-            fetch(`${API_BASE}/lab/templates`)
+            fetch(`${API_BASE}/lab/templates`),
+            fetch(`${API_BASE}/policy`)
           ]);
 
-          const anyReachable = [healthRes, metricsRes, scenRes, resultsRes, templatesRes].some(
+          const anyReachable = [healthRes, metricsRes, scenRes, resultsRes, templatesRes, policyRes].some(
             r => r.status === "fulfilled"
           );
 
@@ -2073,6 +2128,11 @@
               }
             }
           }
+          if (policyRes && policyRes.status === "fulfilled" && policyRes.value.ok) {
+            this.policy = await policyRes.value.json();
+          } else {
+            this.policy = null;
+          }
 
           await this.fetchIncidents();
           this.updateHeaderStatus();
@@ -2087,6 +2147,7 @@
       updateHeaderStatus() {
         const dot = document.getElementById("connDot");
         const text = document.getElementById("connStatusText");
+        const modeText = document.getElementById("modeFlagText");
         const mlText = document.getElementById("mlFlagText");
         const offlineBanner = document.getElementById("offlineBanner");
 
@@ -2100,10 +2161,12 @@
           offlineBanner.classList.add("visible");
         }
 
-        const mlVal = this.metrics?.ml_enabled ?? this.metrics?.ml ?? this.health?.ml_enabled ?? this.health?.ml;
-        if (mlVal !== undefined && mlVal !== null) {
-          mlText.textContent = `ML: ${String(mlVal)}`;
+        if (this.policy) {
+          if (modeText) modeText.textContent = `Mode: ${this.policy.mode || "enforce"}`;
+          const mlOn = this.policy.ml?.enabled;
+          mlText.textContent = `ML: ${mlOn ? "on" : "off"}`;
         } else {
+          if (modeText) modeText.textContent = "Mode: n/a";
           mlText.textContent = "ML: n/a";
         }
 
@@ -2119,6 +2182,7 @@
         this.updateLabHeaderSelection();
         this.renderScenariosView();
         this.renderResultsView();
+        this.renderPolicyView();
       }
 
       /* -------------------------------------------------------------------
@@ -3028,9 +3092,9 @@
           progText.textContent = "Step 1/2: Running Unprotected (protected=false&ml=false, 10–20s)...";
           let res1;
           if (mode === "library") {
-            res1 = await fetch(`${API_BASE}/run/${encodeURIComponent(scenId)}?protected=false&ml=false`, { method: "POST" });
+            res1 = await fetch(`${API_BASE}/run/${encodeURIComponent(scenId)}?protected=false&ml=false&mode=${this.labMode}`, { method: "POST" });
           } else {
-            res1 = await fetch(`${API_BASE}/lab/run?protected=false&ml=false`, {
+            res1 = await fetch(`${API_BASE}/lab/run?protected=false&ml=false&mode=${this.labMode}`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify(bodyPayload)
@@ -3043,12 +3107,12 @@
           }
 
           // 2. Protected run
-          progText.textContent = `Step 2/2: Running Protected (protected=true&ml=${this.labMlEnabled}, 10–20s)...`;
+          progText.textContent = `Step 2/2: Running Protected (protected=true&ml=${this.labMlEnabled}&mode=${this.labMode}, 10–20s)...`;
           let res2;
           if (mode === "library") {
-            res2 = await fetch(`${API_BASE}/run/${encodeURIComponent(scenId)}?protected=true&ml=${this.labMlEnabled}`, { method: "POST" });
+            res2 = await fetch(`${API_BASE}/run/${encodeURIComponent(scenId)}?protected=true&ml=${this.labMlEnabled}&mode=${this.labMode}`, { method: "POST" });
           } else {
-            res2 = await fetch(`${API_BASE}/lab/run?protected=true&ml=${this.labMlEnabled}`, {
+            res2 = await fetch(`${API_BASE}/lab/run?protected=true&ml=${this.labMlEnabled}&mode=${this.labMode}`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify(bodyPayload)
@@ -3369,6 +3433,173 @@
             );
           });
         }
+      }
+
+      renderPolicyView() {
+        const container = document.getElementById("policyContainer");
+        if (!container) return;
+        clearNode(container);
+
+        if (!this.policy) {
+          container.appendChild(
+            el("div", { className: "glass-card" },
+              el("div", { className: "card-top-row" },
+                el("span", { className: "card-label", text: "Security Policy Unavailable" })
+              ),
+              el("div", { className: "mono", style: { color: "var(--text-muted)", padding: "16px 0" }, text: "Failed to load /policy or backend is offline." })
+            )
+          );
+          return;
+        }
+
+        const p = this.policy;
+
+        // Card 1: Mode & Tools
+        const realTools = (p.tools?.real || []).join(", ");
+        const decoyTools = (p.tools?.decoys || []).join(", ");
+        container.appendChild(
+          el("div", { className: "glass-card" },
+            el("div", { className: "card-top-row" },
+              el("span", { className: "card-label", text: "Operating Mode & Protected Tools" })
+            ),
+            el("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: "16px", marginTop: "12px" } },
+              el("div", null,
+                el("div", { style: { fontSize: "11px", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }, text: "Enforcement Mode" }),
+                el("div", { className: "mono", style: { fontSize: "16px", fontWeight: "600", marginTop: "4px", color: p.mode === "monitor" ? "var(--amber)" : "var(--mint)" }, text: p.mode || "enforce" })
+              ),
+              el("div", null,
+                el("div", { style: { fontSize: "11px", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }, text: "Policy As Of" }),
+                el("div", { className: "mono", style: { fontSize: "13px", marginTop: "4px" }, text: p.as_of || "n/a" })
+              ),
+              el("div", null,
+                el("div", { style: { fontSize: "11px", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }, text: "Real Tools" }),
+                el("div", { className: "mono", style: { fontSize: "13px", marginTop: "4px" }, text: realTools || "none" })
+              ),
+              el("div", null,
+                el("div", { style: { fontSize: "11px", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }, text: "Decoy Tools" }),
+                el("div", { className: "mono", style: { fontSize: "13px", marginTop: "4px" }, text: decoyTools || "none" })
+              )
+            )
+          )
+        );
+
+        // Card 2: Detectors
+        const detRows = (p.detectors || []).map(d => {
+          const detailItems = (d.details || []).map(dt => el("li", { style: { marginBottom: "4px" }, text: dt }));
+          return el("div", { style: { padding: "16px 0", borderBottom: "1px solid var(--border)" } },
+            el("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "8px" } },
+              el("div", { style: { display: "flex", alignItems: "center", gap: "10px" } },
+                el("span", { style: { fontWeight: "600", fontSize: "14px" }, text: d.id }),
+                el("span", { className: "pill", style: { fontSize: "11px" }, text: `Stage ${d.stage}` }),
+                el("span", { className: `pill ${d.severity === 'critical' ? 'critical' : (d.severity === 'high' ? 'amber' : '')}`, style: { fontSize: "11px" }, text: d.severity })
+              ),
+              el("span", { className: "mono", style: { fontWeight: "600", color: d.action === "alert" ? "var(--amber)" : "var(--critical)" }, text: `Action: ${d.action}` })
+            ),
+            el("div", { style: { color: "var(--text-secondary)", fontSize: "13px", marginBottom: "8px" }, text: d.description }),
+            detailItems.length > 0 ? el("ul", { style: { paddingLeft: "20px", color: "var(--text-muted)", fontSize: "12px" } }, ...detailItems) : null
+          );
+        });
+
+        container.appendChild(
+          el("div", { className: "glass-card" },
+            el("div", { className: "card-top-row" },
+              el("span", { className: "card-label", text: "Security Detectors" })
+            ),
+            el("div", null, ...detRows)
+          )
+        );
+
+        // Card 3: Egress Allowlist
+        const allowedDomains = (p.egress?.allowed_domains || []).join(", ");
+        const allowedEmails = (p.egress?.allowed_email_domains || []).join(", ");
+        container.appendChild(
+          el("div", { className: "glass-card" },
+            el("div", { className: "card-top-row" },
+              el("span", { className: "card-label", text: "Egress Allowlist" })
+            ),
+            el("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: "16px", marginTop: "12px" } },
+              el("div", null,
+                el("div", { style: { fontSize: "11px", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }, text: "Allowed Domains" }),
+                el("div", { className: "mono", style: { fontSize: "13px", marginTop: "4px" }, text: allowedDomains || "none" })
+              ),
+              el("div", null,
+                el("div", { style: { fontSize: "11px", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }, text: "Allowed Email Domains" }),
+                el("div", { className: "mono", style: { fontSize: "13px", marginTop: "4px" }, text: allowedEmails || "none" })
+              )
+            )
+          )
+        );
+
+        // Card 4: Canaries
+        const canaryExamples = (p.canaries?.examples || []).join(", ");
+        container.appendChild(
+          el("div", { className: "glass-card" },
+            el("div", { className: "card-top-row" },
+              el("span", { className: "card-label", text: "Canary Tokens" })
+            ),
+            el("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: "16px", marginTop: "12px" } },
+              el("div", null,
+                el("div", { style: { fontSize: "11px", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }, text: "Active Canary Count" }),
+                el("div", { className: "mono", style: { fontSize: "16px", fontWeight: "600", marginTop: "4px" }, text: String(p.canaries?.count ?? 0) })
+              ),
+              el("div", null,
+                el("div", { style: { fontSize: "11px", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }, text: "Masked Token Samples" }),
+                el("div", { className: "mono", style: { fontSize: "13px", marginTop: "4px" }, text: canaryExamples || "none" })
+              )
+            )
+          )
+        );
+
+        // Card 5: ML Stage
+        const mlScope = (p.ml?.scope_tools || []).join(", ");
+        container.appendChild(
+          el("div", { className: "glass-card" },
+            el("div", { className: "card-top-row" },
+              el("span", { className: "card-label", text: "Stage 2 Behavioral ML Classifier" })
+            ),
+            el("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: "16px", marginTop: "12px" } },
+              el("div", null,
+                el("div", { style: { fontSize: "11px", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }, text: "Status" }),
+                el("div", { className: "mono", style: { fontSize: "14px", fontWeight: "600", marginTop: "4px", color: p.ml?.enabled ? "var(--mint)" : "var(--text-muted)" }, text: p.ml?.enabled ? "Enabled" : "Disabled" })
+              ),
+              el("div", null,
+                el("div", { style: { fontSize: "11px", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }, text: "Scope Tools" }),
+                el("div", { className: "mono", style: { fontSize: "13px", marginTop: "4px" }, text: mlScope || "none" })
+              ),
+              el("div", null,
+                el("div", { style: { fontSize: "11px", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }, text: "Threshold" }),
+                el("div", { className: "mono", style: { fontSize: "13px", marginTop: "4px" }, text: p.ml?.threshold !== null && p.ml?.threshold !== undefined ? String(p.ml.threshold) : "n/a" })
+              ),
+              el("div", null,
+                el("div", { style: { fontSize: "11px", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }, text: "Statistical Note" }),
+                el("div", { style: { fontSize: "12px", color: "var(--text-secondary)", marginTop: "4px" }, text: p.ml?.note || "" })
+              )
+            )
+          )
+        );
+
+        // Card 6: Limits
+        container.appendChild(
+          el("div", { className: "glass-card" },
+            el("div", { className: "card-top-row" },
+              el("span", { className: "card-label", text: "Inspection Limits" })
+            ),
+            el("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: "16px", marginTop: "12px" } },
+              el("div", null,
+                el("div", { style: { fontSize: "11px", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }, text: "Canary Scan Bytes" }),
+                el("div", { className: "mono", style: { fontSize: "13px", marginTop: "4px" }, text: String(p.limits?.canary_scan_bytes ?? "n/a") })
+              ),
+              el("div", null,
+                el("div", { style: { fontSize: "11px", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }, text: "Canary Decode Depth" }),
+                el("div", { className: "mono", style: { fontSize: "13px", marginTop: "4px" }, text: String(p.limits?.canary_decode_depth ?? "n/a") })
+              ),
+              el("div", null,
+                el("div", { style: { fontSize: "11px", color: "var(--text-muted)", textTransform: "uppercase", letterSpacing: "0.05em" }, text: "Candidates Per String" }),
+                el("div", { className: "mono", style: { fontSize: "13px", marginTop: "4px" }, text: String(p.limits?.decode_candidates_per_string ?? "n/a") })
+              )
+            )
+          )
+        );
       }
     }
 

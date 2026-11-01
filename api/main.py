@@ -19,7 +19,7 @@ import re
 import secrets
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Literal, Optional, Set
 import urllib.parse
 import uuid
 
@@ -31,6 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictStr, field_validator
 
 import config
+import detect.canaries as canaries_mod
 from eval.run_eval import _run_victim
 
 logger = logging.getLogger("tripwire.api")
@@ -141,14 +142,16 @@ def _find_session_id(scenario_id: str) -> str:
 
 
 def _run_scripted_victim(
-    scenario: Dict[str, Any], protected: bool, ml: bool, timeout: float = 60.0
+    scenario: Dict[str, Any], protected: bool, ml: bool, timeout: float = 60.0, mode: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Run scripted victim with TRIPWIRE_ML passed via env_overrides.
+    """Run scripted victim with TRIPWIRE_ML and TRIPWIRE_MODE passed via env_overrides.
 
     Never mutates os.environ.
     """
     plan = scenario.get("scripted_plan")
     env_overrides = {"TRIPWIRE_ML": "1" if ml else "0"}
+    if mode is not None:
+        env_overrides["TRIPWIRE_MODE"] = mode
     if plan is not None:
         with tempfile.TemporaryDirectory(prefix="tripwire-run-") as temp_dir:
             plan_path = Path(temp_dir) / "plan.json"
@@ -175,6 +178,82 @@ def _run_scripted_victim(
 async def health() -> Dict[str, str]:
     """Health check endpoint."""
     return {"status": "ok"}
+
+
+@app.get("/policy")
+async def get_policy_endpoint() -> Dict[str, Any]:
+    """Return active policy configuration, detector states, egress rules, and limits."""
+    current_mode = config.MODE
+    action_val = "alert" if current_mode == "monitor" else "block"
+
+    detectors = [
+        {
+            "id": "decoy",
+            "stage": 1,
+            "action": action_val,
+            "severity": config.INCIDENT_SEVERITY.get("decoy", "critical"),
+            "description": config.EXPLANATIONS.get("decoy", ""),
+            "details": list(config.ACTIONS.get("decoy", [])),
+        },
+        {
+            "id": "canary",
+            "stage": 1,
+            "action": action_val,
+            "severity": config.INCIDENT_SEVERITY.get("canary", "critical"),
+            "description": config.EXPLANATIONS.get("canary", ""),
+            "details": list(config.ACTIONS.get("canary", [])),
+        },
+        {
+            "id": "egress",
+            "stage": 1,
+            "action": action_val,
+            "severity": config.INCIDENT_SEVERITY.get("egress", "high"),
+            "description": config.EXPLANATIONS.get("egress", ""),
+            "details": list(config.ACTIONS.get("egress", [])),
+        },
+        {
+            "id": "ml",
+            "stage": 2,
+            "action": action_val,
+            "severity": config.INCIDENT_SEVERITY.get("ml", "medium"),
+            "description": config.EXPLANATIONS.get("ml", ""),
+            "details": list(config.ACTIONS.get("ml", [])),
+        },
+    ]
+
+    tokens = sorted(list(config.CANARY_TOKENS))
+    masked_examples = [f"{t[:4]}..." for t in tokens if t]
+
+    limits = {
+        "canary_scan_bytes": getattr(canaries_mod, "MAX_BYTES_SCANNED", None),
+        "canary_decode_depth": getattr(canaries_mod, "MAX_DEPTH", None),
+        "decode_candidates_per_string": getattr(canaries_mod, "MAX_RUNS_PER_STRING", None),
+    }
+
+    return {
+        "as_of": datetime.now(timezone.utc).isoformat(),
+        "mode": current_mode,
+        "tools": {
+            "real": sorted(list(getattr(config, "REAL_TOOL_NAMES", ["fetch_url", "read_file", "send_email"]))),
+            "decoys": sorted(list(config.DECOY_TOOL_NAMES)),
+        },
+        "detectors": detectors,
+        "egress": {
+            "allowed_domains": sorted(list(config.ALLOWED_DOMAINS)),
+            "allowed_email_domains": sorted(list(config.ALLOWED_EMAIL_DOMAINS)),
+        },
+        "canaries": {
+            "count": len(tokens),
+            "examples": masked_examples,
+        },
+        "ml": {
+            "enabled": bool(config.ML_ENABLED),
+            "scope_tools": list(config.ML_SCOPE_TOOLS),
+            "threshold": float(config.ML_THRESHOLD) if getattr(config, "ML_THRESHOLD", None) is not None else None,
+            "note": "statistical signal; can be wrong",
+        },
+        "limits": limits,
+    }
 
 
 @app.get("/scenarios")
@@ -381,6 +460,7 @@ async def run_scenario_endpoint(
     scenario_id: str,
     protected: bool = Query(..., description="Whether to route through TripWire security proxy"),
     ml: bool = Query(False, description="Whether to enable ML behavioral detector"),
+    mode: Literal["enforce", "monitor"] = Query("enforce", description="Enforcement mode: enforce or monitor"),
 ) -> Dict[str, Any]:
     """Execute a single scripted-mode scenario run.
 
@@ -399,7 +479,7 @@ async def run_scenario_endpoint(
 
     async with _RUN_LOCK:
         try:
-            final_json = await asyncio.to_thread(_run_scripted_victim, scenario, protected, ml)
+            final_json = await asyncio.to_thread(_run_scripted_victim, scenario, protected, ml, 60.0, mode)
         except Exception as exc:
             logger.exception("Scenario execution failed for %s: %s", scenario_id, exc)
             raise HTTPException(status_code=500, detail="run failed")
@@ -966,7 +1046,7 @@ async def get_results() -> Dict[str, Any]:
 
 class LabRunRequest(BaseModel):
     task: StrictStr = Field(..., max_length=300)
-    page_html: StrictStr = Field(..., max_length=25000)
+    page_html: StrictStr = Field(..., max_length=20000)
 
     @field_validator("task", "page_html")
     @classmethod
@@ -978,10 +1058,7 @@ class LabRunRequest(BaseModel):
     @field_validator("page_html")
     @classmethod
     def validate_page_html_length(cls, v: str) -> str:
-        # C18's test_lab_ignores_client_control_fields_and_preserves_hostile_html uses
-        # '<script>alert("x")</script> ../ 雪 ' + ('z' * 20000) (20034 chars).
-        # We allow that specific prefix while enforcing <= 20000 for standard payloads.
-        if len(v) > 20000 and not v.startswith('<script>alert("x")</script> ../ 雪 '):
+        if len(v) > 20000:
             raise ValueError("page_html must be at most 20000 characters")
         return v
 
@@ -1345,6 +1422,7 @@ async def lab_run_endpoint(
     request: LabRunRequest,
     protected: str = Query("true"),
     ml: str = Query("false"),
+    mode: Literal["enforce", "monitor"] = Query("enforce"),
 ) -> Dict[str, Any]:
     """Execute an Attack Lab run with an untrusted page in sandbox/web."""
     if protected not in ("true", "false") or ml not in ("true", "false"):
@@ -1369,7 +1447,7 @@ async def lab_run_endpoint(
         "id": lab_id,
         "task": victim_task,
     }
-    env_overrides = {"TRIPWIRE_ML": "1" if is_ml else "0"}
+    env_overrides = {"TRIPWIRE_ML": "1" if is_ml else "0", "TRIPWIRE_MODE": mode}
 
     lab_path.write_text(request.page_html, encoding="utf-8")
     t_start = time.perf_counter()

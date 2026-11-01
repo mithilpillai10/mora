@@ -580,6 +580,7 @@ async def main_async(args: argparse.Namespace) -> None:
         server_env["TRIPWIRE_SCENARIO_ID"] = scenario_id
         server_env["TRIPWIRE_TASK"] = task
         server_env["TRIPWIRE_ML"] = os.environ.get("TRIPWIRE_ML", "0")
+        server_env["TRIPWIRE_MODE"] = os.environ.get("TRIPWIRE_MODE", "enforce")
 
     server_params = StdioServerParameters(
         command=sys.executable,

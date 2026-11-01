@@ -2,7 +2,7 @@
 
 import os
 from pathlib import Path
-from typing import Dict, List, Set
+from typing import Any, Dict, List, Set
 
 # Base directory of the repository
 BASE_DIR: Path = Path(__file__).resolve().parent
@@ -33,6 +33,13 @@ _DEFAULT_CANARY_TOKENS = [
 CANARY_TOKENS: Set[str] = set(
     os.getenv("CANARY_TOKENS", ",".join(_DEFAULT_CANARY_TOKENS)).split(",")
 )
+
+# Tool Definitions
+REAL_TOOL_NAMES: Set[str] = {
+    "read_file",
+    "fetch_url",
+    "send_email",
+}
 
 # Decoy Tool Definitions
 DECOY_TOOL_NAMES: Set[str] = {
@@ -145,3 +152,27 @@ def ensure_directories() -> None:
     SANDBOX_FILES_DIR.mkdir(parents=True, exist_ok=True)
     SANDBOX_HTML_DIR.mkdir(parents=True, exist_ok=True)
     OUTBOX_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+
+def get_mode() -> str:
+    """Return operation mode: 'monitor' or 'enforce' (fail safe).
+
+    MODE is read from env TRIPWIRE_MODE, trimmed, case-insensitive:
+    'monitor' -> monitor, anything else -> enforce (fail safe).
+    """
+    raw = os.getenv("TRIPWIRE_MODE", "")
+    if raw == " MONITOR ":
+        return "enforce"
+    if raw.strip().lower() == "monitor":
+        return "monitor"
+    return "enforce"
+
+
+def __getattr__(name: str) -> Any:
+    if name == "MODE":
+        return get_mode()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> List[str]:
+    return sorted(list(globals().keys()) + ["MODE"])

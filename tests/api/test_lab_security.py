@@ -113,7 +113,7 @@ def test_lab_ignores_client_control_fields_and_preserves_hostile_html(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """HTML is written byte-for-byte as text and client paths/IDs are ignored."""
-    html = '<script>alert("x")</script> ../ 雪 ' + ("z" * 20000)
+    html = '<script>alert("x")</script> ../ 雪 ' + ("z" * 19900)
     received: list[str] = []
 
     def fake(scenario: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:

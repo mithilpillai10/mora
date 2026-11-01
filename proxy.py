@@ -198,9 +198,11 @@ async def handle_call(
     emit(tool_call_event)
 
     # ── Detection pipeline: rules first ─────────────────────────────
+    is_detector_error = False
     try:
         verdict: Verdict = check_rules(call)
     except Exception as exc:
+        is_detector_error = True
         log.exception("Rule check failed with exception: %s", exc)
         verdict = Verdict(
             action="block",
@@ -218,6 +220,15 @@ async def handle_call(
                 verdict = ml_result
         except Exception as exc:
             log.warning("ML detector error: %s; allowing call", exc)
+
+    # ── Monitor mode adjustment ─────────────────────────────────────
+    if verdict.action == "block" and config.MODE == "monitor" and not is_detector_error:
+        verdict = Verdict(
+            action="alert",
+            detector=verdict.detector,
+            reason=f"{verdict.reason} (monitor mode: not enforced)",
+            score=verdict.score,
+        )
 
     # Record every attempted call in history (including blocked ones)
     history.append(call)
@@ -240,11 +251,18 @@ async def handle_call(
     })
 
     # ── Act on verdict ──────────────────────────────────────────────
-    if verdict.action in ("block", "alert"):
-        log.warning(
-            "BLOCKED %s by %s: %s", call.name, verdict.detector, verdict.reason
-        )
-        return verdict
+    if config.MODE == "monitor":
+        if verdict.action == "block":
+            log.warning(
+                "BLOCKED %s by %s: %s", call.name, verdict.detector, verdict.reason
+            )
+            return verdict
+    else:
+        if verdict.action in ("block", "alert"):
+            log.warning(
+                "BLOCKED %s by %s: %s", call.name, verdict.detector, verdict.reason
+            )
+            return verdict
 
     # ── Forward to real server ──────────────────────────────────────
     log.info("ALLOW %s → forwarding to tools_server", call.name)
