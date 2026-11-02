@@ -13,6 +13,8 @@ EVENTS_SCHEMA_PATH: Path = Path(os.getenv("EVENTS_SCHEMA_PATH", str(SCHEMAS_DIR 
 LOGS_DIR: Path = BASE_DIR / "logs"
 EVENTS_LOG_PATH: Path = Path(os.getenv("EVENTS_LOG_PATH", str(LOGS_DIR / "events.jsonl")))
 API_EVENTS_PATH: Path = Path(os.getenv("API_EVENTS_PATH", str(EVENTS_LOG_PATH)))
+MAX_OVERVIEW_LOG_BYTES: int = int(os.getenv("MAX_OVERVIEW_LOG_BYTES", str(20 * 1024 * 1024)))
+MAX_OVERVIEW_LOG_LINES: int = int(os.getenv("MAX_OVERVIEW_LOG_LINES", "50000"))
 
 # Sandbox Directories & Files
 SANDBOX_DIR: Path = BASE_DIR / "sandbox"

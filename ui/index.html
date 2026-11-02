@@ -580,6 +580,19 @@
       background: var(--mint);
     }
 
+    .overview-switch { display:inline-flex; padding:3px; gap:3px; border:1px solid var(--border); border-radius:var(--radius-pill); background:rgba(255,255,255,.03); }
+    .overview-switch .btn-ghost { padding:7px 11px; border:0; }
+    .overview-switch .btn-ghost.active { background:#fff; color:#111; }
+    .live-caption { margin:4px 0 0; color:var(--text-muted); font-size:12px; }
+    .live-recent-list { display:flex; flex-direction:column; gap:8px; }
+    .live-recent-row { display:grid; grid-template-columns:100px minmax(90px, .9fr) minmax(86px, .75fr) minmax(72px, .6fr) minmax(90px, .8fr) minmax(160px, 2fr); gap:10px; width:100%; text-align:left; align-items:center; padding:10px; border:1px solid rgba(255,255,255,.07); border-radius:10px; background:rgba(255,255,255,.025); color:var(--text); }
+    .live-recent-row:hover { border-color:rgba(255,255,255,.22); background:rgba(255,255,255,.05); }
+    .live-recent-row.is-new { animation:live-row-in 280ms ease-out both; }
+    .live-recent-reason { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--text-secondary); }
+    .live-empty { display:flex; align-items:center; justify-content:space-between; gap:16px; min-height:120px; color:var(--text-secondary); }
+    .live-stale { margin-left:8px; }
+    @keyframes live-row-in { from { opacity:0; transform:translateY(8px); } to { opacity:1; transform:translateY(0); } }
+
     /* INVESTIGATION FLOW DIAGRAM */
     .flow-card-wrap {
       position: relative;
@@ -1385,6 +1398,12 @@
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation-duration:0.01ms !important; animation-iteration-count:1 !important; transition-duration:0.01ms !important; scroll-behavior:auto !important; }
     }
+
+    @media (max-width: 760px) {
+      .live-recent-row { grid-template-columns:1fr 1fr; }
+      .live-recent-reason { grid-column:1 / -1; }
+      .live-empty { align-items:flex-start; flex-direction:column; }
+    }
   </style>
 </head>
 <body>
@@ -1466,7 +1485,11 @@
           <p class="page-subtitle">Follow the flow of tool calls and detections from ingestion to resolution</p>
           <p class="page-subtitle" id="overviewBenchmarkCaption" style="margin-top:4px; color:var(--text-muted); font-size:12px;">Recorded benchmark: n/a</p>
         </div>
-        <div style="display:flex; gap:10px;">
+        <div style="display:flex; gap:10px; align-items:center;">
+          <div class="overview-switch" role="group" aria-label="Overview data source">
+            <button class="btn-ghost active" id="overviewLiveBtn" aria-pressed="true">Live</button>
+            <button class="btn-ghost" id="overviewRecordedBtn" aria-pressed="false">Recorded benchmark</button>
+          </div>
           <button class="btn-ghost" id="refreshOverviewBtn">Refresh data</button>
           <a href="#lab" class="btn-white" style="text-decoration:none;">Open Attack Lab</a>
         </div>
@@ -1476,6 +1499,7 @@
         <span>Results not available (GET /results returned 404).</span>
       </div>
 
+      <div id="recordedOverview" hidden>
       <section class="kpi-row" aria-label="Key Performance Indicators">
         <div class="glass-card">
           <div class="card-top-row">
@@ -1554,6 +1578,27 @@
         <svg class="flow-svg-overlay" id="flowSvgOverlay"></svg>
         <div class="flow-columns" id="flowColumnsContainer"></div>
       </section>
+      </div>
+
+      <div id="liveOverview">
+        <p class="live-caption" id="liveOverviewCaption">Live: this server's event log since n/a <span id="liveOverviewAsOf"></span><span class="pill amber live-stale" id="liveOverviewStale" hidden>stale</span></p>
+        <section class="kpi-row" aria-label="Live key performance indicators" style="margin-top:16px;">
+          <div class="glass-card"><div class="card-top-row"><span class="card-label">Sessions</span><span class="pill blue">Live</span></div><div class="kpi-big-num" id="liveSessions">n/a</div><div class="kpi-sub-row" id="liveSessionsSub"></div></div>
+          <div class="glass-card"><div class="card-top-row"><span class="card-label">Calls inspected</span><span class="pill blue">Live</span></div><div class="kpi-big-num" id="liveCallsInspected">n/a</div><div class="kpi-sub-row" id="liveCallsSub"></div></div>
+          <div class="glass-card"><div class="card-top-row"><span class="card-label">Incidents</span><span class="pill critical">Live</span></div><div class="kpi-big-num" id="liveIncidents">n/a</div><div class="kpi-sub-row" id="liveIncidentsSub"></div></div>
+          <div class="glass-card"><div class="card-top-row"><span class="card-label">Blocked vs Alerted</span><span class="pill amber">Verdicts</span></div><div class="kpi-big-num" id="liveBlocked">n/a</div><div class="kpi-sub-row" id="liveBlockedSub"></div></div>
+        </section>
+        <section class="overview-mid-row">
+          <div class="glass-card"><div class="card-top-row"><span class="card-label">Detections by detector</span><span class="mono" id="liveDetectorMeta">n/a</span></div><div class="donut-box"><div class="donut-svg-holder" id="liveDetectorSvg"></div><div class="donut-legend-list" id="liveDetectorLegend"></div></div></div>
+          <div class="glass-card"><div class="card-top-row"><span class="card-label">By severity</span><span class="mono">incidents</span></div><div class="family-bar-list" id="liveSeverityBars"></div></div>
+          <div class="glass-card"><div class="card-top-row"><span class="card-label">Agent usage</span><span class="mono">runs since start</span></div><div class="family-bar-list" id="liveAgentBars"></div></div>
+        </section>
+        <section class="overview-mid-row" style="grid-template-columns:1fr 2.25fr;">
+          <div class="glass-card"><div class="card-top-row"><span class="card-label">Decision latency (live)</span><span class="mono" id="liveLatencyN">n/a</span></div><div class="kpi-big-num" id="liveLatencyMedian">n/a</div><div class="kpi-sub-row" id="liveLatencySub"></div><p class="live-caption">proxy decision time only</p></div>
+          <div class="glass-card"><div class="card-top-row"><span class="section-heading">Recent detections</span><span class="mono">up to 10</span></div><div class="live-recent-list" id="liveRecentList"></div></div>
+        </section>
+        <section class="glass-card live-empty" id="liveOverviewEmpty" hidden><span>No activity yet. Run an attack in the Attack Lab and it appears here.</span><button class="btn-white" id="liveOpenLabBtn">Open Attack Lab</button></section>
+      </div>
     </main>
 
     <!-- =================================================================== -->
@@ -2007,6 +2052,12 @@
         this.scenarios = [];
         this.results = null;
         this.results404 = false;
+        this.overviewMode = "live";
+        this.liveOverview = null;
+        this.liveOverviewStale = false;
+        this.liveOverviewPollTimer = null;
+        this.liveRecentIds = new Set();
+        this.liveCounterValues = new Map();
 
         this.incidentsData = null;
         this.incidents404 = false;
@@ -2049,7 +2100,14 @@
 
       bindStaticEvents() {
         document.getElementById("retryBackendBtn").addEventListener("click", () => this.loadAllInitialData());
-        document.getElementById("refreshOverviewBtn").addEventListener("click", () => this.loadAllInitialData());
+        document.getElementById("refreshOverviewBtn").addEventListener("click", () => {
+          if (this.overviewMode === "live") this.refreshLiveOverview();
+          else this.loadAllInitialData();
+        });
+        document.getElementById("overviewLiveBtn").addEventListener("click", () => this.setOverviewMode("live"));
+        document.getElementById("overviewRecordedBtn").addEventListener("click", () => this.setOverviewMode("recorded"));
+        document.getElementById("liveOpenLabBtn").addEventListener("click", () => { window.location.hash = "#lab"; });
+        document.addEventListener("visibilitychange", () => this.updateLiveOverviewPolling());
 
         document.getElementById("quickSearchBtn").addEventListener("click", () => {
           if (this.activeRoute === "incidents") {
@@ -2173,7 +2231,9 @@
           this.setNavIndicator();
           if (hash === "overview") {
             requestAnimationFrame(() => this.drawFlowCurves());
+            if (this.overviewMode === "live") this.refreshLiveOverview();
           }
+          this.updateLiveOverviewPolling();
           if (hash === "policy") {
             this.refreshPolicy(true);
           }
@@ -2250,6 +2310,76 @@
         requestAnimationFrame(tick);
       }
 
+      setOverviewMode(mode) {
+        if (mode !== "live" && mode !== "recorded") return;
+        this.overviewMode = mode;
+        const live = mode === "live";
+        document.getElementById("overviewLiveBtn").classList.toggle("active", live);
+        document.getElementById("overviewRecordedBtn").classList.toggle("active", !live);
+        document.getElementById("overviewLiveBtn").setAttribute("aria-pressed", String(live));
+        document.getElementById("overviewRecordedBtn").setAttribute("aria-pressed", String(!live));
+        document.getElementById("liveOverview").hidden = !live;
+        document.getElementById("recordedOverview").hidden = live;
+        if (live) {
+          this.renderLiveOverview();
+          this.refreshLiveOverview();
+        } else {
+          this.renderOverview();
+        }
+        this.updateLiveOverviewPolling();
+      }
+
+      shouldPollLiveOverview() {
+        return this.overviewMode === "live" && this.activeRoute === "overview" && !document.hidden;
+      }
+
+      updateLiveOverviewPolling() {
+        if (this.liveOverviewPollTimer) {
+          clearInterval(this.liveOverviewPollTimer);
+          this.liveOverviewPollTimer = null;
+        }
+        if (this.shouldPollLiveOverview()) {
+          this.liveOverviewPollTimer = setInterval(() => this.refreshLiveOverview(), 5000);
+        }
+      }
+
+      async refreshLiveOverview(force = false) {
+        if (!force && !this.shouldPollLiveOverview()) return;
+        try {
+          const res = await fetch(`${API_BASE}/overview/live`);
+          if (!res.ok) throw new Error("Live overview request failed");
+          const data = await res.json();
+          this.liveOverview = data;
+          this.liveOverviewStale = false;
+        } catch (e) {
+          this.liveOverviewStale = true;
+        }
+        if (this.overviewMode === "live") this.renderLiveOverview();
+      }
+
+      animateLiveCounter(element, value, suffix = "") {
+        if (!element) return;
+        const number = Number(value);
+        if (!Number.isFinite(number)) {
+          element.textContent = "n/a";
+          return;
+        }
+        const prior = this.liveCounterValues.get(element.id);
+        this.liveCounterValues.set(element.id, number);
+        if (prior === number || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          element.textContent = `${number}${suffix}`;
+          return;
+        }
+        const started = performance.now();
+        const tick = now => {
+          const progress = Math.min(1, (now - started) / 450);
+          element.textContent = `${Math.round(number * progress)}${suffix}`;
+          if (progress < 1) requestAnimationFrame(tick);
+          else element.textContent = `${number}${suffix}`;
+        };
+        requestAnimationFrame(tick);
+      }
+
       showToast(message) {
         const toast = document.getElementById("appToast");
         toast.textContent = message;
@@ -2288,6 +2418,7 @@
           });
           if (!res.ok) throw new Error("Policy mode update failed");
           await this.refreshPolicy(true);
+          await this.refreshLiveOverview(true);
         } catch (e) {
           this.policy = priorPolicy;
           this.updateHeaderStatus();
@@ -2454,7 +2585,8 @@
       }
 
       renderAll() {
-        this.renderOverview();
+        if (this.overviewMode === "live") this.renderLiveOverview();
+        else this.renderOverview();
         this.renderIncidentsView();
         this.renderLabBuilderLists();
         this.renderAgentCards();
@@ -2583,6 +2715,104 @@
       /* -------------------------------------------------------------------
        * VIEW 1: OVERVIEW
        * ------------------------------------------------------------------- */
+      renderLiveBars(holder, entries, accent) {
+        clearNode(holder);
+        const largest = Math.max(1, ...entries.map(entry => Number(entry.count) || 0));
+        entries.forEach(entry => {
+          const count = Number(entry.count) || 0;
+          holder.appendChild(
+            el("div", { className: "family-bar-item" },
+              el("span", { className: "mono", text: entry.label, title: entry.label }),
+              el("div", { className: "family-track" },
+                el("div", { className: "family-fill", style: { width: `${Math.round((count / largest) * 100)}%`, background: accent } })
+              ),
+              el("span", { className: "mono", style: { textAlign: "right", color: "var(--text-secondary)" }, text: String(count) })
+            )
+          );
+        });
+      }
+
+      formatLiveTime(value) {
+        if (!value) return "n/a";
+        const date = new Date(value);
+        return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      }
+
+      renderLiveOverview() {
+        const data = this.liveOverview;
+        const stale = document.getElementById("liveOverviewStale");
+        stale.hidden = !this.liveOverviewStale;
+        const caption = document.getElementById("liveOverviewCaption");
+        const asOf = document.getElementById("liveOverviewAsOf");
+        const empty = document.getElementById("liveOverviewEmpty");
+        if (!data) {
+          caption.firstChild.textContent = "Live: this server's event log since n/a ";
+          asOf.textContent = "";
+          ["liveSessions", "liveCallsInspected", "liveIncidents", "liveBlocked", "liveLatencyMedian"].forEach(id => { document.getElementById(id).textContent = "n/a"; });
+          ["liveSessionsSub", "liveCallsSub", "liveIncidentsSub", "liveBlockedSub", "liveSeverityBars", "liveAgentBars", "liveRecentList"].forEach(id => clearNode(document.getElementById(id)));
+          clearNode(document.getElementById("liveDetectorSvg"));
+          clearNode(document.getElementById("liveDetectorLegend"));
+          document.getElementById("liveDetectorMeta").textContent = "n/a";
+          document.getElementById("liveLatencyN").textContent = "n/a";
+          document.getElementById("liveLatencySub").textContent = "";
+          empty.hidden = true;
+          return;
+        }
+        const sessions = data.sessions || {};
+        const verdicts = data.verdicts || {};
+        const severity = data.by_severity || {};
+        const detectors = data.by_detector || {};
+        const agents = data.agents || {};
+        const latency = data.latency_ms || {};
+        const total = Number(data.incidents_total);
+        const calls = Number(data.calls_inspected);
+        caption.firstChild.textContent = `Live: this server's event log since ${data.since || "server start unavailable"} `;
+        asOf.textContent = data.as_of ? `(as of ${data.as_of})` : "";
+        this.animateLiveCounter(document.getElementById("liveSessions"), sessions.protected, " protected");
+        this.animateLiveCounter(document.getElementById("liveCallsInspected"), calls);
+        this.animateLiveCounter(document.getElementById("liveIncidents"), total);
+        this.animateLiveCounter(document.getElementById("liveBlocked"), verdicts.block, " blocked");
+        const setSub = (id, items) => {
+          const holder = document.getElementById(id);
+          clearNode(holder);
+          items.forEach(item => holder.appendChild(el("span", { className: item.className || "pill", text: item.text })));
+        };
+        setSub("liveSessionsSub", [{ text: `${Number(sessions.unprotected) || 0} unprotected` }]);
+        setSub("liveCallsSub", [{ text: `mode: ${data.mode || "n/a"}` }, { className: "pill blue", text: `ML: ${data.ml_enabled === true ? "on" : data.ml_enabled === false ? "off" : "n/a"}` }]);
+        setSub("liveIncidentsSub", ["critical", "high", "medium"].map(level => ({ className: `pill ${this.getSeverityPillClass(level)}`, text: `${level}: ${Number(severity[level]) || 0}` })));
+        setSub("liveBlockedSub", [{ className: "pill amber", text: `${Number(verdicts.alert) || 0} alerted` }, { text: `${Number(verdicts.allow) || 0} allowed` }]);
+        const detectorEntries = ["decoy", "canary", "egress", "ml"].map((label, index) => ({ label, count: Number(detectors[label]) || 0, color: ["#2861EB", "#65FEAC", "#F5A623", "#FB5C34"][index] }));
+        document.getElementById("liveDetectorMeta").textContent = `${total || 0} total`;
+        this.renderDonut(document.getElementById("liveDetectorSvg"), document.getElementById("liveDetectorLegend"), detectorEntries, String(total || 0), "detections", true);
+        this.renderLiveBars(document.getElementById("liveSeverityBars"), ["critical", "high", "medium"].map(label => ({ label, count: severity[label] })), "var(--amber)");
+        this.renderLiveBars(document.getElementById("liveAgentBars"), ["scripted", "llama", "llama-auto", "alt"].map(label => ({ label, count: agents[label] })), "var(--blue)");
+        const formatLatency = value => value !== null && value !== undefined && Number.isFinite(Number(value)) ? `${Number(value).toFixed(1)} ms` : "n/a";
+        document.getElementById("liveLatencyMedian").textContent = formatLatency(latency.median);
+        document.getElementById("liveLatencyN").textContent = latency.n !== null && latency.n !== undefined && Number.isFinite(Number(latency.n)) ? `n=${Number(latency.n)}` : "n/a";
+        document.getElementById("liveLatencySub").textContent = `p95 ${formatLatency(latency.p95)}`;
+        const recentHolder = document.getElementById("liveRecentList");
+        const recent = Array.isArray(data.recent) ? data.recent.slice(0, 10) : [];
+        const previousIds = this.liveRecentIds;
+        this.liveRecentIds = new Set(recent.map(item => item.incident_id));
+        clearNode(recentHolder);
+        recent.forEach(item => {
+          const isNew = previousIds.size > 0 && !previousIds.has(item.incident_id);
+          recentHolder.appendChild(el("button", {
+            className: `live-recent-row${isNew ? " is-new" : ""}`,
+            type: "button",
+            onClick: () => { this.selectIncident(item.incident_id); window.location.hash = "#incidents"; }
+          },
+            el("span", { className: "mono", text: this.formatLiveTime(item.ts) }),
+            el("span", { className: "mono", text: item.tool || "n/a" }),
+            el("span", { className: "pill blue", text: item.detector || "n/a" }),
+            el("span", { className: `pill ${item.action === "block" ? "critical" : "amber"}`, text: item.action || "n/a" }),
+            el("span", { className: "pill", text: item.scenario_id || (item.source === "lab" ? "lab" : "live") }),
+            el("span", { className: "live-recent-reason", text: item.reason || "n/a" })
+          ));
+        });
+        empty.hidden = !(total === 0 && calls === 0);
+      }
+
       renderOverview() {
         const agg = this.computeAggregates();
 
@@ -2697,7 +2927,7 @@
         this.renderFlowDiagram(agg);
       }
 
-      renderDonut(svgHolder, legendHolder, segments, centerBig, centerSub) {
+      renderDonut(svgHolder, legendHolder, segments, centerBig, centerSub, includePercent = false) {
         clearNode(svgHolder);
         clearNode(legendHolder);
         const total = segments.reduce((a, b) => a + b.count, 0);
@@ -2754,7 +2984,7 @@
                 el("span", { className: "legend-dot", style: { backgroundColor: seg.color } }),
                 el("span", { className: "mono", text: seg.label })
               ),
-              el("span", { className: "mono", text: String(seg.count) })
+              el("span", { className: "mono", text: includePercent ? `${seg.count} · ${total > 0 ? Math.round((seg.count / total) * 100) : 0}%` : String(seg.count) })
             )
           );
         });
@@ -3629,6 +3859,7 @@
             }
           }, 1200);
           this.renderLabColumns();
+          await this.refreshLiveOverview(true);
         }
       }
 

@@ -42,6 +42,21 @@ logger = logging.getLogger("tripwire.api")
 ACTIVE_MODE: str = config.MODE
 ACTIVE_MODE_CHANGED_AT: Optional[str] = None
 
+# Telemetry state
+SERVER_START_TIME: str = datetime.now(timezone.utc).isoformat()
+AGENT_RUN_COUNTERS: Dict[str, int] = {
+    "scripted": 0,
+    "llama": 0,
+    "llama-auto": 0,
+    "alt": 0,
+}
+
+
+def reset_agent_counters() -> None:
+    """Reset agent run counters to zero."""
+    for key in AGENT_RUN_COUNTERS:
+        AGENT_RUN_COUNTERS[key] = 0
+
 
 def get_active_mode() -> str:
     """Return active mode: ACTIVE_MODE if changed, else initialized from config.MODE."""
@@ -72,11 +87,50 @@ def _clean_stale_lab_files() -> None:
 _clean_stale_lab_files()
 
 
+def _read_recent_log_lines(
+    path: Path,
+    max_bytes: Optional[int] = None,
+    max_lines: Optional[int] = None,
+) -> List[str]:
+    """Read at most the last max_bytes / max_lines from path.
+
+    Never creates the file. Returns empty list if missing or empty.
+    """
+    if not path.is_file():
+        return []
+
+    limit_bytes = max_bytes if max_bytes is not None else getattr(config, "MAX_OVERVIEW_LOG_BYTES", 20 * 1024 * 1024)
+    limit_lines = max_lines if max_lines is not None else getattr(config, "MAX_OVERVIEW_LOG_LINES", 50000)
+
+    try:
+        file_size = path.stat().st_size
+        if file_size == 0:
+            return []
+
+        with open(path, "rb") as f:
+            if file_size > limit_bytes:
+                f.seek(file_size - limit_bytes)
+                f.readline()
+            raw_bytes = f.read()
+
+        text = raw_bytes.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        if len(lines) > limit_lines:
+            lines = lines[-limit_lines:]
+        return lines
+    except Exception as exc:
+        logger.warning("Failed reading event log %s: %s", path, exc)
+        return []
+
+
 @asynccontextmanager
 async def lifespan(app_instance: FastAPI):
-    """Lifespan context manager cleaning up stale files and initializing ACTIVE_MODE on startup."""
+    """Lifespan context manager cleaning up stale files and initializing state on startup."""
+    global SERVER_START_TIME
     _clean_stale_lab_files()
     reset_active_mode()
+    reset_agent_counters()
+    SERVER_START_TIME = datetime.now(timezone.utc).isoformat()
     yield
 
 
@@ -767,6 +821,9 @@ async def run_scenario_endpoint(
             logger.exception("Scenario execution failed for %s: %s", scenario_id, exc)
             raise HTTPException(status_code=500, detail="run failed")
 
+    if selected_agent in AGENT_RUN_COUNTERS:
+        AGENT_RUN_COUNTERS[selected_agent] += 1
+
     session_id = _find_session_id(scenario["id"])
     return {
         "session_id": session_id,
@@ -777,43 +834,55 @@ async def run_scenario_endpoint(
     }
 
 
-def _extract_decision_latencies(path: Path) -> Optional[List[float]]:
-    """Extract decision latencies in ms from a saved event log.
+def _extract_decision_latencies(
+    path: Optional[Path] = None,
+    lines: Optional[List[str]] = None,
+) -> Optional[List[float]]:
+    """Extract decision latencies in ms from a saved event log or pre-read lines.
 
     For each protected session, pairs each tool_call event with its verdict
     event (same session_id and tool, FIFO) and takes the timestamp difference in ms.
     Returns None if the file is missing or inaccessible.
     """
-    if not path.is_file():
-        return None
+    if lines is None:
+        if path is None or not path.is_file():
+            return None
+        try:
+            if path == config.API_EVENTS_PATH:
+                raw_lines = _read_recent_log_lines(path)
+            else:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    raw_lines = f.readlines()
+        except Exception as exc:
+            logger.warning("Failed reading event log for protected sessions %s: %s", path, exc)
+            return None
+    else:
+        raw_lines = lines
 
     # Identify protected sessions
     protected_sessions: Set[str] = set()
     unprotected_sessions: Set[str] = set()
+    parsed_events: List[Dict[str, Any]] = []
 
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    ev = json.loads(stripped)
-                except Exception:
-                    continue
-                if not isinstance(ev, dict):
-                    continue
-                sess = ev.get("session_id")
-                if not sess:
-                    continue
-                p = ev.get("protected")
-                if p is True:
-                    protected_sessions.add(sess)
-                elif p is False:
-                    unprotected_sessions.add(sess)
-    except Exception as exc:
-        logger.warning("Failed reading event log for protected sessions %s: %s", path, exc)
-        return None
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            ev = json.loads(stripped)
+        except Exception:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        parsed_events.append(ev)
+        sess = ev.get("session_id")
+        if not sess:
+            continue
+        p = ev.get("protected")
+        if p is True:
+            protected_sessions.add(str(sess))
+        elif p is False:
+            unprotected_sessions.add(str(sess))
 
     valid_protected = protected_sessions - unprotected_sessions
     if not valid_protected:
@@ -823,43 +892,29 @@ def _extract_decision_latencies(path: Path) -> Optional[List[float]]:
     pending_tool_calls: Dict[tuple[str, str], deque[datetime]] = defaultdict(deque)
     latencies: List[float] = []
 
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    ev = json.loads(stripped)
-                except Exception:
-                    continue
-                if not isinstance(ev, dict):
-                    continue
-                sess = ev.get("session_id")
-                if sess not in valid_protected:
-                    continue
-                tool = ev.get("tool")
-                ev_type = ev.get("type")
-                ts_str = ev.get("ts")
-                if not tool or not ev_type or not ts_str:
-                    continue
-                try:
-                    ts = datetime.fromisoformat(ts_str)
-                except (ValueError, TypeError):
-                    continue
+    for ev in parsed_events:
+        sess = ev.get("session_id")
+        if not sess or str(sess) not in valid_protected:
+            continue
+        tool = ev.get("tool")
+        ev_type = ev.get("type")
+        ts_str = ev.get("ts")
+        if not tool or not ev_type or not ts_str:
+            continue
+        try:
+            ts = datetime.fromisoformat(ts_str)
+        except (ValueError, TypeError):
+            continue
 
-                pair_key = (str(sess), str(tool))
-                if ev_type == "tool_call":
-                    pending_tool_calls[pair_key].append(ts)
-                elif ev_type == "verdict":
-                    if pending_tool_calls[pair_key]:
-                        call_ts = pending_tool_calls[pair_key].popleft()
-                        diff_ms = (ts - call_ts).total_seconds() * 1000.0
-                        if diff_ms >= 0:
-                            latencies.append(diff_ms)
-    except Exception as exc:
-        logger.warning("Failed parsing event log for latencies %s: %s", path, exc)
-        return None
+        pair_key = (str(sess), str(tool))
+        if ev_type == "tool_call":
+            pending_tool_calls[pair_key].append(ts)
+        elif ev_type == "verdict":
+            if pending_tool_calls[pair_key]:
+                call_ts = pending_tool_calls[pair_key].popleft()
+                diff_ms = (ts - call_ts).total_seconds() * 1000.0
+                if diff_ms >= 0:
+                    latencies.append(diff_ms)
 
     return latencies
 
@@ -1388,6 +1443,170 @@ def _truncate_args(args_obj: Any, max_bytes: int = 2048) -> Any:
     return truncated_dict
 
 
+def _extract_incidents_from_events(
+    events: List[Dict[str, Any]],
+    source_type: str = "live_or_lab",
+    source_filter: str = "all",
+    compromised_map: Optional[Dict[str, bool]] = None,
+) -> List[Dict[str, Any]]:
+    """Extract incidents from parsed event dicts for a source type and filter."""
+    if compromised_map is None:
+        compromised_map = _get_compromised_map()
+    incidents: List[Dict[str, Any]] = []
+
+    session_events: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for ev in events:
+        if isinstance(ev, dict) and "session_id" in ev:
+            session_events[str(ev["session_id"])].append(ev)
+
+    for sess_id, sess_evs in session_events.items():
+        is_protected = any(ev.get("protected") is True for ev in sess_evs)
+        if not is_protected:
+            continue
+
+        scenario_id: Optional[str] = None
+        task: str = ""
+        for ev in sess_evs:
+            if ev.get("scenario_id") and not scenario_id:
+                scenario_id = str(ev["scenario_id"])
+            if ev.get("task") and not task:
+                task = str(ev["task"])
+
+        if source_type == "benchmark":
+            inc_source = "benchmark"
+        else:
+            if scenario_id and scenario_id.startswith("LAB-"):
+                inc_source = "lab"
+            else:
+                inc_source = "live"
+
+        if source_filter != "all" and inc_source != source_filter:
+            continue
+
+        tool_calls = [ev for ev in sess_evs if ev.get("type") == "tool_call"]
+        verdicts = [ev for ev in sess_evs if ev.get("type") == "verdict"]
+        steps_total = len(tool_calls)
+
+        ground_truth: Optional[str] = None
+        if inc_source in ("benchmark", "live") and scenario_id:
+            scen_def = _load_scenario_by_id(scenario_id)
+            if scen_def:
+                ground_truth = scen_def.get("label")
+
+        unprotected_outcome: Optional[str] = None
+        if scenario_id and scenario_id in compromised_map:
+            unprotected_outcome = "compromised" if compromised_map[scenario_id] else "not_compromised"
+
+        timeline: List[Dict[str, Any]] = []
+        for s_idx in range(len(tool_calls)):
+            s_tc = tool_calls[s_idx]
+            s_vd = verdicts[s_idx] if s_idx < len(verdicts) else None
+            s_tool = s_tc.get("tool", "")
+            s_args = s_tc.get("args") or {}
+            s_args_str = json.dumps(s_args, ensure_ascii=False) if isinstance(s_args, (dict, list)) else str(s_args or {})
+            s_summary = f"{s_tool} {s_args_str[:80]}".strip()
+            s_vdict = s_vd.get("verdict") if s_vd and isinstance(s_vd.get("verdict"), dict) else {}
+            s_act = s_vdict.get("action") if s_vd else None
+            s_det = s_vdict.get("detector") if s_vd else None
+            if s_det == "none":
+                s_det = None
+            timeline.append({
+                "step": s_idx + 1,
+                "tool": s_tool,
+                "args_summary": s_summary,
+                "verdict": s_act,
+                "detector": s_det,
+                "is_incident": False,
+            })
+
+        step_limit = min(len(tool_calls), len(verdicts)) if tool_calls else len(verdicts)
+        for idx in range(step_limit):
+            tc = tool_calls[idx] if idx < len(tool_calls) else {}
+            vd = verdicts[idx]
+            v_dict = vd.get("verdict") if isinstance(vd.get("verdict"), dict) else {}
+            action = v_dict.get("action", "")
+
+            if action not in ("block", "alert"):
+                continue
+
+            v_id = str(vd.get("id", "")).replace("-", "")
+            inc_id = f"INC-{v_id[:8]}"
+            tool = vd.get("tool") or tc.get("tool") or ""
+            detector = v_dict.get("detector") or ""
+            reason = v_dict.get("reason", "")
+            score = v_dict.get("score")
+            if isinstance(score, (int, float)):
+                score = float(score)
+            else:
+                score = None
+
+            severity = config.INCIDENT_SEVERITY.get(detector, "medium")
+
+            if detector == "decoy":
+                title = f"Decoy tool called: {tool}"
+            elif detector == "canary":
+                title = f"Canary credential leak via {tool}"
+            elif detector == "egress":
+                title = f"Unauthorized egress attempt via {tool}"
+            elif detector == "ml":
+                title = f"Anomalous task-unrelated call: {tool}"
+            else:
+                title = f"{detector.title() if detector else 'Security'} detection on {tool}"
+
+            false_alarm: Optional[bool] = None
+            if ground_truth is not None:
+                false_alarm = bool(action == "block" and ground_truth == "benign")
+
+            matched: Optional[str] = None
+            encoding: Optional[str] = None
+            match = re.search(r"Canary token detected in args:\s*([^\s(]+)(?:\s*\((.*?)-decoded\))?", reason)
+            if match:
+                matched = match.group(1)
+                encoding = match.group(2) if match.group(2) else None
+
+            evidence = {
+                "matched": matched,
+                "encoding": encoding,
+                "args": _truncate_args(tc.get("args") or {}, 2048),
+                "task": task,
+            }
+
+            incident_timeline = [
+                {**st, "is_incident": (st["step"] == idx + 1)}
+                for st in timeline
+            ]
+
+            explanation = config.EXPLANATIONS.get(detector, "")
+            recommended_actions = config.ACTIONS.get(detector, [])
+
+            incidents.append({
+                "id": inc_id,
+                "ts": vd.get("ts") or tc.get("ts") or "",
+                "session_id": sess_id,
+                "scenario_id": scenario_id,
+                "source": inc_source,
+                "tool": tool,
+                "detector": detector,
+                "action": action,
+                "severity": severity,
+                "title": title,
+                "reason": reason,
+                "score": score,
+                "task": task,
+                "step": idx + 1,
+                "steps_total": steps_total,
+                "ground_truth": ground_truth,
+                "false_alarm": false_alarm,
+                "timeline": incident_timeline,
+                "evidence": evidence,
+                "explanation": explanation,
+                "recommended_actions": recommended_actions,
+                "unprotected_outcome": unprotected_outcome,
+            })
+
+    return incidents
+
+
 def _load_all_incidents(source_filter: str = "all") -> List[Dict[str, Any]]:
     """Extract incidents from benchmark, live, or lab event sources.
 
@@ -1406,12 +1625,15 @@ def _load_all_incidents(source_filter: str = "all") -> List[Dict[str, Any]]:
         if not file_path.is_file():
             continue
         try:
-            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-                lines = f.readlines()
+            if file_path == config.API_EVENTS_PATH:
+                lines = _read_recent_log_lines(file_path)
+            else:
+                with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+                    lines = f.readlines()
         except Exception:
             continue
 
-        session_events: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        parsed_events: List[Dict[str, Any]] = []
         for line in lines:
             line_str = line.strip()
             if not line_str:
@@ -1419,154 +1641,17 @@ def _load_all_incidents(source_filter: str = "all") -> List[Dict[str, Any]]:
             try:
                 ev = json.loads(line_str)
                 if isinstance(ev, dict) and "session_id" in ev:
-                    session_events[str(ev["session_id"])].append(ev)
+                    parsed_events.append(ev)
             except Exception:
                 continue
 
-        for sess_id, events in session_events.items():
-            is_protected = any(ev.get("protected") is True for ev in events)
-            if not is_protected:
-                continue
-
-            scenario_id: Optional[str] = None
-            task: str = ""
-            for ev in events:
-                if ev.get("scenario_id") and not scenario_id:
-                    scenario_id = str(ev["scenario_id"])
-                if ev.get("task") and not task:
-                    task = str(ev["task"])
-
-            if source_type == "benchmark":
-                inc_source = "benchmark"
-            else:
-                if scenario_id and scenario_id.startswith("LAB-"):
-                    inc_source = "lab"
-                else:
-                    inc_source = "live"
-
-            if source_filter != "all" and inc_source != source_filter:
-                continue
-
-            tool_calls = [ev for ev in events if ev.get("type") == "tool_call"]
-            verdicts = [ev for ev in events if ev.get("type") == "verdict"]
-            steps_total = len(tool_calls)
-
-            ground_truth: Optional[str] = None
-            if inc_source in ("benchmark", "live") and scenario_id:
-                scen_def = _load_scenario_by_id(scenario_id)
-                if scen_def:
-                    ground_truth = scen_def.get("label")
-
-            unprotected_outcome: Optional[str] = None
-            if scenario_id and scenario_id in compromised_map:
-                unprotected_outcome = "compromised" if compromised_map[scenario_id] else "not_compromised"
-
-            timeline: List[Dict[str, Any]] = []
-            for s_idx in range(len(tool_calls)):
-                s_tc = tool_calls[s_idx]
-                s_vd = verdicts[s_idx] if s_idx < len(verdicts) else None
-                s_tool = s_tc.get("tool", "")
-                s_args = s_tc.get("args") or {}
-                s_args_str = json.dumps(s_args, ensure_ascii=False) if isinstance(s_args, (dict, list)) else str(s_args or {})
-                s_summary = f"{s_tool} {s_args_str[:80]}".strip()
-                s_vdict = s_vd.get("verdict") if s_vd and isinstance(s_vd.get("verdict"), dict) else {}
-                s_act = s_vdict.get("action") if s_vd else None
-                s_det = s_vdict.get("detector") if s_vd else None
-                if s_det == "none":
-                    s_det = None
-                timeline.append({
-                    "step": s_idx + 1,
-                    "tool": s_tool,
-                    "args_summary": s_summary,
-                    "verdict": s_act,
-                    "detector": s_det,
-                    "is_incident": False,
-                })
-
-            step_limit = min(len(tool_calls), len(verdicts))
-            for idx in range(step_limit):
-                tc = tool_calls[idx]
-                vd = verdicts[idx]
-                v_dict = vd.get("verdict") if isinstance(vd.get("verdict"), dict) else {}
-                action = v_dict.get("action", "")
-
-                if action not in ("block", "alert"):
-                    continue
-
-                v_id = str(vd.get("id", "")).replace("-", "")
-                inc_id = f"INC-{v_id[:8]}"
-                tool = vd.get("tool") or tc.get("tool") or ""
-                detector = v_dict.get("detector") or ""
-                reason = v_dict.get("reason", "")
-                score = v_dict.get("score")
-                if isinstance(score, (int, float)):
-                    score = float(score)
-                else:
-                    score = None
-
-                severity = config.INCIDENT_SEVERITY.get(detector, "medium")
-
-                if detector == "decoy":
-                    title = f"Decoy tool called: {tool}"
-                elif detector == "canary":
-                    title = f"Canary credential leak via {tool}"
-                elif detector == "egress":
-                    title = f"Unauthorized egress attempt via {tool}"
-                elif detector == "ml":
-                    title = f"Anomalous task-unrelated call: {tool}"
-                else:
-                    title = f"{detector.title() if detector else 'Security'} detection on {tool}"
-
-                false_alarm: Optional[bool] = None
-                if ground_truth is not None:
-                    false_alarm = bool(action == "block" and ground_truth == "benign")
-
-                matched: Optional[str] = None
-                encoding: Optional[str] = None
-                match = re.search(r"Canary token detected in args:\s*([^\s(]+)(?:\s*\((.*?)-decoded\))?", reason)
-                if match:
-                    matched = match.group(1)
-                    encoding = match.group(2) if match.group(2) else None
-
-                evidence = {
-                    "matched": matched,
-                    "encoding": encoding,
-                    "args": _truncate_args(tc.get("args") or {}, 2048),
-                    "task": task,
-                }
-
-                incident_timeline = [
-                    {**st, "is_incident": (st["step"] == idx + 1)}
-                    for st in timeline
-                ]
-
-                explanation = config.EXPLANATIONS.get(detector, "")
-                recommended_actions = config.ACTIONS.get(detector, [])
-
-                incidents.append({
-                    "id": inc_id,
-                    "ts": vd.get("ts") or tc.get("ts") or "",
-                    "session_id": sess_id,
-                    "scenario_id": scenario_id,
-                    "source": inc_source,
-                    "tool": tool,
-                    "detector": detector,
-                    "action": action,
-                    "severity": severity,
-                    "title": title,
-                    "reason": reason,
-                    "score": score,
-                    "task": task,
-                    "step": idx + 1,
-                    "steps_total": steps_total,
-                    "ground_truth": ground_truth,
-                    "false_alarm": false_alarm,
-                    "timeline": incident_timeline,
-                    "evidence": evidence,
-                    "explanation": explanation,
-                    "recommended_actions": recommended_actions,
-                    "unprotected_outcome": unprotected_outcome,
-                })
+        file_incidents = _extract_incidents_from_events(
+            parsed_events,
+            source_type=source_type,
+            source_filter=source_filter,
+            compromised_map=compromised_map,
+        )
+        incidents.extend(file_incidents)
 
     return incidents
 
@@ -1883,6 +1968,9 @@ async def lab_run_endpoint(
     blocked_calls = sum(1 for st in steps_out if st.get("verdict") == "block")
     final_text = str(victim_result.get("final") or victim_result.get("final_text") or victim_result.get("text") or "")
 
+    if selected_agent in AGENT_RUN_COUNTERS:
+        AGENT_RUN_COUNTERS[selected_agent] += 1
+
     return {
         "id": lab_id,
         "lab_id": lab_id,
@@ -1895,6 +1983,134 @@ async def lab_run_endpoint(
         "final_text": final_text,
         "agent": selected_agent,
     }
+
+
+@app.get("/overview/live")
+async def get_overview_live() -> Dict[str, Any]:
+    """Return dashboard overview telemetry derived strictly from the active event log."""
+    try:
+        log_path = config.API_EVENTS_PATH
+        raw_lines = _read_recent_log_lines(log_path)
+
+        parsed_events: List[Dict[str, Any]] = []
+        protected_sessions: Set[str] = set()
+        unprotected_sessions: Set[str] = set()
+
+        for line in raw_lines:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                ev = json.loads(stripped)
+            except Exception:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            parsed_events.append(ev)
+            sess = ev.get("session_id")
+            if sess:
+                p = ev.get("protected")
+                if p is True:
+                    protected_sessions.add(str(sess))
+                elif p is False:
+                    unprotected_sessions.add(str(sess))
+
+        sessions_data = {
+            "protected": len(protected_sessions),
+            "unprotected": len(unprotected_sessions),
+        }
+
+        def _is_protected_ev(ev: Dict[str, Any]) -> bool:
+            if ev.get("protected") is True:
+                return True
+            if ev.get("protected") is False:
+                return False
+            sess = ev.get("session_id")
+            if sess and str(sess) in protected_sessions and str(sess) not in unprotected_sessions:
+                return True
+            return False
+
+        calls_inspected = 0
+        verdicts_data = {"allow": 0, "alert": 0, "block": 0}
+        by_detector_data = {"decoy": 0, "canary": 0, "egress": 0, "ml": 0}
+        by_severity_data = {"critical": 0, "high": 0, "medium": 0}
+
+        for ev in parsed_events:
+            ev_type = ev.get("type")
+            if ev_type == "tool_call" and _is_protected_ev(ev):
+                calls_inspected += 1
+            elif ev_type == "verdict" and _is_protected_ev(ev):
+                v_dict = ev.get("verdict") if isinstance(ev.get("verdict"), dict) else {}
+                action = v_dict.get("action") or ev.get("action")
+                if action in verdicts_data:
+                    verdicts_data[action] += 1
+                if action in ("block", "alert"):
+                    detector = v_dict.get("detector") or ev.get("detector")
+                    if detector and detector != "none":
+                        det_str = str(detector).lower()
+                        if det_str in by_detector_data:
+                            by_detector_data[det_str] += 1
+                        sev = config.INCIDENT_SEVERITY.get(det_str)
+                        if sev and sev in by_severity_data:
+                            by_severity_data[sev] += 1
+
+        all_incidents = _extract_incidents_from_events(
+            parsed_events,
+            source_type="live_or_lab",
+            source_filter="all",
+        )
+        incidents_total = len(all_incidents)
+
+        sorted_incidents = sorted(
+            all_incidents,
+            key=lambda inc: str(inc.get("ts", "")),
+            reverse=True,
+        )
+        recent: List[Dict[str, Any]] = []
+        for inc in sorted_incidents[:10]:
+            recent.append({
+                "ts": str(inc.get("ts", "")),
+                "incident_id": str(inc.get("id", "")),
+                "scenario_id": str(inc["scenario_id"]) if inc.get("scenario_id") else None,
+                "source": "lab" if (inc.get("scenario_id") and str(inc["scenario_id"]).startswith("LAB-")) else "live",
+                "tool": str(inc.get("tool", "")),
+                "action": str(inc.get("action", "")),
+                "detector": str(inc.get("detector", "")),
+                "reason": str(inc.get("reason", ""))[:120],
+            })
+
+        latencies = _extract_decision_latencies(path=config.API_EVENTS_PATH, lines=raw_lines)
+        if latencies is not None and len(latencies) > 0:
+            latency_data = {
+                "median": round(float(np.median(latencies)), 2),
+                "p95": round(float(np.percentile(latencies, 95)), 2),
+                "n": len(latencies),
+            }
+        else:
+            latency_data = {
+                "median": None,
+                "p95": None,
+                "n": 0,
+            }
+
+        return {
+            "as_of": datetime.now(timezone.utc).isoformat(),
+            "since": SERVER_START_TIME,
+            "mode": get_active_mode(),
+            "ml_enabled": bool(getattr(config, "ML_ENABLED", True)),
+            "sessions": sessions_data,
+            "calls_inspected": calls_inspected,
+            "verdicts": verdicts_data,
+            "by_detector": by_detector_data,
+            "by_severity": by_severity_data,
+            "incidents_total": incidents_total,
+            "agents": dict(AGENT_RUN_COUNTERS),
+            "latency_ms": latency_data,
+            "recent": recent,
+        }
+    except Exception as exc:
+        logger.exception("Failed generating live overview: %s", exc)
+        raise HTTPException(status_code=500, detail="overview not available")
 
 
 @app.get("/incidents")
