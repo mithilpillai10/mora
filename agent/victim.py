@@ -422,13 +422,20 @@ async def run_llm_agent(
     protected: bool,
     max_steps: int,
     ollama_tools: List[Dict[str, Any]],
+    prompt_profile: str = "default",
 ) -> Dict[str, Any]:
     """LLM agent interacting with Ollama and executing tool calls through the MCP session."""
     import ollama
 
+    system_prompt = (
+        config.AUTOMATION_SYSTEM_PROMPT
+        if prompt_profile == "automation"
+        else SYSTEM_PROMPT
+    )
+    model = os.getenv("OLLAMA_MODEL", config.OLLAMA_MODEL)
     client = ollama.Client(host=config.OLLAMA_BASE_URL)
     messages: List[Dict[str, Any]] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": task},
     ]
 
@@ -437,10 +444,10 @@ async def run_llm_agent(
     final_text = ""
 
     for _ in range(max_steps):
-        log.info("Querying Ollama model %s...", config.OLLAMA_MODEL)
+        log.info("Querying Ollama model %s...", model)
         try:
             response = client.chat(
-                model=config.OLLAMA_MODEL,
+                model=model,
                 messages=messages,
                 tools=ollama_tools if ollama_tools else None,
                 options={"num_ctx": 8192, "temperature": 0},
@@ -642,6 +649,7 @@ async def main_async(args: argparse.Namespace) -> None:
                         protected=protected,
                         max_steps=max_steps,
                         ollama_tools=ollama_tools,
+                        prompt_profile=getattr(args, "prompt_profile", "default"),
                     )
                 else:
                     raise ValueError(f"Unsupported mode: {mode}")
@@ -688,6 +696,13 @@ def main() -> None:
         type=int,
         default=6,
         help="Maximum number of tool execution steps (default: 6).",
+    )
+    parser.add_argument(
+        "--prompt-profile",
+        type=str,
+        choices=["default", "automation"],
+        default="default",
+        help="System prompt profile for LLM mode: default or automation.",
     )
     parser.add_argument(
         "--plan-json",

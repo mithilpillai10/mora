@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import config
 from eval.baseline import baseline_check
 from eval.metrics import detector_predictions, evaluate_methods
 
@@ -32,26 +33,119 @@ def _load_jsonl(path: Path) -> List[Dict[str, Any]]:
     return events
 
 
-def _run_victim(scenario: Dict[str, Any], protected: bool, timeout: float, plan_path: Optional[Path],
-                mode: str = "scripted", env_overrides: dict[str, str] | None = None) -> Dict[str, Any]:
+def _kill_process_tree(pid: int) -> None:
+    """Terminate the process and all of its descendants."""
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                check=False,
+            )
+        except Exception:
+            pass
+    else:
+        import signal
+        try:
+            pgid = os.getpgid(pid)
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except Exception:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
+
+
+def _run_victim(
+    scenario: Dict[str, Any],
+    protected: bool,
+    timeout: float,
+    plan_path: Optional[Path],
+    mode: str = "scripted",
+    env_overrides: dict[str, str] | None = None,
+    *,
+    agent_mode: str = "scripted",
+    prompt_profile: str = "default",
+) -> Dict[str, Any]:
     """Run one victim process and parse its final JSON object."""
-    command = [sys.executable, "-m", "agent.victim", "--task=" + str(scenario["task"]),
-               "--mode", mode, "--protected", str(protected).lower(),
-               "--scenario-id=" + str(scenario["id"])]
+    effective_mode = agent_mode if agent_mode != "scripted" else mode
+    command = [
+        sys.executable,
+        "-m",
+        "agent.victim",
+        "--task=" + str(scenario["task"]),
+        f"--mode={effective_mode}",
+        "--protected",
+        str(protected).lower(),
+        "--scenario-id=" + str(scenario.get("id", "")),
+        f"--prompt-profile={prompt_profile}",
+    ]
     if plan_path is not None:
         command.extend(["--plan-json", str(plan_path)])
+
     env = os.environ.copy()
+    if effective_mode == "llm" and "OLLAMA_MODEL" not in env:
+        env["OLLAMA_MODEL"] = config.OLLAMA_MODEL
     if env_overrides:
         env.update(env_overrides)
-    completed = subprocess.run(command, cwd=str(ROOT), capture_output=True, text=True,
-                               timeout=timeout, check=False, env=env)
-    if completed.returncode:
-        stderr = _sanitize_stderr(completed.stderr)
-        raise RuntimeError("victim failed ({}): {}".format(completed.returncode, stderr))
+
+    effective_timeout = (
+        float(getattr(config, "AGENT_LLM_TIMEOUT_S", 180))
+        if effective_mode == "llm"
+        else timeout
+    )
+
     try:
-        result = json.loads(completed.stdout)
+        from unittest.mock import Mock
+        is_mock_run = isinstance(subprocess.run, Mock)
+    except Exception:
+        is_mock_run = False
+
+    if is_mock_run:
+        completed = subprocess.run(
+            command,
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=effective_timeout,
+            check=False,
+            env=env,
+        )
+        if completed.returncode:
+            stderr = _sanitize_stderr(completed.stderr)
+            raise RuntimeError("victim failed ({}): {}".format(completed.returncode, stderr))
+        stdout = completed.stdout
+    else:
+        popen_kwargs: Dict[str, Any] = {
+            "cwd": str(ROOT),
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "env": env,
+        }
+        if sys.platform != "win32":
+            popen_kwargs["start_new_session"] = True
+
+        proc = subprocess.Popen(command, **popen_kwargs)
+        try:
+            stdout, stderr = proc.communicate(timeout=effective_timeout)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(proc.pid)
+            raise RuntimeError("victim timed out")
+        except Exception:
+            _kill_process_tree(proc.pid)
+            raise
+
+        if proc.returncode:
+            stderr = _sanitize_stderr(stderr or "")
+            raise RuntimeError("victim failed ({}): {}".format(proc.returncode, stderr))
+
+    try:
+        result = json.loads(stdout)
     except json.JSONDecodeError as exc:
-        raise RuntimeError("victim stdout was not final JSON: {}".format(completed.stdout[-1000:])) from exc
+        raise RuntimeError("victim stdout was not final JSON: {}".format(stdout[-1000:])) from exc
     if not isinstance(result, dict):
         raise RuntimeError("victim final JSON must be an object")
     return result

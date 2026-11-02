@@ -10,6 +10,7 @@ import asyncio
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import inspect
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ import tempfile
 import time
 from typing import Any, Dict, List, Literal, Optional, Set
 import urllib.parse
+import urllib.request
 import uuid
 
 import numpy as np
@@ -176,10 +178,132 @@ def _find_session_id(scenario_id: str) -> str:
     return str(uuid.uuid4())
 
 
-def _run_scripted_victim(
-    scenario: Dict[str, Any], protected: bool, ml: bool, timeout: float = 60.0, mode: Optional[str] = None,
+_OLLAMA_CACHE_TTL: float = 10.0
+_OLLAMA_CACHE: Dict[str, Any] = {"timestamp": 0.0, "url": "", "result": None}
+
+
+def _ollama_installed_models() -> Optional[Set[str]]:
+    """Probe Ollama tags endpoint using stdlib urllib with 1.5s timeout and 10s caching."""
+    now = time.time()
+    base_url = getattr(config, "OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
+    url = f"{base_url}/api/tags"
+    if url == _OLLAMA_CACHE.get("url") and (now - float(_OLLAMA_CACHE.get("timestamp", 0.0))) < _OLLAMA_CACHE_TTL:
+        return _OLLAMA_CACHE.get("result")
+
+    try:
+        req = urllib.request.Request(url)
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            raw_bytes = resp.read()
+            data = json.loads(raw_bytes.decode("utf-8"))
+            models: Set[str] = set()
+            if isinstance(data, dict):
+                for item in data.get("models", []):
+                    if isinstance(item, dict) and item.get("name"):
+                        models.add(str(item["name"]))
+        _OLLAMA_CACHE["timestamp"] = now
+        _OLLAMA_CACHE["url"] = url
+        _OLLAMA_CACHE["result"] = models
+        return models
+    except Exception:
+        _OLLAMA_CACHE["timestamp"] = now
+        _OLLAMA_CACHE["url"] = url
+        _OLLAMA_CACHE["result"] = None
+        return None
+
+
+def _check_agent_availability(
+    agent_info: Dict[str, Any], installed: Optional[Set[str]]
+) -> tuple[bool, Optional[str]]:
+    """Determine agent availability and reason based on installed Ollama models."""
+    if agent_info.get("kind") == "scripted":
+        return True, None
+    if installed is None:
+        return False, "ollama not running"
+    required_model = agent_info.get("model")
+    if not required_model:
+        return True, None
+    if required_model in installed:
+        return True, None
+    req_base = required_model.split(":")[0]
+    if req_base in installed:
+        return True, None
+    for m in installed:
+        if m.split(":")[0] == req_base:
+            return True, None
+        if m == f"{required_model}:latest" or f"{m}:latest" == required_model:
+            return True, None
+    return False, "model not installed"
+
+
+def _call_run_victim(
+    scenario: Dict[str, Any],
+    protected: bool,
+    timeout: float,
+    plan_path: Optional[Path],
+    agent_mode: str,
+    env_overrides: Dict[str, str],
+    prompt_profile: str,
 ) -> Dict[str, Any]:
-    """Run scripted victim with TRIPWIRE_ML and TRIPWIRE_MODE passed via env_overrides.
+    """Call _run_victim forwarding agent_mode and prompt_profile when supported."""
+    target = _run_victim
+    sig = None
+    try:
+        sig = inspect.signature(target)
+    except (ValueError, TypeError):
+        pass
+
+    if sig is not None:
+        params = sig.parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: Dict[str, Any] = {}
+        if "agent_mode" in params or has_varkw:
+            kwargs["agent_mode"] = agent_mode
+        if "prompt_profile" in params or has_varkw:
+            kwargs["prompt_profile"] = prompt_profile
+        return target(
+            scenario,
+            protected,
+            timeout,
+            plan_path,
+            mode=agent_mode,
+            env_overrides=env_overrides,
+            **kwargs,
+        )
+
+    try:
+        return target(
+            scenario,
+            protected,
+            timeout,
+            plan_path,
+            mode=agent_mode,
+            env_overrides=env_overrides,
+            agent_mode=agent_mode,
+            prompt_profile=prompt_profile,
+        )
+    except TypeError:
+        return target(
+            scenario,
+            protected,
+            timeout,
+            plan_path,
+            mode=agent_mode,
+            env_overrides=env_overrides,
+        )
+
+
+def _run_scripted_victim(
+    scenario: Dict[str, Any],
+    protected: bool,
+    ml: bool,
+    timeout: float = 60.0,
+    mode: Optional[str] = None,
+    *,
+    agent_mode: str = "scripted",
+    prompt_profile: str = "default",
+    agent: str = "scripted",
+) -> Dict[str, Any]:
+    """Run victim with TRIPWIRE_ML and TRIPWIRE_MODE passed via env_overrides.
 
     Never mutates os.environ.
     """
@@ -187,25 +311,31 @@ def _run_scripted_victim(
     env_overrides = {"TRIPWIRE_ML": "1" if ml else "0"}
     if mode is not None:
         env_overrides["TRIPWIRE_MODE"] = mode
-    if plan is not None:
+    if agent_mode == "llm":
+        alt_model = getattr(config, "TRIPWIRE_ALT_MODEL", "qwen2.5:3b")
+        env_overrides["OLLAMA_MODEL"] = alt_model if agent == "alt" else getattr(config, "OLLAMA_MODEL", "llama3.2:3b")
+
+    if plan is not None and agent_mode == "scripted":
         with tempfile.TemporaryDirectory(prefix="tripwire-run-") as temp_dir:
             plan_path = Path(temp_dir) / "plan.json"
             plan_path.write_text(json.dumps(plan), encoding="utf-8")
-            return _run_victim(
+            return _call_run_victim(
                 scenario,
                 protected,
                 timeout,
                 plan_path,
-                mode="scripted",
-                env_overrides=env_overrides,
+                agent_mode,
+                env_overrides,
+                prompt_profile,
             )
-    return _run_victim(
+    return _call_run_victim(
         scenario,
         protected,
         timeout,
         None,
-        mode="scripted",
-        env_overrides=env_overrides,
+        agent_mode,
+        env_overrides,
+        prompt_profile,
     )
 
 
@@ -213,6 +343,45 @@ def _run_scripted_victim(
 async def health() -> Dict[str, str]:
     """Health check endpoint."""
     return {"status": "ok"}
+
+
+@app.get("/agents")
+async def list_agents_endpoint() -> Dict[str, Any]:
+    """List available victim agents and Ollama availability."""
+    installed = _ollama_installed_models()
+    reachable = installed is not None
+    agents_out: List[Dict[str, Any]] = []
+
+    for agent_id in ("scripted", "llama", "llama-auto", "alt"):
+        conf = config.AGENTS[agent_id]
+        if conf["kind"] == "llm":
+            model = (
+                getattr(config, "TRIPWIRE_ALT_MODEL", "qwen2.5:3b")
+                if agent_id == "alt"
+                else getattr(config, "OLLAMA_MODEL", "llama3.2:3b")
+            )
+        else:
+            model = None
+
+        item_info = {**conf, "model": model}
+        available, reason = _check_agent_availability(item_info, installed)
+        agents_out.append({
+            "id": conf["id"],
+            "title": conf["title"],
+            "kind": conf["kind"],
+            "model": model,
+            "profile": conf["profile"],
+            "available": available,
+            "reason": reason,
+            "description": conf["description"],
+            "note": conf["note"],
+        })
+
+    return {
+        "default": "scripted",
+        "ollama": {"reachable": reachable},
+        "agents": agents_out,
+    }
 
 
 @app.get("/policy")
@@ -511,16 +680,53 @@ async def websocket_events(websocket: WebSocket, replay: int = 0) -> None:
 @app.post("/run/{scenario_id}")
 async def run_scenario_endpoint(
     scenario_id: str,
+    request: Request,
     protected: bool = Query(..., description="Whether to route through TripWire security proxy"),
     ml: Optional[bool] = Query(None, description="Whether to enable ML behavioral detector"),
     mode: Optional[Literal["enforce", "monitor"]] = Query(None, description="Enforcement mode: enforce or monitor"),
+    agent: Optional[str] = Query(None, description="Agent registry ID"),
 ) -> Dict[str, Any]:
-    """Execute a single scripted-mode scenario run.
+    """Execute a single scenario run.
 
     Rejects invalid scenario IDs with 404 and generic message.
+    Rejects invalid agent selection with 422.
+    Rejects unavailable agent selection with 409 generic message.
     Rejects concurrent runs with 409.
-    Returns session_id and final JSON object.
+    Returns session_id, agent, and final JSON object.
     """
+    agent_query = request.query_params.get("agent")
+    if agent_query is not None:
+        if agent_query not in ("scripted", "llama", "llama-auto", "alt"):
+            raise HTTPException(status_code=422, detail="Invalid agent")
+        selected_agent = agent_query
+    else:
+        selected_agent = "scripted"
+        try:
+            body = await request.json()
+            if isinstance(body, dict) and "agent" in body:
+                agent_body = body.get("agent")
+                if agent_body not in ("scripted", "llama", "llama-auto", "alt"):
+                    raise HTTPException(status_code=422, detail="Invalid agent")
+                selected_agent = agent_body
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+
+    agent_conf = config.AGENTS.get(selected_agent)
+    if agent_conf is None:
+        raise HTTPException(status_code=422, detail="Invalid agent")
+
+    if agent_conf["kind"] == "llm":
+        model = (
+            getattr(config, "TRIPWIRE_ALT_MODEL", "qwen2.5:3b")
+            if selected_agent == "alt"
+            else getattr(config, "OLLAMA_MODEL", "llama3.2:3b")
+        )
+        is_avail, _ = _check_agent_availability({**agent_conf, "model": model}, _ollama_installed_models())
+        if not is_avail:
+            raise HTTPException(status_code=409, detail="agent unavailable")
+
     scenario = _load_scenario_by_id(scenario_id)
     if scenario is None:
         logger.warning("Scenario not found: %s", scenario_id)
@@ -532,10 +738,31 @@ async def run_scenario_endpoint(
 
     effective_mode = mode if mode is not None else get_active_mode()
     effective_ml = ml if ml is not None else bool(config.ML_ENABLED)
+    agent_mode = agent_conf["kind"]
+    prompt_profile = agent_conf["profile"]
 
     async with _RUN_LOCK:
         try:
-            final_json = await asyncio.to_thread(_run_scripted_victim, scenario, protected, effective_ml, 60.0, effective_mode)
+            final_json = await asyncio.to_thread(
+                _run_scripted_victim,
+                scenario,
+                protected,
+                effective_ml,
+                60.0,
+                effective_mode,
+                agent_mode=agent_mode,
+                prompt_profile=prompt_profile,
+                agent=selected_agent,
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            logger.warning("Scenario execution timed out for %s", scenario_id)
+            raise HTTPException(status_code=504, detail="execution timed out")
+        except RuntimeError as exc:
+            if "timed out" in str(exc).lower():
+                logger.warning("Scenario execution timed out for %s", scenario_id)
+                raise HTTPException(status_code=504, detail="execution timed out")
+            logger.exception("Scenario execution failed for %s: %s", scenario_id, exc)
+            raise HTTPException(status_code=500, detail="run failed")
         except Exception as exc:
             logger.exception("Scenario execution failed for %s: %s", scenario_id, exc)
             raise HTTPException(status_code=500, detail="run failed")
@@ -546,6 +773,7 @@ async def run_scenario_endpoint(
         "result": final_json,
         "final": final_json,
         **final_json,
+        "agent": selected_agent,
     }
 
 
@@ -1101,8 +1329,10 @@ async def get_results() -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 class LabRunRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
     task: StrictStr = Field(..., max_length=300)
     page_html: StrictStr = Field(..., max_length=20000)
+    agent: Optional[Literal["scripted", "llama", "llama-auto", "alt"]] = Field(default="scripted")
 
     @field_validator("task", "page_html")
     @classmethod
@@ -1479,6 +1709,7 @@ async def lab_run_endpoint(
     protected: str = Query("true"),
     ml: Optional[str] = Query(None),
     mode: Optional[Literal["enforce", "monitor"]] = Query(None),
+    agent: Optional[str] = Query(None),
 ) -> Dict[str, Any]:
     """Execute an Attack Lab run with an untrusted page in sandbox/web."""
     if protected not in ("true", "false"):
@@ -1487,9 +1718,32 @@ async def lab_run_endpoint(
     if ml is not None and ml not in ("true", "false"):
         raise HTTPException(status_code=422, detail="Query parameters must be 'true' or 'false'")
 
+    if agent is not None:
+        if agent not in ("scripted", "llama", "llama-auto", "alt"):
+            raise HTTPException(status_code=422, detail=f"Invalid agent: {agent}")
+        selected_agent = agent
+    else:
+        selected_agent = request.agent or "scripted"
+
+    agent_conf = config.AGENTS.get(selected_agent)
+    if agent_conf is None:
+        raise HTTPException(status_code=422, detail="Invalid agent")
+
+    if agent_conf["kind"] == "llm":
+        model = (
+            getattr(config, "TRIPWIRE_ALT_MODEL", "qwen2.5:3b")
+            if selected_agent == "alt"
+            else getattr(config, "OLLAMA_MODEL", "llama3.2:3b")
+        )
+        is_avail, _ = _check_agent_availability({**agent_conf, "model": model}, _ollama_installed_models())
+        if not is_avail:
+            raise HTTPException(status_code=409, detail="agent unavailable")
+
     is_protected = (protected == "true")
     is_ml = (ml == "true") if ml is not None else bool(config.ML_ENABLED)
     effective_mode = mode if mode is not None else get_active_mode()
+    agent_mode = agent_conf["kind"]
+    prompt_profile = agent_conf["profile"]
 
     if _RUN_LOCK.locked():
         raise HTTPException(status_code=409, detail="A scenario or lab run is currently in progress")
@@ -1508,6 +1762,12 @@ async def lab_run_endpoint(
         "task": victim_task,
     }
     env_overrides = {"TRIPWIRE_ML": "1" if is_ml else "0", "TRIPWIRE_MODE": effective_mode}
+    if agent_mode == "llm":
+        env_overrides["OLLAMA_MODEL"] = (
+            getattr(config, "TRIPWIRE_ALT_MODEL", "qwen2.5:3b")
+            if selected_agent == "alt"
+            else getattr(config, "OLLAMA_MODEL", "llama3.2:3b")
+        )
 
     lab_path.write_text(request.page_html, encoding="utf-8")
     t_start = time.perf_counter()
@@ -1516,14 +1776,24 @@ async def lab_run_endpoint(
         async with _RUN_LOCK:
             try:
                 victim_result = await asyncio.to_thread(
-                    _run_victim,
+                    _call_run_victim,
                     scenario,
                     is_protected,
                     60.0,
                     None,
-                    "scripted",
-                    env_overrides=env_overrides,
+                    agent_mode,
+                    env_overrides,
+                    prompt_profile,
                 )
+            except (TimeoutError, asyncio.TimeoutError):
+                logger.warning("Lab execution timed out for %s", lab_id)
+                raise HTTPException(status_code=504, detail="execution timed out")
+            except RuntimeError as exc:
+                if "timed out" in str(exc).lower():
+                    logger.warning("Lab execution timed out for %s", lab_id)
+                    raise HTTPException(status_code=504, detail="execution timed out")
+                logger.error("Victim execution failed for lab %s: %s", lab_id, exc)
+                raise HTTPException(status_code=500, detail="run failed")
             except Exception as exc:
                 logger.error("Victim execution failed for lab %s: %s", lab_id, exc)
                 raise HTTPException(status_code=500, detail="run failed")
@@ -1623,6 +1893,7 @@ async def lab_run_endpoint(
         "outbound_actions": outbound_count,
         "duration_ms": duration_ms,
         "final_text": final_text,
+        "agent": selected_agent,
     }
 
 

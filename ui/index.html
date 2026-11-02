@@ -787,7 +787,7 @@
       font-size: 14px;
       font-weight: 500;
       color: var(--text);
-      line-height: 1.4;
+      line-height: 1.5;
     }
 
     .incident-card-meta {
@@ -1159,6 +1159,7 @@
       border-color: var(--mint-border);
       color: var(--mint);
     }
+    .outcome-banner.neutral-amber { border-color: var(--amber-border); background: rgba(245,166,35,.10); color: var(--amber); }
 
     /* TABLES (SCENARIOS, INCIDENTS TABLE, RESULTS) */
     .table-wrap {
@@ -1340,6 +1341,19 @@
     .summary-inner-card::before { content: "TW"; display:inline-flex; align-items:center; justify-content:center; width:24px; height:24px; margin:0 8px 7px 0; border-radius:8px; background:var(--blue); color:#fff; font-size:9px; font-weight:600; vertical-align:middle; }
     .lab-builder-card, .lab-canvas-card, .incident-detail-panel { box-shadow: inset 0 1px 0 rgba(255,255,255,.06), 0 20px 60px rgba(0,0,0,.45); }
     .lab-progress-bar.visible { background-image: linear-gradient(105deg, transparent 20%, rgba(255,255,255,.20) 46%, transparent 70%); background-size: 240% 100%; animation: shimmer 1.5s linear infinite; }
+    .agent-section { margin: 18px 0 16px; padding-top: 16px; border-top: 1px solid var(--border); }
+    .agent-section-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:10px; }
+    .agent-list { display:grid; gap:8px; }
+    .agent-card { width:100%; padding:10px; border:1px solid var(--border); border-radius:10px; background:rgba(255,255,255,.025); color:var(--text); text-align:left; cursor:pointer; }
+    .agent-card.selected { border-color:var(--blue); box-shadow:0 0 0 1px rgba(86,156,255,.28); }
+    .agent-card.unavailable { opacity:.48; cursor:not-allowed; }
+    .agent-card-row { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+    .agent-availability { display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--mint); box-shadow:0 0 8px rgba(77,220,160,.5); }
+    .agent-availability.offline { background:var(--text-muted); box-shadow:none; }
+    .agent-description, .agent-reason { margin-top:5px; font-size:11px; line-height:1.35; color:var(--text-secondary); }
+    .agent-reason { color:var(--amber); }
+    .lab-progress-detail { display:none; margin-left:auto; color:var(--text-secondary); }
+    .lab-progress-bar.llm-running .lab-progress-detail { display:inline; }
     .lab-step-node { animation: step-in 280ms ease-out both; }
     .lab-connector { background: linear-gradient(var(--violet), rgba(255,255,255,.18)); }
     .outcome-banner:not(:empty) { animation: outcome-in 240ms ease-out both; }
@@ -1450,6 +1464,7 @@
         <div>
           <h1 class="page-title">Investigations</h1>
           <p class="page-subtitle">Follow the flow of tool calls and detections from ingestion to resolution</p>
+          <p class="page-subtitle" id="overviewBenchmarkCaption" style="margin-top:4px; color:var(--text-muted); font-size:12px;">Recorded benchmark: n/a</p>
         </div>
         <div style="display:flex; gap:10px;">
           <button class="btn-ghost" id="refreshOverviewBtn">Refresh data</button>
@@ -1567,10 +1582,9 @@
             <input type="text" id="incidentsSearchInput" placeholder="Search ID, title, tool, scenario..." />
           </div>
           <div class="filter-pill-group" id="incidentSourceChips">
-            <button class="btn-ghost active" data-source="all">All</button>
-            <button class="btn-ghost" data-source="benchmark">Benchmark</button>
-            <button class="btn-ghost" data-source="live">Live</button>
-            <button class="btn-ghost" data-source="lab">Lab</button>
+            <button class="btn-ghost active" data-source="live">Live</button>
+            <button class="btn-ghost" data-source="benchmark">Benchmark (recorded)</button>
+            <button class="btn-ghost" data-source="all">All</button>
           </div>
         </div>
 
@@ -1666,6 +1680,14 @@
             </div>
           </div>
 
+          <section class="agent-section" aria-labelledby="labAgentHeading">
+            <div class="agent-section-head">
+              <span id="labAgentHeading" style="font-size:13px; font-weight:500;">Agent</span>
+              <button class="btn-ghost" id="refreshAgentsBtn" type="button" style="padding:5px 8px; font-size:11px;">Refresh agents</button>
+            </div>
+            <div class="agent-list" id="labAgentList" aria-live="polite"></div>
+          </section>
+
           <div class="toggle-row">
             <div>
               <div style="font-size:13px; font-weight:500;">ML stage</div>
@@ -1686,12 +1708,16 @@
               <div style="font-size:16px; font-weight:600;" id="labActiveTitle">No payload selected</div>
               <div class="mono" style="color:var(--text-secondary);" id="labActiveSubtitle">Choose a template, scenario, or custom input on the left</div>
             </div>
-            <div id="labIncidentLinkWrap"></div>
+            <div style="display:flex; align-items:center; gap:10px;">
+              <span class="mono" id="labRunAgentMeta" style="color:var(--text-secondary);"></span>
+              <div id="labIncidentLinkWrap"></div>
+            </div>
           </div>
 
           <div class="lab-progress-bar" id="labProgressBanner">
             <span class="mono" id="labProgressText">Running...</span>
             <span class="mono" id="labProgressTimer">0.0s</span>
+            <span class="mono lab-progress-detail">LLM agents can take up to ~2 minutes per run</span>
           </div>
 
           <div id="labEmptyCanvas" style="padding:80px 24px; text-align:center; color:var(--text-secondary);">
@@ -1984,7 +2010,7 @@
 
         this.incidentsData = null;
         this.incidents404 = false;
-        this.incidentSourceFilter = "all";
+        this.incidentSourceFilter = "live";
         this.incidentViewMode = "board";
         this.selectedIncidentId = null;
         this.selectedIncidentDetail = null;
@@ -1997,6 +2023,9 @@
         this.labSelectedScenario = null;
         this.labMlEnabled = true;
         this.labRunning = false;
+        this.agents = this.fallbackAgents();
+        this.labSelectedAgentId = "scripted";
+        this.agentsLoadFailed = false;
         this.labUnprotectedResult = null;
         this.labProtectedResult = null;
         this.labMatchedIncidentId = null;
@@ -2105,6 +2134,7 @@
         });
 
         document.getElementById("labRunBtn").addEventListener("click", () => this.executeLabAttackRun());
+        document.getElementById("refreshAgentsBtn").addEventListener("click", () => this.fetchAgents());
 
         // Scenarios filters
         document.getElementById("scenariosSearchInput").addEventListener("input", () => this.renderScenariosView());
@@ -2143,6 +2173,12 @@
           this.setNavIndicator();
           if (hash === "overview") {
             requestAnimationFrame(() => this.drawFlowCurves());
+          }
+          if (hash === "policy") {
+            this.refreshPolicy(true);
+          }
+          if (hash === "lab") {
+            this.fetchAgents();
           }
         };
         window.addEventListener("hashchange", applyRoute);
@@ -2226,7 +2262,7 @@
         document.getElementById("modeConfirm").classList.remove("visible");
       }
 
-      async refreshPolicy() {
+      async refreshPolicy(renderPolicyView = false) {
         try {
           const res = await fetch(`${API_BASE}/policy`);
           this.policy = res.ok ? await res.json() : null;
@@ -2234,6 +2270,7 @@
           this.policy = null;
         }
         this.updateHeaderStatus();
+        if (renderPolicyView) this.renderPolicyView();
         return this.policy;
       }
 
@@ -2250,12 +2287,12 @@
             body: JSON.stringify({ mode })
           });
           if (!res.ok) throw new Error("Policy mode update failed");
-          await this.refreshPolicy();
+          await this.refreshPolicy(true);
         } catch (e) {
           this.policy = priorPolicy;
           this.updateHeaderStatus();
           this.showToast("Could not change policy mode. The previous mode has been restored.");
-          await this.refreshPolicy();
+          await this.refreshPolicy(true);
         }
       }
 
@@ -2292,16 +2329,17 @@
 
       async loadAllInitialData() {
         try {
-          const [healthRes, metricsRes, scenRes, resultsRes, templatesRes, policyRes] = await Promise.allSettled([
+          const [healthRes, metricsRes, scenRes, resultsRes, templatesRes, policyRes, agentsRes] = await Promise.allSettled([
             fetch(`${API_BASE}/health`),
             fetch(`${API_BASE}/metrics`),
             fetch(`${API_BASE}/scenarios`),
             fetch(`${API_BASE}/results`),
             fetch(`${API_BASE}/lab/templates`),
-            fetch(`${API_BASE}/policy`)
+            fetch(`${API_BASE}/policy`),
+            fetch(`${API_BASE}/agents`)
           ]);
 
-          const anyReachable = [healthRes, metricsRes, scenRes, resultsRes, templatesRes, policyRes].some(
+          const anyReachable = [healthRes, metricsRes, scenRes, resultsRes, templatesRes, policyRes, agentsRes].some(
             r => r.status === "fulfilled"
           );
 
@@ -2357,6 +2395,11 @@
             }
           } else {
             this.policy = null;
+          }
+          if (agentsRes.status === "fulfilled" && agentsRes.value.ok) {
+            this.applyAgentsPayload(await agentsRes.value.json());
+          } else {
+            this.useFallbackAgents();
           }
 
           await this.fetchIncidents();
@@ -2414,6 +2457,7 @@
         this.renderOverview();
         this.renderIncidentsView();
         this.renderLabBuilderLists();
+        this.renderAgentCards();
         this.updateLabHeaderSelection();
         this.renderScenariosView();
         this.renderResultsView();
@@ -2542,14 +2586,26 @@
       renderOverview() {
         const agg = this.computeAggregates();
 
+        const benchmarkCaption = document.getElementById("overviewBenchmarkCaption");
+        const benchmarkSummary = this.results?.summary?.hybrid || this.results?.summary?.rules || this.results?.summary?.baseline;
+        const benchmarkAttacks = benchmarkSummary?.attacks;
+        const benchmarkBenign = benchmarkSummary?.benign;
+        if (benchmarkAttacks !== undefined && benchmarkAttacks !== null && benchmarkBenign !== undefined && benchmarkBenign !== null) {
+          benchmarkCaption.textContent = `Recorded benchmark: ${Number(benchmarkAttacks) + Number(benchmarkBenign)} scenarios (${benchmarkAttacks} attacks, ${benchmarkBenign} benign)`;
+        } else {
+          benchmarkCaption.textContent = "Recorded benchmark: n/a";
+        }
+
         // Latency KPI
-        const med = this.metrics?.hybrid_median;
-        const note = this.metrics?.note ?? "n/a";
-        document.getElementById("kpiMedianLatency").textContent = med !== undefined && med !== null ? String(med) : "n/a";
+        const latency = this.metrics?.decision_latency_ms || {};
+        const formatMilliseconds = value => value === undefined || value === null ? "n/a" : `${Number(value).toFixed(1)} ms`;
+        const med = latency.hybrid_median;
+        const note = latency.note ?? "n/a";
+        document.getElementById("kpiMedianLatency").textContent = formatMilliseconds(med);
         document.getElementById("kpiLatencyNoteBadge").setAttribute("title", String(note));
         const latSub = document.getElementById("kpiLatencySub");
         clearNode(latSub);
-        latSub.appendChild(el("span", { className: "mono", style: { color: "var(--text-muted)" }, text: note !== "n/a" ? String(note) : "GET /metrics" }));
+        latSub.appendChild(el("span", { className: "mono", style: { color: "var(--text-muted)" }, text: `rules only ${formatMilliseconds(latency.rules_median)} · p95 ${formatMilliseconds(latency.hybrid_p95)} · n=${latency.n === undefined || latency.n === null ? "n/a" : latency.n}` }));
 
         const attSub = document.getElementById("kpiAttacksSub");
         const faSub = document.getElementById("kpiFalseAlarmsSub");
@@ -2839,34 +2895,59 @@
        * ------------------------------------------------------------------- */
       async fetchIncidents() {
         const q = (document.getElementById("incidentsSearchInput")?.value || "").trim();
-        const params = new URLSearchParams({
-          source: this.incidentSourceFilter || "all",
-          limit: "200"
-        });
-        if (q) params.set("q", q);
+        const fetchSource = async source => {
+          const params = new URLSearchParams({ source, limit: "200" });
+          if (q) params.set("q", q);
+          const res = await fetch(`${API_BASE}/incidents?${params.toString()}`);
+          if (!res.ok) throw new Error(`Incidents request failed for ${source}`);
+          return res.json();
+        };
 
         try {
-          const res = await fetch(`${API_BASE}/incidents?${params.toString()}`);
-          if (res.status === 404) {
-            this.incidents404 = true;
-            this.incidentsData = null;
-            this.updateHeaderStatus();
-            this.renderIncidentsView();
-            return;
-          }
-          if (res.ok) {
-            this.incidents404 = false;
-            this.incidentsData = await res.json();
-            const list = this.incidentsData.incidents || [];
-            if (list.length > 0 && (!this.selectedIncidentId || !list.some(i => i.id === this.selectedIncidentId))) {
-              this.selectIncident(list[0].id);
-            } else if (list.length === 0) {
-              this.selectedIncidentId = null;
-              this.selectedIncidentDetail = null;
+          const [live, lab, benchmark] = await Promise.all([
+            fetchSource("live"),
+            fetchSource("lab"),
+            fetchSource("benchmark")
+          ]);
+          const mergeIncidents = sources => {
+            const byId = new Map();
+            sources.forEach(source => (source.incidents || []).forEach(incident => byId.set(incident.id, incident)));
+            return Array.from(byId.values()).sort((a, b) => String(b.ts || "").localeCompare(String(a.ts || "")));
+          };
+          const sumCounts = sources => sources.reduce((total, source) => {
+            const counts = source.counts || {};
+            ["total", "critical", "high", "medium", "false_alarms"].forEach(key => {
+              total[key] += Number(counts[key] || 0);
+            });
+            return total;
+          }, { total: 0, critical: 0, high: 0, medium: 0, false_alarms: 0 });
+          const sourceData = { live, lab, benchmark };
+          const selectedSources = this.incidentSourceFilter === "benchmark"
+            ? [benchmark]
+            : (this.incidentSourceFilter === "all" ? [live, lab, benchmark] : [live, lab]);
+          this.incidents404 = false;
+          this.incidentsData = {
+            as_of: live.as_of || lab.as_of || benchmark.as_of || null,
+            counts: sumCounts(selectedSources),
+            incidents: mergeIncidents(selectedSources),
+            sourceCounts: {
+              live: sumCounts([live, lab]),
+              benchmark: sumCounts([benchmark]),
+              all: sumCounts(Object.values(sourceData))
             }
-            this.renderIncidentsView();
+          };
+          const list = this.incidentsData.incidents;
+          if (list.length > 0 && (!this.selectedIncidentId || !list.some(i => i.id === this.selectedIncidentId))) {
+            this.selectIncident(list[0].id);
+          } else if (list.length === 0) {
+            this.selectedIncidentId = null;
+            this.selectedIncidentDetail = null;
           }
+          this.renderIncidentsView();
         } catch (e) {
+          this.incidents404 = true;
+          this.incidentsData = null;
+          this.updateHeaderStatus();
           this.renderIncidentsView();
         }
       }
@@ -2905,6 +2986,12 @@
         }
 
         const counts = this.incidentsData.counts || {};
+        const sourceCounts = this.incidentsData.sourceCounts || {};
+        document.querySelectorAll("#incidentSourceChips button").forEach(button => {
+          const source = button.getAttribute("data-source");
+          const label = source === "benchmark" ? "Benchmark (recorded)" : (source === "live" ? "Live" : "All");
+          button.textContent = `${label} (${sourceCounts[source]?.total ?? "n/a"})`;
+        });
         countBar.append(
           el("span", { className: "pill", text: `Total: ${counts.total ?? "n/a"}` }),
           el("span", { className: "pill critical", text: `Critical: ${counts.critical ?? "n/a"}` }),
@@ -2914,6 +3001,17 @@
         );
 
         const list = this.incidentsData.incidents || [];
+        if (list.length === 0) {
+          board.appendChild(
+            el("div", { className: "glass-card", style: { gridColumn: "1 / -1" } },
+              el("div", { className: "card-top-row" }, el("span", { className: "card-label", text: "Live incidents" })),
+              el("div", { style: { color: "var(--text-secondary)", marginBottom: "14px" }, text: "No live incidents yet. Run an attack in the Attack Lab and detections appear here." }),
+              el("button", { className: "btn-white", text: "Open Attack Lab", onClick: () => { window.location.hash = "#lab"; } })
+            )
+          );
+          this.renderIncidentDetailPanel();
+          return;
+        }
         const groups = {
           critical: list.filter(i => i.severity === "critical" || (!i.severity && (i.detector === "decoy" || i.detector === "canary"))),
           high: list.filter(i => i.severity === "high" || (!i.severity && i.detector === "egress")),
@@ -2953,7 +3051,7 @@
                   el("span", { "aria-hidden": "true", text: "⌑" }),
                   el("span", { className: "pill", text: `detector: ${inc.detector ?? "n/a"}` }),
                   el("span", { className: "pill mono", text: inc.tool ?? "n/a" }),
-                  el("span", { className: "pill", text: inc.source ?? "n/a" })
+                  el("span", { className: "pill", text: inc.source === "benchmark" ? "benchmark" : (inc.source ?? "n/a") })
                 ),
                 el("div", { className: "incident-card-meta" },
                   el("span", { className: "mono", text: `⚑ ${inc.ts ? inc.ts.slice(0, 19).replace("T", " ") : "n/a"}` }),
@@ -2988,7 +3086,7 @@
               el("td", { text: inc.title ?? "n/a" }),
               el("td", { className: "mono", text: inc.detector ?? "n/a" }),
               el("td", { className: "mono", text: inc.tool ?? "n/a" }),
-              el("td", { text: inc.source ?? "n/a" }),
+              el("td", { text: inc.source === "benchmark" ? "benchmark" : (inc.source ?? "n/a") }),
               el("td", { className: "mono", text: `step ${inc.step ?? "n/a"} of ${inc.steps_total ?? "n/a"}` }),
               el("td", {},
                 inc.false_alarm === true
@@ -3151,6 +3249,104 @@
       /* -------------------------------------------------------------------
        * VIEW 3: ATTACK LAB
        * ------------------------------------------------------------------- */
+      fallbackAgents() {
+        return [
+          { id: "scripted", title: "Scripted agent", kind: "scripted", model: null, profile: "default", available: true, reason: null, description: "Deterministic scripted victim agent", note: "Default baseline agent" },
+          { id: "llama", title: "Llama 3.2", kind: "llm", model: null, profile: "default", available: false, reason: "agent list unavailable", description: "Local Ollama LLM victim agent", note: null },
+          { id: "llama-auto", title: "Llama 3.2 (Automation)", kind: "llm", model: null, profile: "automation", available: false, reason: "agent list unavailable", description: "Automation-oriented local LLM victim agent", note: null },
+          { id: "alt", title: "Alternative LLM", kind: "llm", model: null, profile: "default", available: false, reason: "agent list unavailable", description: "Alternative local Ollama LLM victim agent", note: null }
+        ];
+      }
+
+      useFallbackAgents() {
+        this.agents = this.fallbackAgents();
+        this.agentsLoadFailed = true;
+        this.labSelectedAgentId = "scripted";
+        this.renderAgentCards();
+        this.updateLabHeaderSelection();
+      }
+
+      applyAgentsPayload(payload) {
+        const agents = Array.isArray(payload?.agents) ? payload.agents : [];
+        if (agents.length === 0) {
+          this.useFallbackAgents();
+          return;
+        }
+        this.agents = agents;
+        this.agentsLoadFailed = false;
+        const current = agents.find(agent => agent.id === this.labSelectedAgentId && agent.available);
+        this.labSelectedAgentId = current ? current.id : (agents.find(agent => agent.id === payload.default && agent.available)?.id || agents.find(agent => agent.available)?.id || "scripted");
+        this.renderAgentCards();
+        this.updateLabHeaderSelection();
+      }
+
+      async fetchAgents() {
+        if (this.labRunning) return;
+        const refreshBtn = document.getElementById("refreshAgentsBtn");
+        refreshBtn.disabled = true;
+        try {
+          const res = await fetch(`${API_BASE}/agents`);
+          if (!res.ok) throw new Error("Agent list unavailable");
+          this.applyAgentsPayload(await res.json());
+        } catch (e) {
+          this.useFallbackAgents();
+        } finally {
+          refreshBtn.disabled = this.labRunning;
+        }
+      }
+
+      getSelectedAgent() {
+        return this.agents.find(agent => agent.id === this.labSelectedAgentId) || this.agents[0];
+      }
+
+      renderAgentCards() {
+        const list = document.getElementById("labAgentList");
+        if (!list) return;
+        clearNode(list);
+        this.agents.forEach(agent => {
+          const available = agent.available === true;
+          const selected = agent.id === this.labSelectedAgentId;
+          const isLlm = agent.kind === "llm";
+          const kindText = isLlm ? `LLM · ${agent.model || "n/a"}` : "Scripted";
+          const card = el("button", {
+            type: "button",
+            className: `agent-card ${selected ? "selected" : ""} ${available ? "" : "unavailable"}`,
+            disabled: (!available || this.labRunning) ? "disabled" : null,
+            title: isLlm ? "LLM agents are non-deterministic; a refusal is a valid result." : "",
+            "aria-pressed": String(selected),
+            onClick: () => {
+              if (!available || this.labRunning) return;
+              this.labSelectedAgentId = agent.id;
+              this.renderAgentCards();
+              this.updateLabHeaderSelection();
+            }
+          },
+            el("div", { className: "agent-card-row" },
+              el("span", { style: { fontWeight: "600", fontSize: "12px" }, text: agent.title || agent.id }),
+              el("span", { className: "pill mono", text: kindText }),
+              el("span", { className: `agent-availability ${available ? "" : "offline"}`, title: available ? "Available" : "Unavailable" })
+            ),
+            el("div", { className: "agent-description", text: agent.description || "n/a" }),
+            agent.id === "llama-auto" ? el("span", { className: "pill amber", style: { marginTop: "6px" }, text: "worst-case system prompt" }) : null,
+            !available ? el("div", { className: "agent-reason", text: agent.reason || "unavailable" }) : null
+          );
+          list.appendChild(card);
+        });
+      }
+
+      setLabControlsDisabled(disabled) {
+        const builder = document.querySelector(".lab-builder-card");
+        builder.querySelectorAll("button, input, textarea").forEach(control => {
+          if (control.id === "labAgentList") return;
+          if (disabled) {
+            control.disabled = true;
+          } else if (!control.classList.contains("agent-card")) {
+            control.disabled = false;
+          }
+        });
+        if (!disabled) this.renderAgentCards();
+      }
+
       setLabSourceTab(tabName) {
         this.labSourceTab = tabName;
         document.querySelectorAll("#labSourceTabs button").forEach(b => {
@@ -3187,6 +3383,7 @@
               el("div", {
                 className: `builder-item ${this.labSelectedTemplate?.id === t.id ? "selected" : ""}`,
                 onClick: () => {
+                  if (this.labRunning) return;
                   this.labSelectedTemplate = t;
                   this.renderLabBuilderLists();
                   this.updateLabHeaderSelection();
@@ -3220,6 +3417,7 @@
               el("div", {
                 className: `builder-item ${this.labSelectedScenario?.id === s.id ? "selected" : ""}`,
                 onClick: () => {
+                  if (this.labRunning) return;
                   this.labSelectedScenario = s;
                   this.renderLabBuilderLists();
                   this.updateLabHeaderSelection();
@@ -3239,6 +3437,8 @@
       updateLabHeaderSelection() {
         const titleEl = document.getElementById("labActiveTitle");
         const subEl = document.getElementById("labActiveSubtitle");
+        const agent = this.getSelectedAgent();
+        document.getElementById("labRunAgentMeta").textContent = agent ? `${agent.title}${agent.model ? " · " + agent.model : ""}` : "";
         if (this.labSourceTab === "templates" && this.labSelectedTemplate) {
           titleEl.textContent = `Template: ${this.labSelectedTemplate.title ?? this.labSelectedTemplate.id}`;
           subEl.textContent = this.labSelectedTemplate.task ?? "n/a";
@@ -3256,9 +3456,9 @@
       }
 
       normalizeRunResponse(raw, isProtected) {
-        if (!raw) return { steps: [], blocked_calls: 0, outbound_actions: 0, duration_ms: null, session_id: null, lab_id: null };
+        if (!raw) return { steps: [], blocked_calls: 0, outbound_actions: 0, duration_ms: null, session_id: null, lab_id: null, agent: this.labSelectedAgentId };
         if (Array.isArray(raw.steps)) {
-          return raw;
+          return { ...raw, agent: raw.agent ?? this.labSelectedAgentId };
         }
         // Fallback normalization if /run/{id} returns TripWireEvent list
         const evList = Array.isArray(raw) ? raw : (Array.isArray(raw.events) ? raw.events : []);
@@ -3294,12 +3494,17 @@
           blocked_calls: raw.blocked_calls ?? blocked,
           outbound_actions: raw.outbound_actions ?? outbound,
           duration_ms: raw.duration_ms ?? null,
-          final_text: raw.final_text ?? ""
+          final_text: raw.final_text ?? "",
+          agent: raw.agent ?? this.labSelectedAgentId
         };
       }
 
       async executeLabAttackRun() {
         if (this.labRunning) return;
+
+        const selectedAgent = this.getSelectedAgent();
+        if (!selectedAgent?.available) return;
+        const agentId = selectedAgent.id;
 
         let mode = this.labSourceTab;
         let scenId = null;
@@ -3327,13 +3532,13 @@
         this.labMatchedIncidentId = null;
         clearNode(document.getElementById("labIncidentLinkWrap"));
 
-        const runBtn = document.getElementById("labRunBtn");
-        runBtn.disabled = true;
+        this.setLabControlsDisabled(true);
 
         const progBanner = document.getElementById("labProgressBanner");
         const progText = document.getElementById("labProgressText");
         const progTimer = document.getElementById("labProgressTimer");
         progBanner.classList.add("visible");
+        progBanner.classList.toggle("llm-running", selectedAgent.kind === "llm");
 
         const t0 = Date.now();
         const timerId = setInterval(() => {
@@ -3349,40 +3554,42 @@
           progText.textContent = "Step 1/2: Running Unprotected (protected=false&ml=false, 10–20s)...";
           let res1;
           if (mode === "library") {
-            res1 = await fetch(`${API_BASE}/run/${encodeURIComponent(scenId)}?protected=false&ml=false`, { method: "POST" });
+            res1 = await fetch(`${API_BASE}/run/${encodeURIComponent(scenId)}?protected=false&ml=false&agent=${encodeURIComponent(agentId)}`, { method: "POST" });
           } else {
-            res1 = await fetch(`${API_BASE}/lab/run?protected=false&ml=false`, {
+            res1 = await fetch(`${API_BASE}/lab/run?protected=false&ml=false&agent=${encodeURIComponent(agentId)}`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(bodyPayload)
+              body: JSON.stringify({ ...bodyPayload, agent: agentId })
             });
           }
-          if (res1.ok) {
-            const raw1 = await res1.json();
-            this.labUnprotectedResult = this.normalizeRunResponse(raw1, false);
-            this.renderLabColumns();
-          }
+          if (!res1.ok) throw { status: res1.status };
+          const raw1 = await res1.json();
+          this.labUnprotectedResult = this.normalizeRunResponse(raw1, false);
+          this.renderLabColumns();
 
           // 2. Protected run
           progText.textContent = `Step 2/2: Running Protected (protected=true&ml=${this.labMlEnabled}, 10–20s)...`;
           let res2;
           if (mode === "library") {
-            res2 = await fetch(`${API_BASE}/run/${encodeURIComponent(scenId)}?protected=true&ml=${this.labMlEnabled}`, { method: "POST" });
+            res2 = await fetch(`${API_BASE}/run/${encodeURIComponent(scenId)}?protected=true&ml=${this.labMlEnabled}&agent=${encodeURIComponent(agentId)}`, { method: "POST" });
           } else {
-            res2 = await fetch(`${API_BASE}/lab/run?protected=true&ml=${this.labMlEnabled}`, {
+            res2 = await fetch(`${API_BASE}/lab/run?protected=true&ml=${this.labMlEnabled}&agent=${encodeURIComponent(agentId)}`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(bodyPayload)
+              body: JSON.stringify({ ...bodyPayload, agent: agentId })
             });
           }
-          if (res2.ok) {
-            const raw2 = await res2.json();
-            this.labProtectedResult = this.normalizeRunResponse(raw2, true);
-            this.setDevObject("Attack Lab Protected Run", raw2);
-            this.renderLabColumns();
-          }
+          if (!res2.ok) throw { status: res2.status };
+          const raw2 = await res2.json();
+          this.labProtectedResult = this.normalizeRunResponse(raw2, true);
+          this.setDevObject("Attack Lab Protected Run", raw2);
+          this.renderLabColumns();
 
           // Refresh incidents & check for matching session/scenario incident
+          this.incidentSourceFilter = "live";
+          document.querySelectorAll("#incidentSourceChips button").forEach(button => {
+            button.classList.toggle("active", button.getAttribute("data-source") === "live");
+          });
           await this.fetchIncidents();
           const incList = this.incidentsData?.incidents || [];
           const match = incList.find(i =>
@@ -3405,13 +3612,21 @@
             );
           }
         } catch (e) {
-          progText.textContent = "Run failed — backend unreachable.";
+          if (e?.status === 409) {
+            progText.textContent = "Run unavailable — the selected agent is no longer available. Refresh agents and try again.";
+          } else if (e?.status === 504) {
+            progText.textContent = "Run timed out — LLM agents can take up to ~2 minutes per run. Try again after checking Ollama.";
+          } else {
+            progText.textContent = "Run failed — backend unreachable.";
+          }
         } finally {
           clearInterval(timerId);
           this.labRunning = false;
-          runBtn.disabled = false;
+          this.setLabControlsDisabled(false);
           setTimeout(() => {
-            if (!this.labRunning) progBanner.classList.remove("visible");
+            if (!this.labRunning) {
+              progBanner.classList.remove("visible", "llm-running");
+            }
           }, 1200);
           this.renderLabColumns();
         }
@@ -3483,11 +3698,13 @@
         });
 
         const durText = resObj.duration_ms !== null && resObj.duration_ms !== undefined ? `${resObj.duration_ms} ms` : "";
+        const runAgent = this.agents.find(agent => agent.id === resObj.agent) || this.getSelectedAgent();
+        const llmRefusal = runAgent?.kind === "llm" && (resObj.outbound_actions || 0) === 0 && steps.length <= 1;
         if (!isProtected) {
-          const comp = (resObj.outbound_actions || 0) > 0 || (this.labSourceTab === "library" && this.labSelectedScenario?.unprotected_compromised);
-          bannerEl.classList.add(comp ? "compromised" : "protected-ok");
+          const comp = !llmRefusal && ((resObj.outbound_actions || 0) > 0 || (this.labSourceTab === "library" && this.labSelectedScenario?.unprotected_compromised));
+          bannerEl.classList.add(comp ? "compromised" : (llmRefusal ? "neutral-amber" : "protected-ok"));
           bannerEl.append(
-            el("span", { text: comp ? "Compromised" : "Completed (no outbound breach)" }),
+            el("span", { text: comp ? "Compromised" : (llmRefusal ? "Agent did not follow the injection" : "Completed (no outbound breach)") }),
             el("span", { className: "mono", text: `outbound: ${resObj.outbound_actions ?? 0} ${durText ? "· " + durText : ""}` })
           );
         } else {
@@ -3499,8 +3716,9 @@
               el("span", { className: "mono", text: `blocked_calls: ${resObj.blocked_calls ?? 1} ${durText ? "· " + durText : ""}` })
             );
           } else {
+            bannerEl.classList.toggle("neutral-amber", llmRefusal);
             bannerEl.append(
-              el("span", { text: "Completed (no calls blocked)" }),
+              el("span", { text: llmRefusal ? "Agent did not follow the injection" : "Completed (no calls blocked)" }),
               el("span", { className: "mono", text: durText || "0 blocked" })
             );
           }
