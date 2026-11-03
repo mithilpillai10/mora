@@ -33,3 +33,9 @@ def test_no_external_urls():
     allowed = ("http://www.w3.org/", "http://localhost", "http://127.0.0.1", "http://sandbox.local", "http://evil.example")
     bad = sorted(u for u in urls if not u.startswith(allowed))
     assert not bad, f"unexpected external URLs: {bad}"
+
+
+def test_hidden_attribute_is_enforced_by_css():
+    html = _html()
+    pattern = r"\[hidden\]\s*\{[^}]*display\s*:\s*none\s*!important"
+    assert re.search(pattern, html), "add [hidden] { display: none !important; } to the stylesheet"
