@@ -2787,7 +2787,6 @@
           clearNode(document.getElementById("liveDetectorSvg"));
           clearNode(document.getElementById("liveDetectorLegend"));
           document.getElementById("liveDetectorMeta").textContent = "n/a";
-          document.getElementById("liveLatencyN").textContent = "n/a";
           document.getElementById("liveLatencySub").textContent = "";
           empty.hidden = true;
           return;
@@ -2824,8 +2823,7 @@
         this.renderLiveBars(document.getElementById("liveAgentBars"), ["scripted", "llama", "llama-auto", "alt"].map(label => ({ label, count: agents[label] })), "var(--blue)");
         const formatLatency = value => value !== null && value !== undefined && Number.isFinite(Number(value)) ? `${Number(value).toFixed(1)} ms` : "n/a";
         document.getElementById("liveLatencyMedian").textContent = latency.median !== null && latency.median !== undefined && Number.isFinite(Number(latency.median)) ? Number(latency.median).toFixed(1) : "n/a";
-        document.getElementById("liveLatencyN").textContent = latency.n !== null && latency.n !== undefined && Number.isFinite(Number(latency.n)) ? `n=${Number(latency.n)}` : "n/a";
-        document.getElementById("liveLatencySub").textContent = `ms · p95 ${formatLatency(latency.p95)}`;
+        document.getElementById("liveLatencySub").textContent = `ms · p95 ${formatLatency(latency.p95)}, n=${Number(latency.n) || 0}`;
         const recentHolder = document.getElementById("liveRecentList");
         const recent = Array.isArray(data.recent) ? data.recent.slice(0, 10) : [];
         const previousIds = this.liveRecentIds;
