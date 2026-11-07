@@ -1,8 +1,14 @@
 # TripWire-MCP
 
+Research prototype. Not production-ready; runs against sandboxed mock tools.
+
 ## 1. Overview
 
-TripWire is a security proxy between an LLM agent and MCP tool servers. It detects indirect prompt injection through the agent's behavior at the MCP boundary, where tool calls can be observed before they reach real tools. The stack-canary idea is to expose decoy tools and canary values that should not be used by a legitimate task; an agent acting on hostile instructions may touch those decoys or send protected data out. TripWire combines these signals with an outbound-call similarity model and can allow, alert on, or block calls. The stack uses Python 3.11, the official MCP SDK over stdio, FastAPI, scikit-learn, sentence-transformers (MiniLM), optional local Ollama models, and Docker.
+TripWire is a security proxy between an LLM agent and MCP tool servers. It detects indirect prompt injection through the agent's behavior at the MCP boundary, where tool calls can be observed before they reach real tools. The stack-canary idea is to expose decoy tools and canary values that should not be used by a legitimate task; an agent acting on hostile instructions may touch those decoys or send protected data out. TripWire combines these signals with an outbound-call similarity model and can allow, alert on, or block calls. The stack uses Python 3.12, official MCP SDK (stdio), FastAPI, scikit-learn (TF-IDF features plus a small gradient boosting model), optional local Ollama models, Docker.
+
+## Screenshots
+
+<!-- add docs/img/overview.png, incidents.png, attack-lab.png -->
 
 ## 2. Architecture
 
@@ -168,3 +174,7 @@ The scripted victim follows injected instructions, while LLM agents may resist t
 ## 14. Credits
 
 The dashboard UI visual style is inspired by the Behance concept “Cyber Security Investigation & AI Analytics Dashboard.” The Poppins font is distributed under the SIL Open Font License.
+
+## How this was built
+
+Designed and reviewed by the author, implemented with AI coding assistants, tests-first for security-critical parts, and evaluated with a separately authored blind set.
