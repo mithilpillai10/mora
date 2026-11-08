@@ -148,7 +148,6 @@ AGENTS: Dict[str, Dict[str, Any]] = {
 # TRIPWIRE_ML defaults to "1" (on); an explicit "0" still disables.
 ML_ENABLED: bool = os.getenv("TRIPWIRE_ML", "1").lower() in ("1", "true", "yes")
 ML_THRESHOLD: float = float(os.getenv("ML_THRESHOLD", "0.5"))
-EMBEDDING_MODEL_NAME: str = os.getenv("EMBEDDING_MODEL_NAME", "all-MiniLM-L6-v2")
 
 # ML scope (decided from the threat model, not tuned on data):
 # Only tools that can carry data OUT: send_email, and fetch_url
