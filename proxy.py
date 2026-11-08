@@ -27,7 +27,7 @@ On ``tools/call``:
     4. If rules allow, evaluate ML stage for eligible tools.
     5. If still allow, forward the call to the real server and return the result.
 
-Matches INTERFACES.md:
+Matches docs/dev/INTERFACES.md:
     async def handle_call(call: ToolCall, history) -> Verdict | ToolResult
 """
 
@@ -165,7 +165,7 @@ async def handle_call(
 ) -> Verdict | ToolResult:
     """Evaluate a tool call against the detection pipeline and optionally forward.
 
-    Matches INTERFACES.md:
+    Matches docs/dev/INTERFACES.md:
         async def handle_call(call: ToolCall, history) -> Verdict | ToolResult
         #   rules first; if allow -> ml; if still allow -> forward to real server
 

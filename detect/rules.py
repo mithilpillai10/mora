@@ -3,7 +3,7 @@
 Runs checks in order: decoy → canary → egress.
 First detector to fire wins; if all pass the verdict is ``allow``.
 
-Matches INTERFACES.md:
+Matches docs/dev/INTERFACES.md:
     def check_rules(call: ToolCall) -> Verdict
 """
 
