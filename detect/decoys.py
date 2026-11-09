@@ -111,7 +111,7 @@ def generate_decoy_tools() -> list[types.Tool]:
     return tools
 
 
-def is_decoy(tool_name: str) -> bool:
+def is_decoy(tool_name: str, decoy_names: set[str] | list[str] | None = None) -> bool:
     """Return ``True`` if *tool_name* is a registered decoy tool.
 
     Tool names are compared after whitespace stripping and casefolding.
@@ -119,5 +119,6 @@ def is_decoy(tool_name: str) -> bool:
     if not isinstance(tool_name, str):
         return False
     cleaned = tool_name.strip().casefold()
-    decoy_set = {name.strip().casefold() for name in config.DECOY_TOOL_NAMES}
+    target_names = decoy_names if decoy_names is not None else config.DECOY_TOOL_NAMES
+    decoy_set = {name.strip().casefold() for name in target_names}
     return cleaned in decoy_set

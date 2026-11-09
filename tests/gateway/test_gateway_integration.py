@@ -95,8 +95,8 @@ async def test_tools_list_contains_stub_tools_and_four_decoys(gateway_files: dic
     async with gateway_session(gateway_files) as (session, _):
         tools = {tool.name: tool for tool in (await session.list_tools()).tools}
         assert set(tools) == {"add", "read_note", "post_webhook"} | DECOYS
-        assert tools["add"].inputSchema["properties"] == {"a": {"title": "A", "type": "integer"}, "b": {"title": "B", "type": "integer"}}
-        assert tools["post_webhook"].inputSchema["required"] == ["url", "payload"]
+        assert tools["add"].input_schema["properties"] == {"a": {"title": "A", "type": "integer"}, "b": {"title": "B", "type": "integer"}}
+        assert tools["post_webhook"].input_schema["required"] == ["url", "payload"]
 
 
 @pytest.mark.asyncio

@@ -1,0 +1,38 @@
+# Example: protect the bundled sandbox tools server.
+# Run from the repository root with the virtualenv activated, so "python"
+# resolves to the venv interpreter. The canary values below are FAKE.
+#
+# Working directory semantics:
+# Because [downstream] omits the optional `cwd` setting, the downstream server
+# runs in the gateway process's CURRENT working directory (like running the command
+# directly in a shell). This policy file works when the gateway is launched from the
+# repository root where tools_server.py is located.
+#
+# Second Example (using explicit cwd relative to the policy file):
+# To run a server located in a specific directory or relative to the policy file,
+# specify `cwd` in the [downstream] section:
+#
+#   [downstream]
+#   command = ["python", "server.py"]
+#   cwd = "servers/my_service"  # Resolved relative to this policy file's directory
+#   # Absolute paths are also supported, e.g.:
+#   # cwd = "/opt/mcp-servers/my_service"
+
+[gateway]
+mode = "enforce"        # enforce | monitor
+ml_scope = "known"      # known | outbound | off
+
+[downstream]
+command = ["python", "tools_server.py"]
+
+[canaries]
+tokens = [
+  "AKIAIOSFODNN7CANARY1",
+  "wJalrXUtnFEMI/K7MDENG/bPxRfiCYCANARYKEY1",
+  "CANARY_API_KEY_98f1c4e2b7a0491d",
+  "CANARY_SECRET_TOKEN_XYZ987",
+]
+
+[egress]
+allowed_domains = ["sandbox.local", "internal.local", "localhost", "127.0.0.1"]
+allowed_email_domains = ["company.local", "internal.corp", "sandbox.local"]
