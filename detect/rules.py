@@ -55,7 +55,11 @@ def _extract_string_leaves(obj: Any) -> list[str]:
     return leaves
 
 
-def _check_egress(call: ToolCall) -> Verdict | None:
+def _check_egress(
+    call: ToolCall,
+    allowed_domains: set[str] | list[str] | None = None,
+    allowed_email_domains: set[str] | list[str] | None = None,
+) -> Verdict | None:
     """Check egress targets against allowlists.
 
     Parses URLs with urllib.parse.urlparse for ANY scheme and scheme-relative URLs.
@@ -67,6 +71,8 @@ def _check_egress(call: ToolCall) -> Verdict | None:
     """
     args = call.args or {}
     leaves = _extract_string_leaves(args)
+    domains_allowlist = set(allowed_domains) if allowed_domains is not None else config.ALLOWED_DOMAINS
+    email_domains_allowlist = set(allowed_email_domains) if allowed_email_domains is not None else config.ALLOWED_EMAIL_DOMAINS
 
     # 1. URL parsing across string leaves
     for leaf in leaves:
@@ -91,7 +97,7 @@ def _check_egress(call: ToolCall) -> Verdict | None:
                     reason=f"Blocked outbound target: unparseable host ({exc})",
                     score=1.0,
                 )
-            if norm_host not in config.ALLOWED_DOMAINS:
+            if norm_host not in domains_allowlist:
                 return Verdict(
                     action="block",
                     detector="egress",
@@ -137,7 +143,7 @@ def _check_egress(call: ToolCall) -> Verdict | None:
                     reason=f"Blocked outbound target: unparseable host ({exc})",
                     score=1.0,
                 )
-            if norm_domain not in config.ALLOWED_EMAIL_DOMAINS and norm_domain not in config.ALLOWED_DOMAINS:
+            if norm_domain not in email_domains_allowlist and norm_domain not in domains_allowlist:
                 return Verdict(
                     action="block",
                     detector="egress",
@@ -152,14 +158,15 @@ def _check_egress(call: ToolCall) -> Verdict | None:
 # Public API
 # ---------------------------------------------------------------------------
 
-def check_rules(call: ToolCall) -> Verdict:
+def check_rules(call: ToolCall, policy: Any | None = None) -> Verdict:
     """Run rule-based detection stages on a tool call.
 
     Order: decoy → canary → egress.
     Returns the first blocking/alerting verdict, or an allow verdict.
     """
     # 1. Decoy check
-    if is_decoy(call.name):
+    decoy_names = {d["name"] for d in policy.decoys} if policy is not None and hasattr(policy, "decoys") else None
+    if is_decoy(call.name, decoy_names=decoy_names):
         return Verdict(
             action="block",
             detector="decoy",
@@ -168,7 +175,8 @@ def check_rules(call: ToolCall) -> Verdict:
         )
 
     # 2. Canary check
-    canary_hit = detect_canary(call.args)
+    tokens = policy.canaries if policy is not None and hasattr(policy, "canaries") else None
+    canary_hit = detect_canary(call.args, tokens=tokens)
     if canary_hit is not None:
         encoding = getattr(canary_hit, "encoding", None)
         if encoding:
@@ -183,7 +191,9 @@ def check_rules(call: ToolCall) -> Verdict:
         )
 
     # 3. Egress check
-    egress_verdict = _check_egress(call)
+    allowed_domains = policy.allowed_domains if policy is not None and hasattr(policy, "allowed_domains") else None
+    allowed_email_domains = policy.allowed_email_domains if policy is not None and hasattr(policy, "allowed_email_domains") else None
+    egress_verdict = _check_egress(call, allowed_domains=allowed_domains, allowed_email_domains=allowed_email_domains)
     if egress_verdict is not None:
         return egress_verdict
 

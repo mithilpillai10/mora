@@ -4,3 +4,4 @@ __pycache__/
 logs/
 .pytest_cache/
 ml/eval_real_stdout*.txt
+docs/examples/policy.local.toml

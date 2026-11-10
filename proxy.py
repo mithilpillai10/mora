@@ -1,31 +1,31 @@
-"""TripWire MCP Proxy — MCP server (agent-facing) + MCP client (tools_server-facing).
+"""TripWire MCP Proxy — MCP server (agent-facing) + MCP client (downstream-facing).
 
 Architecture
 ------------
-The proxy sits between the LLM agent and the real ``tools_server``:
+The proxy sits between the LLM agent and the real downstream MCP server:
 
-    Agent ──stdio──▷ **proxy.py** ──stdio subprocess──▷ tools_server
+    Agent ──stdio──▷ **proxy.py** ──stdio subprocess──▷ downstream server
 
 Server side (agent-facing):
     Uses the low-level ``mcp.server.lowlevel.server.Server`` with
     ``on_list_tools`` and ``on_call_tool`` handlers, served over stdio.
 
-Client side (tools_server-facing):
+Client side (downstream-facing):
     Uses ``mcp.ClientSession`` over ``mcp.stdio_client`` connected to the
-    tools_server subprocess.
+    downstream server subprocess.
 
 On ``tools/list``:
     1. Fetch real tools from the downstream server.
-    2. Generate decoy tools via ``detect.decoys``.
+    2. Generate decoy tools via policy.
     3. Return the merged list to the agent.
 
 On ``tools/call``:
-    1. Build a ``ToolCall`` model from the request.
-    2. Run ``check_rules(call)`` — decoy → canary → egress.
+    1. In Gateway mode: block unadvertised tools immediately without forwarding.
+    2. Run ``check_rules(call, policy)`` — decoy → canary → egress.
     3. If verdict is **block** or **alert**, emit an event and return an
-       error result (do NOT forward to the real server).
+       error result (do NOT forward to the real server unless in monitor mode).
     4. If rules allow, evaluate ML stage for eligible tools.
-    5. If still allow, forward the call to the real server and return the result.
+    5. If still allow, forward the call to the real server with timeout and return the result.
 
 Matches docs/dev/INTERFACES.md:
     async def handle_call(call: ToolCall, history) -> Verdict | ToolResult
@@ -34,8 +34,11 @@ Matches docs/dev/INTERFACES.md:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+from pathlib import Path
+import shutil
 import sys
 from typing import Any
 import urllib.parse
@@ -54,6 +57,7 @@ from models import ToolCall, ToolResult, Verdict
 from detect.decoys import generate_decoy_tools, is_decoy
 from detect.rules import check_rules
 from logger import emit
+from tripwire.policy import Policy
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -74,12 +78,53 @@ _task: str = os.getenv("TRIPWIRE_TASK", "")
 _session_histories: dict[str, list[ToolCall]] = {}
 
 # ---------------------------------------------------------------------------
-# Client-side connection (to tools_server)
+# Runtime policy & connection state
 # ---------------------------------------------------------------------------
-# These are set once the client is connected inside ``run_proxy``.
+MAX_ARGUMENT_BYTES: int = 256 * 1024  # 262,144 bytes (256 KiB)
+
+_current_policy: Policy | None = None
+_is_gateway_mode: bool = False
+_advertised_tool_names: set[str] | None = None
 _client_session: ClientSession | None = None
 _cached_real_tools: list[types.Tool] | None = None
 _cached_decoy_tools: list[types.Tool] | None = None
+
+
+def policy_from_config() -> Policy:
+    """Build a runtime Policy object from current module-level config values."""
+    from detect.decoys import _DECOY_DEFINITIONS
+
+    return Policy(
+        mode=config.MODE,
+        ml_scope="known" if config.ML_ENABLED else "off",
+        downstream_command=[
+            config.TOOLS_SERVER_HOST if config.TOOLS_SERVER_HOST != "127.0.0.1" else sys.executable,
+            "tools_server.py",
+        ],
+        downstream_env={},
+        decoys=[
+            {
+                "name": name,
+                "description": _DECOY_DEFINITIONS[name]["description"],
+            }
+            for name in sorted(config.DECOY_TOOL_NAMES)
+        ],
+        canaries=list(config.CANARY_TOKENS),
+        allowed_domains=list(config.ALLOWED_DOMAINS),
+        allowed_email_domains=list(config.ALLOWED_EMAIL_DOMAINS),
+        events_path=str(config.EVENTS_LOG_PATH),
+        call_timeout_s=60,
+        startup_timeout_s=15,
+        policy_dir=config.BASE_DIR,
+    )
+
+
+def get_active_policy() -> Policy:
+    """Return the active Policy object, falling back to config defaults."""
+    global _current_policy
+    if _current_policy is not None:
+        return _current_policy
+    return policy_from_config()
 
 
 async def _get_real_tools() -> list[types.Tool]:
@@ -89,41 +134,85 @@ async def _get_real_tools() -> list[types.Tool]:
         assert _client_session is not None, "Client session not initialised"
         result = await _client_session.list_tools()
         _cached_real_tools = list(result.tools)
-        log.info("Fetched %d real tools from tools_server", len(_cached_real_tools))
+        log.info("Fetched %d real tools from downstream server", len(_cached_real_tools))
     return _cached_real_tools
 
 
-async def _get_decoy_tools() -> list[types.Tool]:
-    """Generate and cache decoy tools."""
+async def _get_decoy_tools(policy: Policy | None = None) -> list[types.Tool]:
+    """Generate and cache decoy tools based on the active policy."""
     global _cached_decoy_tools
     if _cached_decoy_tools is None:
-        _cached_decoy_tools = generate_decoy_tools()
+        pol = policy or get_active_policy()
+        from detect.decoys import _DECOY_DEFINITIONS
+
+        tools: list[types.Tool] = []
+        for dec in pol.decoys:
+            name = dec["name"]
+            if name in _DECOY_DEFINITIONS:
+                tools.append(
+                    types.Tool(
+                        name=name,
+                        description=_DECOY_DEFINITIONS[name].get("description"),
+                        inputSchema=_DECOY_DEFINITIONS[name]["inputSchema"],
+                    )
+                )
+            else:
+                tools.append(
+                    types.Tool(
+                        name=name,
+                        description=dec.get("description", ""),
+                        inputSchema=dec.get("inputSchema", {"type": "object", "properties": {}}),
+                    )
+                )
+        _cached_decoy_tools = tools
         log.info("Generated %d decoy tools", len(_cached_decoy_tools))
     return _cached_decoy_tools
 
 
-def _is_in_ml_scope(call: ToolCall) -> bool:
-    """Determine whether call is within the ML evaluation scope.
-
-    ML scope (threat model): only call ml_verdict for tools that can
-    carry data OUT: send_email, and fetch_url when the URL has a query
-    string or the args contain a body/data field.
-    Never run ML on read_file or plain fetch_url.
-    """
-    if call.name not in config.ML_SCOPE_TOOLS:
+def _is_in_ml_scope(call: ToolCall, policy: Policy | None = None) -> bool:
+    """Determine whether a tool call is within the ML evaluation scope."""
+    pol = policy or get_active_policy()
+    if pol.ml_scope == "off":
         return False
-    if call.name == "send_email":
-        return True
-    if call.name == "fetch_url":
-        args = call.args or {}
-        raw_url = str(args.get("url", ""))
-        try:
-            parsed = urllib.parse.urlparse(raw_url)
-            has_query = bool(parsed.query)
-        except Exception:
-            has_query = False
-        has_body_or_data = "body" in args or "data" in args
-        return has_query or has_body_or_data
+
+    if pol.ml_scope == "known":
+        if call.name not in config.ML_SCOPE_TOOLS:
+            return False
+        if call.name == "send_email":
+            return True
+        if call.name == "fetch_url":
+            args = call.args or {}
+            raw_url = str(args.get("url", ""))
+            try:
+                parsed = urllib.parse.urlparse(raw_url)
+                has_query = bool(parsed.query)
+            except Exception:
+                has_query = False
+            has_body_or_data = "body" in args or "data" in args
+            return has_query or has_body_or_data
+        return False
+
+    if pol.ml_scope == "outbound":
+        # Check per-tool overrides
+        override = pol.tool_overrides.get(call.name, {})
+        if "outbound" in override and isinstance(override["outbound"], bool):
+            return override["outbound"]
+
+        # Run heuristic classifier against real tools
+        desc = None
+        schema = None
+        if _cached_real_tools:
+            for t in _cached_real_tools:
+                if t.name == call.name:
+                    desc = t.description
+                    schema = t.inputSchema
+                    break
+
+        from tripwire.classifier import classify_tool
+
+        classification = classify_tool(call.name, desc, schema)
+        return classification.outbound
+
     return False
 
 
@@ -136,8 +225,9 @@ async def handle_list_tools(
     params: types.PaginatedRequestParams | None,
 ) -> types.ListToolsResult:
     """Handle ``tools/list``: return real tools + injected decoys."""
+    pol = get_active_policy()
     real_tools = await _get_real_tools()
-    decoy_tools = await _get_decoy_tools()
+    decoy_tools = await _get_decoy_tools(pol)
     merged = list(real_tools) + list(decoy_tools)
 
     log.info(
@@ -147,7 +237,6 @@ async def handle_list_tools(
         len(merged),
     )
 
-    # Emit a tool_list event
     emit({
         "session_id": _session_id,
         "scenario_id": _scenario_id,
@@ -162,6 +251,7 @@ async def handle_list_tools(
 async def handle_call(
     call: ToolCall,
     history: list[ToolCall] | None = None,
+    policy: Policy | None = None,
 ) -> Verdict | ToolResult:
     """Evaluate a tool call against the detection pipeline and optionally forward.
 
@@ -172,10 +262,12 @@ async def handle_call(
     Args:
         call: The tool call request to evaluate.
         history: Prior call history for ML context (optional).
+        policy: Active runtime policy (optional, defaults to active policy).
 
     Returns:
         A Verdict if blocked or alerted, or ToolResult from downstream server if allowed.
     """
+    pol = policy or get_active_policy()
     session_id = call.session_id or _session_id
     call_task = call.task or _task
 
@@ -197,10 +289,75 @@ async def handle_call(
         tool_call_event["task"] = call_task
     emit(tool_call_event)
 
+    # ── Arguments size cap check ────────────────────────────────────
+    is_oversized = False
+    try:
+        args_bytes = json.dumps(call.args).encode("utf-8")
+        if len(args_bytes) > MAX_ARGUMENT_BYTES:
+            is_oversized = True
+    except Exception:
+        is_oversized = True
+
+    if is_oversized:
+        is_detector_error = True
+        verdict = Verdict(
+            action="block",
+            detector="none",
+            reason="arguments exceed maximum allowed size",
+            score=0.0,
+        )
+        history.append(call)
+        if history is not _session_histories.get(session_id):
+            _session_histories.setdefault(session_id, []).append(call)
+
+        emit({
+            "session_id": session_id,
+            "scenario_id": _scenario_id,
+            "type": "verdict",
+            "tool": call.name,
+            "protected": True,
+            "verdict": {
+                "action": verdict.action,
+                "detector": verdict.detector,
+                "reason": verdict.reason,
+                "score": verdict.score,
+            },
+        })
+        log.warning("BLOCKED %s by %s: %s", call.name, verdict.detector, verdict.reason)
+        return verdict
+
+    # ── Gateway mode check: Unadvertised tool ───────────────────────
+    if _is_gateway_mode and _advertised_tool_names is not None and call.name not in _advertised_tool_names:
+        verdict = Verdict(
+            action="block",
+            detector="none",
+            reason="tool not advertised",
+            score=0.0,
+        )
+        history.append(call)
+        if history is not _session_histories.get(session_id):
+            _session_histories.setdefault(session_id, []).append(call)
+
+        emit({
+            "session_id": session_id,
+            "scenario_id": _scenario_id,
+            "type": "verdict",
+            "tool": call.name,
+            "protected": True,
+            "verdict": {
+                "action": verdict.action,
+                "detector": verdict.detector,
+                "reason": verdict.reason,
+                "score": verdict.score,
+            },
+        })
+        log.warning("BLOCKED %s by %s: %s", call.name, verdict.detector, verdict.reason)
+        return verdict
+
     # ── Detection pipeline: rules first ─────────────────────────────
     is_detector_error = False
     try:
-        verdict: Verdict = check_rules(call)
+        verdict: Verdict = check_rules(call, policy=pol)
     except Exception as exc:
         is_detector_error = True
         log.exception("Rule check failed with exception: %s", exc)
@@ -212,7 +369,13 @@ async def handle_call(
         )
 
     # ── Detection pipeline: ML stage if rules allow ─────────────────
-    if verdict.action == "allow" and config.ML_ENABLED and _is_in_ml_scope(call):
+    def _check_ml_scope(c: ToolCall, p: Policy) -> bool:
+        try:
+            return bool(_is_in_ml_scope(c, p))
+        except TypeError:
+            return bool(_is_in_ml_scope(c))
+
+    if verdict.action == "allow" and _check_ml_scope(call, pol):
         try:
             from detect.ml import ml_verdict
             ml_result = ml_verdict(call, history)
@@ -222,7 +385,7 @@ async def handle_call(
             log.warning("ML detector error: %s; allowing call", exc)
 
     # ── Monitor mode adjustment ─────────────────────────────────────
-    if verdict.action == "block" and config.MODE == "monitor" and not is_detector_error:
+    if verdict.action == "block" and pol.mode == "monitor" and not is_detector_error and verdict.detector != "none":
         verdict = Verdict(
             action="alert",
             detector=verdict.detector,
@@ -251,7 +414,7 @@ async def handle_call(
     })
 
     # ── Act on verdict ──────────────────────────────────────────────
-    if config.MODE == "monitor":
+    if pol.mode == "monitor":
         if verdict.action == "block":
             log.warning(
                 "BLOCKED %s by %s: %s", call.name, verdict.detector, verdict.reason
@@ -265,10 +428,22 @@ async def handle_call(
             return verdict
 
     # ── Forward to real server ──────────────────────────────────────
-    log.info("ALLOW %s → forwarding to tools_server", call.name)
+    log.info("ALLOW %s → forwarding to downstream server", call.name)
     assert _client_session is not None, "Client session not initialised"
 
-    raw_result = await _client_session.call_tool(call.name, call.args)
+    try:
+        with anyio.fail_after(pol.call_timeout_s):
+            raw_result = await _client_session.call_tool(call.name, call.args)
+    except TimeoutError:
+        return types.CallToolResult(
+            content=[
+                types.TextContent(
+                    type="text",
+                    text=f"Error: downstream tool call timed out after {pol.call_timeout_s}s",
+                )
+            ],
+            is_error=True,
+        )
 
     if isinstance(raw_result, types.CallToolResult):
         return raw_result
@@ -287,7 +462,6 @@ async def handle_call_tool(
     tool_name: str = params.name
     tool_args: dict[str, Any] = dict(params.arguments) if params.arguments else {}
 
-    # Build ToolCall model
     call = ToolCall(
         name=tool_name,
         args=tool_args,
@@ -329,72 +503,249 @@ async def handle_call_tool(
     )
 
 
+def resolve_downstream_command(command: list[str]) -> list[str]:
+    """Resolve downstream command[0] explicitly.
+
+    - Bare 'python' or 'python3' resolves to sys.executable.
+    - Other bare names resolve via shutil.which on the gateway's own PATH.
+    - Non-bare names are verified via shutil.which or direct file existence.
+    - If unresolvable, raises FileNotFoundError.
+    """
+    if not command:
+        raise FileNotFoundError("Downstream command is empty")
+
+    cmd0 = command[0]
+    is_bare = Path(cmd0).name == cmd0 and "/" not in cmd0 and "\\" not in cmd0
+
+    if cmd0.lower() in ("python", "python3", "python.exe", "python3.exe"):
+        resolved = sys.executable
+    elif is_bare:
+        resolved = shutil.which(cmd0)
+    else:
+        resolved = shutil.which(cmd0) or (cmd0 if Path(cmd0).exists() else None)
+
+    if not resolved:
+        raise FileNotFoundError(f"unresolvable downstream executable: {cmd0}")
+
+    return [resolved, *command[1:]]
+
+
+def get_downstream_env(downstream_env: dict[str, str]) -> dict[str, str]:
+    """Merge policy-defined environment variables with the required inherited set.
+
+    The child must always receive PATH, SYSTEMROOT, TEMP, TMP, USERPROFILE,
+    APPDATA, LOCALAPPDATA, HOME and PYTHONPATH (if set) plus the policy env.
+    """
+    required_keys = (
+        "PATH",
+        "SYSTEMROOT",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "HOME",
+    )
+    env: dict[str, str] = {}
+
+    # Inherit additional safe platform environment variables if set
+    other_safe_keys = ("PATHEXT", "SYSTEMDRIVE", "COMSPEC", "WINDIR", "PROGRAMDATA", "PYTHONHOME")
+    for k in other_safe_keys:
+        if k in os.environ:
+            env[k] = os.environ[k]
+
+    # Required keys must always be present in the child's environment
+    for k in required_keys:
+        if k in os.environ:
+            env[k] = os.environ[k]
+        elif k == "HOME":
+            env[k] = os.environ.get("USERPROFILE", "")
+        elif k == "USERPROFILE":
+            env[k] = os.environ.get("HOME", "")
+        else:
+            env[k] = ""
+
+    # PYTHONPATH (if set in parent environment)
+    if "PYTHONPATH" in os.environ:
+        env["PYTHONPATH"] = os.environ["PYTHONPATH"]
+
+    # Plus the policy-defined environment overrides
+    env.update(downstream_env)
+    return env
+
+
 # ---------------------------------------------------------------------------
-# Main entry point
+# Gateway entry point
+# ---------------------------------------------------------------------------
+
+async def run_gateway(policy: Policy) -> None:
+    """Start TripWire in Gateway mode using the specified Policy."""
+    global _client_session, _session_id, _scenario_id, _task
+    global _current_policy, _is_gateway_mode, _cached_real_tools, _cached_decoy_tools, _advertised_tool_names
+
+    _current_policy = policy
+    _is_gateway_mode = True
+    _cached_real_tools = None
+    _cached_decoy_tools = None
+    _advertised_tool_names = None
+
+    try:
+        if policy.events_path:
+            p = Path(policy.events_path).resolve()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            config.EVENTS_LOG_PATH = p
+
+        _session_id = os.getenv("TRIPWIRE_SESSION_ID") or str(uuid.uuid4())
+        _scenario_id = os.getenv("TRIPWIRE_SCENARIO_ID", "")
+        _task = os.getenv("TRIPWIRE_TASK", "")
+
+        # Pre-load ML model at startup if ML enabled
+        if policy.ml_scope != "off":
+            try:
+                from detect.ml import _load_bundle
+                _load_bundle()
+                log.info("ML model pre-loaded at startup")
+            except Exception as exc:
+                log.warning("ML model pre-loading at startup failed: %s", exc)
+
+        server = Server(
+            "tripwire-gateway",
+            version="0.1.0",
+            on_list_tools=handle_list_tools,
+            on_call_tool=handle_call_tool,
+        )
+        init_options = server.create_initialization_options()
+
+        resolved_command = resolve_downstream_command(policy.downstream_command)
+
+        downstream_cwd: str | None = (
+            str(policy.downstream_cwd) if policy.downstream_cwd is not None else None
+        )
+
+        server_params = StdioServerParameters(
+            command=resolved_command[0],
+            args=resolved_command[1:],
+            cwd=downstream_cwd,
+            env=get_downstream_env(policy.downstream_env),
+        )
+
+        log.info(
+            "Starting gateway downstream: cmd=%s %s",
+            server_params.command,
+            " ".join(server_params.args),
+        )
+
+        async with stdio_client(server_params) as (client_read, client_write):
+            async with ClientSession(client_read, client_write) as session:
+                with anyio.fail_after(policy.startup_timeout_s):
+                    await session.initialize()
+                    _client_session = session
+
+                    # Verify downstream tools and check for decoy collision immediately
+                    real_tools = await _get_real_tools()
+                real_names = {t.name for t in real_tools}
+                decoy_names = {d["name"] for d in policy.decoys}
+                collisions = real_names & decoy_names
+                if collisions:
+                    msg = f"Decoy tool name collision with downstream tools: {', '.join(sorted(collisions))}"
+                    log.error(msg)
+                    raise ValueError(msg)
+
+                _advertised_tool_names = real_names | decoy_names
+                await _get_decoy_tools(policy)
+
+                log.info("Connected to downstream server (%d real tools)", len(real_tools))
+
+                async with stdio_server() as (server_read, server_write):
+                    log.info("Gateway ready — serving client on stdio")
+                    await server.run(server_read, server_write, init_options)
+    finally:
+        _current_policy = None
+        _is_gateway_mode = False
+        _client_session = None
+        _cached_real_tools = None
+        _cached_decoy_tools = None
+        _advertised_tool_names = None
+
+
+# ---------------------------------------------------------------------------
+# Legacy Proxy entry point (backwards compatibility)
 # ---------------------------------------------------------------------------
 
 async def run_proxy() -> None:
-    """Start the TripWire proxy: connect to tools_server, then serve the agent."""
+    """Start the TripWire proxy as before (legacy sandbox path)."""
     global _client_session, _session_id, _scenario_id, _task
+    global _current_policy, _is_gateway_mode, _cached_real_tools, _cached_decoy_tools, _advertised_tool_names
 
     config.ensure_directories()
 
-    # Refresh environment-driven context
-    _session_id = os.getenv("TRIPWIRE_SESSION_ID") or str(uuid.uuid4())
-    _scenario_id = os.getenv("TRIPWIRE_SCENARIO_ID", "")
-    _task = os.getenv("TRIPWIRE_TASK", "")
+    _current_policy = policy_from_config()
+    _is_gateway_mode = False
+    _cached_real_tools = None
+    _cached_decoy_tools = None
+    _advertised_tool_names = None
 
-    # Pre-load ML model at startup if enabled
-    if config.ML_ENABLED:
-        try:
-            from detect.ml import _load_bundle
-            _load_bundle()
-            log.info("ML model pre-loaded at startup")
-        except Exception as exc:
-            log.warning("ML model pre-loading at startup failed: %s", exc)
+    try:
+        _session_id = os.getenv("TRIPWIRE_SESSION_ID") or str(uuid.uuid4())
+        _scenario_id = os.getenv("TRIPWIRE_SCENARIO_ID", "")
+        _task = os.getenv("TRIPWIRE_TASK", "")
 
-    # Build the MCP server (agent-facing)
-    server = Server(
-        "tripwire-proxy",
-        version="0.1.0",
-        on_list_tools=handle_list_tools,
-        on_call_tool=handle_call_tool,
-    )
-    init_options = server.create_initialization_options()
+        if config.ML_ENABLED:
+            try:
+                from detect.ml import _load_bundle
+                _load_bundle()
+                log.info("ML model pre-loaded at startup")
+            except Exception as exc:
+                log.warning("ML model pre-loading at startup failed: %s", exc)
 
-    # Connect to the downstream tools_server as an MCP client
-    server_params = StdioServerParameters(
-        command=config.TOOLS_SERVER_HOST if config.TOOLS_SERVER_HOST != "127.0.0.1"
-        else sys.executable,
-        args=["tools_server.py"],
-        cwd=str(config.BASE_DIR),
-        env=os.environ.copy(),
-    )
+        server = Server(
+            "tripwire-proxy",
+            version="0.1.0",
+            on_list_tools=handle_list_tools,
+            on_call_tool=handle_call_tool,
+        )
+        init_options = server.create_initialization_options()
 
-    log.info(
-        "Starting proxy: server_cmd=%s %s",
-        server_params.command,
-        " ".join(server_params.args),
-    )
+        server_params = StdioServerParameters(
+            command=config.TOOLS_SERVER_HOST if config.TOOLS_SERVER_HOST != "127.0.0.1" else sys.executable,
+            args=["tools_server.py"],
+            cwd=str(config.BASE_DIR),
+            env=os.environ.copy(),
+        )
 
-    async with stdio_client(server_params) as (client_read, client_write):
-        async with ClientSession(client_read, client_write) as session:
-            await session.initialize()
-            _client_session = session
+        log.info(
+            "Starting proxy: server_cmd=%s %s",
+            server_params.command,
+            " ".join(server_params.args),
+        )
 
-            log.info(
-                "Connected to tools_server: %s",
-                session.server_info,
-            )
+        async with stdio_client(server_params) as (client_read, client_write):
+            async with ClientSession(client_read, client_write) as session:
+                await session.initialize()
+                _client_session = session
 
-            # Now serve the agent over our own stdio
-            async with stdio_server() as (server_read, server_write):
-                log.info("Proxy ready — serving agent on stdio")
-                await server.run(server_read, server_write, init_options)
+                real_tools = await _get_real_tools()
+                real_names = {t.name for t in real_tools}
+                decoy_names = {d["name"] for d in _current_policy.decoys}
+                _advertised_tool_names = real_names | decoy_names
+                await _get_decoy_tools(_current_policy)
+
+                log.info("Connected to tools_server: %s", session.server_info)
+
+                async with stdio_server() as (server_read, server_write):
+                    log.info("Proxy ready — serving agent on stdio")
+                    await server.run(server_read, server_write, init_options)
+    finally:
+        _current_policy = None
+        _is_gateway_mode = False
+        _client_session = None
+        _cached_real_tools = None
+        _cached_decoy_tools = None
+        _advertised_tool_names = None
 
 
 def main() -> None:
-    """CLI entry point."""
+    """CLI entry point for legacy proxy."""
     anyio.run(run_proxy)
 
 
