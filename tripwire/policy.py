@@ -46,6 +46,7 @@ class Policy:
     tool_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     events_path: str | None = None
     call_timeout_s: int = 60
+    startup_timeout_s: int = 15
     policy_dir: Path = field(default_factory=Path.cwd)
 
 
@@ -270,18 +271,24 @@ def load_policy(path: str | Path) -> Policy:
 
     # 8. Limits section
     call_timeout_s = 60
+    startup_timeout_s = 15
     if "limits" in data:
         limits = data["limits"]
         if not isinstance(limits, dict):
             raise PolicyError("[limits] section must be a table")
         for k in limits:
-            if k not in ("call_timeout_s",):
+            if k not in ("call_timeout_s", "startup_timeout_s"):
                 raise PolicyError(f"Unknown key in [limits]: '{k}'")
         if "call_timeout_s" in limits:
             val = limits["call_timeout_s"]
             if type(val) is not int or val < 1 or val > 600:
                 raise PolicyError("limits.call_timeout_s must be an integer between 1 and 600")
             call_timeout_s = val
+        if "startup_timeout_s" in limits:
+            val = limits["startup_timeout_s"]
+            if type(val) is not int or val < 1 or val > 120:
+                raise PolicyError("limits.startup_timeout_s must be an integer between 1 and 120")
+            startup_timeout_s = val
 
     return Policy(
         mode=mode,
@@ -296,5 +303,6 @@ def load_policy(path: str | Path) -> Policy:
         tool_overrides=tool_overrides,
         events_path=events_path,
         call_timeout_s=call_timeout_s,
+        startup_timeout_s=startup_timeout_s,
         policy_dir=policy_dir,
     )

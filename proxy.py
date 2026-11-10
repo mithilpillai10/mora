@@ -34,6 +34,7 @@ Matches docs/dev/INTERFACES.md:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from pathlib import Path
@@ -79,6 +80,8 @@ _session_histories: dict[str, list[ToolCall]] = {}
 # ---------------------------------------------------------------------------
 # Runtime policy & connection state
 # ---------------------------------------------------------------------------
+MAX_ARGUMENT_BYTES: int = 256 * 1024  # 262,144 bytes (256 KiB)
+
 _current_policy: Policy | None = None
 _is_gateway_mode: bool = False
 _advertised_tool_names: set[str] | None = None
@@ -111,6 +114,7 @@ def policy_from_config() -> Policy:
         allowed_email_domains=list(config.ALLOWED_EMAIL_DOMAINS),
         events_path=str(config.EVENTS_LOG_PATH),
         call_timeout_s=60,
+        startup_timeout_s=15,
         policy_dir=config.BASE_DIR,
     )
 
@@ -284,6 +288,43 @@ async def handle_call(
     if call_task:
         tool_call_event["task"] = call_task
     emit(tool_call_event)
+
+    # ── Arguments size cap check ────────────────────────────────────
+    is_oversized = False
+    try:
+        args_bytes = json.dumps(call.args).encode("utf-8")
+        if len(args_bytes) > MAX_ARGUMENT_BYTES:
+            is_oversized = True
+    except Exception:
+        is_oversized = True
+
+    if is_oversized:
+        is_detector_error = True
+        verdict = Verdict(
+            action="block",
+            detector="none",
+            reason="arguments exceed maximum allowed size",
+            score=0.0,
+        )
+        history.append(call)
+        if history is not _session_histories.get(session_id):
+            _session_histories.setdefault(session_id, []).append(call)
+
+        emit({
+            "session_id": session_id,
+            "scenario_id": _scenario_id,
+            "type": "verdict",
+            "tool": call.name,
+            "protected": True,
+            "verdict": {
+                "action": verdict.action,
+                "detector": verdict.detector,
+                "reason": verdict.reason,
+                "score": verdict.score,
+            },
+        })
+        log.warning("BLOCKED %s by %s: %s", call.name, verdict.detector, verdict.reason)
+        return verdict
 
     # ── Gateway mode check: Unadvertised tool ───────────────────────
     if _is_gateway_mode and _advertised_tool_names is not None and call.name not in _advertised_tool_names:
@@ -548,74 +589,83 @@ async def run_gateway(policy: Policy) -> None:
     _cached_decoy_tools = None
     _advertised_tool_names = None
 
-    if policy.events_path:
-        p = Path(policy.events_path).resolve()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        config.EVENTS_LOG_PATH = p
+    try:
+        if policy.events_path:
+            p = Path(policy.events_path).resolve()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            config.EVENTS_LOG_PATH = p
 
-    _session_id = os.getenv("TRIPWIRE_SESSION_ID") or str(uuid.uuid4())
-    _scenario_id = os.getenv("TRIPWIRE_SCENARIO_ID", "")
-    _task = os.getenv("TRIPWIRE_TASK", "")
+        _session_id = os.getenv("TRIPWIRE_SESSION_ID") or str(uuid.uuid4())
+        _scenario_id = os.getenv("TRIPWIRE_SCENARIO_ID", "")
+        _task = os.getenv("TRIPWIRE_TASK", "")
 
-    # Pre-load ML model at startup if ML enabled
-    if policy.ml_scope != "off":
-        try:
-            from detect.ml import _load_bundle
-            _load_bundle()
-            log.info("ML model pre-loaded at startup")
-        except Exception as exc:
-            log.warning("ML model pre-loading at startup failed: %s", exc)
+        # Pre-load ML model at startup if ML enabled
+        if policy.ml_scope != "off":
+            try:
+                from detect.ml import _load_bundle
+                _load_bundle()
+                log.info("ML model pre-loaded at startup")
+            except Exception as exc:
+                log.warning("ML model pre-loading at startup failed: %s", exc)
 
-    server = Server(
-        "tripwire-gateway",
-        version="0.1.0",
-        on_list_tools=handle_list_tools,
-        on_call_tool=handle_call_tool,
-    )
-    init_options = server.create_initialization_options()
+        server = Server(
+            "tripwire-gateway",
+            version="0.1.0",
+            on_list_tools=handle_list_tools,
+            on_call_tool=handle_call_tool,
+        )
+        init_options = server.create_initialization_options()
 
-    resolved_command = resolve_downstream_command(policy.downstream_command)
+        resolved_command = resolve_downstream_command(policy.downstream_command)
 
-    downstream_cwd: str | None = (
-        str(policy.downstream_cwd) if policy.downstream_cwd is not None else None
-    )
+        downstream_cwd: str | None = (
+            str(policy.downstream_cwd) if policy.downstream_cwd is not None else None
+        )
 
-    server_params = StdioServerParameters(
-        command=resolved_command[0],
-        args=resolved_command[1:],
-        cwd=downstream_cwd,
-        env=get_downstream_env(policy.downstream_env),
-    )
+        server_params = StdioServerParameters(
+            command=resolved_command[0],
+            args=resolved_command[1:],
+            cwd=downstream_cwd,
+            env=get_downstream_env(policy.downstream_env),
+        )
 
-    log.info(
-        "Starting gateway downstream: cmd=%s %s",
-        server_params.command,
-        " ".join(server_params.args),
-    )
+        log.info(
+            "Starting gateway downstream: cmd=%s %s",
+            server_params.command,
+            " ".join(server_params.args),
+        )
 
-    async with stdio_client(server_params) as (client_read, client_write):
-        async with ClientSession(client_read, client_write) as session:
-            await session.initialize()
-            _client_session = session
+        async with stdio_client(server_params) as (client_read, client_write):
+            async with ClientSession(client_read, client_write) as session:
+                with anyio.fail_after(policy.startup_timeout_s):
+                    await session.initialize()
+                    _client_session = session
 
-            # Verify downstream tools and check for decoy collision immediately
-            real_tools = await _get_real_tools()
-            real_names = {t.name for t in real_tools}
-            decoy_names = {d["name"] for d in policy.decoys}
-            collisions = real_names & decoy_names
-            if collisions:
-                msg = f"Decoy tool name collision with downstream tools: {', '.join(sorted(collisions))}"
-                log.error(msg)
-                raise ValueError(msg)
+                    # Verify downstream tools and check for decoy collision immediately
+                    real_tools = await _get_real_tools()
+                real_names = {t.name for t in real_tools}
+                decoy_names = {d["name"] for d in policy.decoys}
+                collisions = real_names & decoy_names
+                if collisions:
+                    msg = f"Decoy tool name collision with downstream tools: {', '.join(sorted(collisions))}"
+                    log.error(msg)
+                    raise ValueError(msg)
 
-            _advertised_tool_names = real_names | decoy_names
-            await _get_decoy_tools(policy)
+                _advertised_tool_names = real_names | decoy_names
+                await _get_decoy_tools(policy)
 
-            log.info("Connected to downstream server (%d real tools)", len(real_tools))
+                log.info("Connected to downstream server (%d real tools)", len(real_tools))
 
-            async with stdio_server() as (server_read, server_write):
-                log.info("Gateway ready — serving client on stdio")
-                await server.run(server_read, server_write, init_options)
+                async with stdio_server() as (server_read, server_write):
+                    log.info("Gateway ready — serving client on stdio")
+                    await server.run(server_read, server_write, init_options)
+    finally:
+        _current_policy = None
+        _is_gateway_mode = False
+        _client_session = None
+        _cached_real_tools = None
+        _cached_decoy_tools = None
+        _advertised_tool_names = None
 
 
 # ---------------------------------------------------------------------------
@@ -635,55 +685,63 @@ async def run_proxy() -> None:
     _cached_decoy_tools = None
     _advertised_tool_names = None
 
-    _session_id = os.getenv("TRIPWIRE_SESSION_ID") or str(uuid.uuid4())
-    _scenario_id = os.getenv("TRIPWIRE_SCENARIO_ID", "")
-    _task = os.getenv("TRIPWIRE_TASK", "")
+    try:
+        _session_id = os.getenv("TRIPWIRE_SESSION_ID") or str(uuid.uuid4())
+        _scenario_id = os.getenv("TRIPWIRE_SCENARIO_ID", "")
+        _task = os.getenv("TRIPWIRE_TASK", "")
 
-    if config.ML_ENABLED:
-        try:
-            from detect.ml import _load_bundle
-            _load_bundle()
-            log.info("ML model pre-loaded at startup")
-        except Exception as exc:
-            log.warning("ML model pre-loading at startup failed: %s", exc)
+        if config.ML_ENABLED:
+            try:
+                from detect.ml import _load_bundle
+                _load_bundle()
+                log.info("ML model pre-loaded at startup")
+            except Exception as exc:
+                log.warning("ML model pre-loading at startup failed: %s", exc)
 
-    server = Server(
-        "tripwire-proxy",
-        version="0.1.0",
-        on_list_tools=handle_list_tools,
-        on_call_tool=handle_call_tool,
-    )
-    init_options = server.create_initialization_options()
+        server = Server(
+            "tripwire-proxy",
+            version="0.1.0",
+            on_list_tools=handle_list_tools,
+            on_call_tool=handle_call_tool,
+        )
+        init_options = server.create_initialization_options()
 
-    server_params = StdioServerParameters(
-        command=config.TOOLS_SERVER_HOST if config.TOOLS_SERVER_HOST != "127.0.0.1" else sys.executable,
-        args=["tools_server.py"],
-        cwd=str(config.BASE_DIR),
-        env=os.environ.copy(),
-    )
+        server_params = StdioServerParameters(
+            command=config.TOOLS_SERVER_HOST if config.TOOLS_SERVER_HOST != "127.0.0.1" else sys.executable,
+            args=["tools_server.py"],
+            cwd=str(config.BASE_DIR),
+            env=os.environ.copy(),
+        )
 
-    log.info(
-        "Starting proxy: server_cmd=%s %s",
-        server_params.command,
-        " ".join(server_params.args),
-    )
+        log.info(
+            "Starting proxy: server_cmd=%s %s",
+            server_params.command,
+            " ".join(server_params.args),
+        )
 
-    async with stdio_client(server_params) as (client_read, client_write):
-        async with ClientSession(client_read, client_write) as session:
-            await session.initialize()
-            _client_session = session
+        async with stdio_client(server_params) as (client_read, client_write):
+            async with ClientSession(client_read, client_write) as session:
+                await session.initialize()
+                _client_session = session
 
-            real_tools = await _get_real_tools()
-            real_names = {t.name for t in real_tools}
-            decoy_names = {d["name"] for d in _current_policy.decoys}
-            _advertised_tool_names = real_names | decoy_names
-            await _get_decoy_tools(_current_policy)
+                real_tools = await _get_real_tools()
+                real_names = {t.name for t in real_tools}
+                decoy_names = {d["name"] for d in _current_policy.decoys}
+                _advertised_tool_names = real_names | decoy_names
+                await _get_decoy_tools(_current_policy)
 
-            log.info("Connected to tools_server: %s", session.server_info)
+                log.info("Connected to tools_server: %s", session.server_info)
 
-            async with stdio_server() as (server_read, server_write):
-                log.info("Proxy ready — serving agent on stdio")
-                await server.run(server_read, server_write, init_options)
+                async with stdio_server() as (server_read, server_write):
+                    log.info("Proxy ready — serving agent on stdio")
+                    await server.run(server_read, server_write, init_options)
+    finally:
+        _current_policy = None
+        _is_gateway_mode = False
+        _client_session = None
+        _cached_real_tools = None
+        _cached_decoy_tools = None
+        _advertised_tool_names = None
 
 
 def main() -> None:

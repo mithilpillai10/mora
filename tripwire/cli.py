@@ -228,6 +228,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stderr.write(format_masked_traceback(exc, policy))
             sys.stderr.flush()
 
+        timeout_err = next((e for e in leafs if isinstance(e, TimeoutError)), None)
+        if timeout_err is not None:
+            if not debug_enabled:
+                sys.stderr.write("Downstream startup timed out\n")
+                sys.stderr.flush()
+            return 3
+
         val_err = next((e for e in leafs if isinstance(e, ValueError)), None)
         if val_err is not None:
             if not debug_enabled:
