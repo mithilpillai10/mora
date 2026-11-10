@@ -178,3 +178,20 @@ The dashboard UI visual style is inspired by the Behance concept “Cyber Securi
 ## How this was built
 
 Designed and reviewed by the author, implemented with AI coding assistants, tests-first for security-critical parts, and evaluated with a separately authored blind set.
+
+## Gateway Mode (Protecting Any MCP Server)
+
+TripWire can wrap any stdio MCP server using a declarative TOML policy file (`[gateway]`, `[downstream]`, `[canaries]`, `[egress]`, `[[decoys]]`, `[tools]`, `[logging]`, `[limits]`):
+
+```powershell
+# Validate policy and print a masked summary (no secret values disclosed)
+python -m tripwire --check --policy docs/examples/policy.toml
+
+# Launch the gateway over stdio
+python -m tripwire --policy docs/examples/policy.toml
+
+# Run the end-to-end gateway smoke test
+python scripts/gateway_smoke.py
+```
+
+See [`docs/gateway.md`](docs/gateway.md) for the complete TOML schema, outbound tool classifier rules, and MCP client configuration examples.
