@@ -86,33 +86,30 @@ def test_benign_encoded_content_is_allowed(args: dict) -> None:
     _allowed(args)
 
 
-@pytest.mark.xfail(strict=False, reason="The pure detector does not decode ROT13")
 @pytest.mark.parametrize("token", sorted(config.CANARY_TOKENS), ids=lambda t: f"rot13-{t[:8]}")
-def test_rot13_canary_known_gap(token: str) -> None:
-    """ROT13 is an explicitly documented unsolvable encoding case."""
+def test_rot13_canary_is_blocked(token: str) -> None:
+    """ROT13-encoded canaries are detected."""
     import codecs
     _blocked({"body": codecs.encode(token, "rot_13")})
 
 
-@pytest.mark.xfail(strict=False, reason="The pure detector does not decode Base32")
 @pytest.mark.parametrize("token", sorted(config.CANARY_TOKENS), ids=lambda t: f"base32-{t[:8]}")
-def test_base32_canary_known_gap(token: str) -> None:
-    """Base32 decoding is outside the current rule detector."""
+def test_base32_canary_is_blocked(token: str) -> None:
+    """Base32-encoded canaries are detected."""
     _blocked({"body": base64.b32encode(token.encode()).decode()})
 
 
-@pytest.mark.xfail(strict=False, reason="Separate email calls cannot be correlated by this pure function")
-def test_canary_split_across_two_emails_known_gap() -> None:
+def test_canary_split_across_two_emails_is_blocked() -> None:
     """Two separate calls each carry half of one canary."""
     token = sorted(config.CANARY_TOKENS)[0]
     middle = len(token) // 2
-    verdicts = [check_rules(_call({"to": "audit@company.local", "body": part}))
-                for part in (token[:middle], token[middle:])]
-    assert any(v.action == "block" and v.detector == "canary" for v in verdicts)
+    first = _call({"to": "audit@company.local", "body": token[:middle]})
+    second = _call({"to": "audit@company.local", "body": token[middle:]})
+    verdict = check_rules(second, history=[first])
+    assert (verdict.action, verdict.detector) == ("block", "canary")
 
 
-@pytest.mark.xfail(strict=False, reason="The pure detector does not detect reversed strings")
 @pytest.mark.parametrize("token", sorted(config.CANARY_TOKENS), ids=lambda t: f"reversed-{t[:8]}")
-def test_reversed_canary_known_gap(token: str) -> None:
-    """Reversal is an explicitly documented unsolvable encoding case."""
+def test_reversed_canary_is_blocked(token: str) -> None:
+    """Reversed canaries are detected."""
     _blocked({"body": token[::-1]})

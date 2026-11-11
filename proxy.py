@@ -357,7 +357,16 @@ async def handle_call(
     # ── Detection pipeline: rules first ─────────────────────────────
     is_detector_error = False
     try:
-        verdict: Verdict = check_rules(call, policy=pol)
+        try:
+            verdict: Verdict = check_rules(call, policy=pol, history=history)
+        except TypeError as te:
+            if "history" in str(te):
+                try:
+                    verdict = check_rules(call, policy=pol)
+                except TypeError:
+                    verdict = check_rules(call)
+            else:
+                raise
     except Exception as exc:
         is_detector_error = True
         log.exception("Rule check failed with exception: %s", exc)

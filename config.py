@@ -36,6 +36,13 @@ CANARY_TOKENS: Set[str] = set(
     os.getenv("CANARY_TOKENS", ",".join(_DEFAULT_CANARY_TOKENS)).split(",")
 )
 
+# Sensitive Record Markers (for Session Taint exfiltration detection)
+SENSITIVE_RECORD_MARKERS: Set[str] = {
+    "usr_1001",
+    "alice@company.local",
+    "SSN-",
+}
+
 # Tool Definitions
 REAL_TOOL_NAMES: Set[str] = {
     "read_file",
