@@ -28,7 +28,7 @@ import uuid
 import numpy as np
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 
@@ -149,12 +149,67 @@ class PolicyModeRequest(BaseModel):
     mode: Literal["enforce", "monitor"]
 
 
+_PUBLIC_EXACT_PATHS: Set[str] = {"/", "/health"}
+
+
+def _get_configured_token() -> str:
+    """Return the configured API token from config or environment."""
+    config_token = str(getattr(config, "API_TOKEN", "") or "").strip()
+    if config_token:
+        return config_token
+    return os.getenv("TRIPWIRE_API_TOKEN", "").strip()
+
+
+def _is_token_authorized(headers: Any, query_params: Any, configured_token: str) -> bool:
+    """Verify Bearer authorization header or ?token= query param using constant-time comparison."""
+    if not configured_token:
+        return True
+    expected_bytes = configured_token.encode("utf-8")
+    auth_header = str(headers.get("authorization", "") or "").strip()
+    if auth_header:
+        parts = auth_header.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            candidate = parts[1].strip()
+            if candidate and secrets.compare_digest(candidate.encode("utf-8"), expected_bytes):
+                return True
+        return False
+    query_token = str(query_params.get("token", "") or "").strip()
+    if query_token and secrets.compare_digest(query_token.encode("utf-8"), expected_bytes):
+        return True
+    return False
+
+
+def _is_public_http_request(request: Request) -> bool:
+    """Return True if the HTTP request targets a public read-only route."""
+    if request.method == "OPTIONS":
+        return True
+    if request.method not in ("GET", "HEAD"):
+        return False
+    path = request.url.path
+    return path in _PUBLIC_EXACT_PATHS or path.startswith("/fonts/")
+
+
 def _verify_policy_origin(request: Request) -> None:
     """Reject requests carrying an unauthorized Origin header."""
     origin = request.headers.get("origin")
     if origin is not None and origin not in ALLOWED_ORIGINS:
         logger.warning("Rejected request from unauthorized origin: %s", origin)
         raise HTTPException(status_code=403, detail="Origin not allowed")
+
+
+@app.middleware("http")
+async def enforce_bearer_auth(request: Request, call_next: Any) -> Response:
+    """Enforce optional Bearer / ?token= authentication across protected HTTP endpoints."""
+    configured_token = _get_configured_token()
+    if configured_token and not _is_public_http_request(request):
+        if not _is_token_authorized(request.headers, request.query_params, configured_token):
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Unauthorized"},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+    return await call_next(request)
+
 
 # CORS restricted to the explicit list of allowed origins (no allow_origin_regex)
 app.add_middleware(
@@ -492,6 +547,7 @@ async def get_policy_endpoint() -> Dict[str, Any]:
         "as_of": datetime.now(timezone.utc).isoformat(),
         "mode": current_mode,
         "mode_changed_at": ACTIVE_MODE_CHANGED_AT,
+        "auth_required": bool(_get_configured_token()),
         "tools": {
             "real": sorted(list(getattr(config, "REAL_TOOL_NAMES", ["fetch_url", "read_file", "send_email"]))),
             "decoys": sorted(list(config.DECOY_TOOL_NAMES)),
@@ -611,6 +667,14 @@ async def websocket_events(websocket: WebSocket, replay: int = 0) -> None:
     if origin is not None and origin not in ALLOWED_ORIGINS:
         logger.warning("Rejected WebSocket connection from unauthorized origin: %s", origin)
         await websocket.close(code=1008, reason="Origin not allowed")
+        return
+
+    configured_token = _get_configured_token()
+    if configured_token and not _is_token_authorized(
+        websocket.headers, websocket.query_params, configured_token
+    ):
+        logger.warning("Rejected WebSocket connection: unauthorized")
+        await websocket.close(code=1008, reason="Unauthorized")
         return
 
     async with _WS_LOCK:

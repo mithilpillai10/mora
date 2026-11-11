@@ -79,6 +79,7 @@ TOOLS_SERVER_PORT: int = int(os.getenv("TOOLS_SERVER_PORT", "8100"))
 # Proxy and API Settings
 API_HOST: str = os.getenv("API_HOST", "127.0.0.1")
 API_PORT: int = int(os.getenv("API_PORT", "8000"))
+API_TOKEN: str = os.getenv("TRIPWIRE_API_TOKEN", "").strip()
 
 # Evaluation and UI Settings
 EVAL_DIR: Path = BASE_DIR / "eval"
