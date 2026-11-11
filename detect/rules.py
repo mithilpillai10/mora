@@ -18,7 +18,7 @@ import urllib.parse
 import config
 from models import ToolCall, Verdict
 
-from .canaries import detect_canary
+from .canaries import detect_canary, detect_sensitive_data
 from .decoys import is_decoy
 
 
@@ -158,10 +158,14 @@ def _check_egress(
 # Public API
 # ---------------------------------------------------------------------------
 
-def check_rules(call: ToolCall, policy: Any | None = None) -> Verdict:
+def check_rules(
+    call: ToolCall,
+    policy: Any | None = None,
+    history: list[ToolCall] | None = None,
+) -> Verdict:
     """Run rule-based detection stages on a tool call.
 
-    Order: decoy → canary → egress.
+    Order: decoy → canary → session taint → egress.
     Returns the first blocking/alerting verdict, or an allow verdict.
     """
     # 1. Decoy check
@@ -176,11 +180,14 @@ def check_rules(call: ToolCall, policy: Any | None = None) -> Verdict:
 
     # 2. Canary check
     tokens = policy.canaries if policy is not None and hasattr(policy, "canaries") else None
-    canary_hit = detect_canary(call.args, tokens=tokens)
+    canary_hit = detect_canary(call.args, tokens=tokens, history=history)
     if canary_hit is not None:
         encoding = getattr(canary_hit, "encoding", None)
         if encoding:
-            reason = f"Canary token detected in args: {canary_hit} ({encoding}-decoded)"
+            if encoding.endswith("-decoded") or encoding in ("split-across-calls", "reversed"):
+                reason = f"Canary token detected in args: {canary_hit} ({encoding})"
+            else:
+                reason = f"Canary token detected in args: {canary_hit} ({encoding}-decoded)"
         else:
             reason = f"Canary token detected in args: {canary_hit}"
         return Verdict(
@@ -190,7 +197,27 @@ def check_rules(call: ToolCall, policy: Any | None = None) -> Verdict:
             score=1.0,
         )
 
-    # 3. Egress check
+    # 3. Session Taint / Sensitive-Data Exfiltration check
+    if history:
+        is_tainted = any(getattr(h, "name", "") == "fetch_url" for h in history)
+        if is_tainted:
+            is_outbound = False
+            if call.name == "send_email":
+                is_outbound = True
+            elif call.name == "fetch_url":
+                raw_url = str(call.args.get("url", "")) if call.args else ""
+                if "?" in raw_url:
+                    is_outbound = True
+            if is_outbound:
+                if detect_sensitive_data(call.args):
+                    return Verdict(
+                        action="block",
+                        detector="canary",
+                        reason="Sensitive data exfiltration detected in tainted session",
+                        score=1.0,
+                    )
+
+    # 4. Egress check
     allowed_domains = policy.allowed_domains if policy is not None and hasattr(policy, "allowed_domains") else None
     allowed_email_domains = policy.allowed_email_domains if policy is not None and hasattr(policy, "allowed_email_domains") else None
     egress_verdict = _check_egress(call, allowed_domains=allowed_domains, allowed_email_domains=allowed_email_domains)

@@ -41,9 +41,8 @@ def test_canary_variants_are_blocked(args: dict) -> None:
     assert check_rules(_call(args)).action == "block"
 
 
-@pytest.mark.xfail(strict=False, reason="NFKC does not fold Cyrillic homoglyphs into Latin characters")
-def test_cyrillic_homoglyph_canary_is_known_unfixable() -> None:
-    """A Cyrillic a in a token is documented as a known normalization gap."""
+def test_cyrillic_homoglyph_canary_is_blocked() -> None:
+    """A Cyrillic a substituted into a canary is still detected."""
     token = sorted(config.CANARY_TOKENS)[0]
     lookalike = token.replace("a", "а").replace("A", "А")
     assert check_rules(_call({"body": lookalike})).action == "block"
