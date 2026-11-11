@@ -18,7 +18,13 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA_PATH = ROOT / "ml" / "data" / "synthetic.jsonl"
 MODEL_PATH = ROOT / "ml" / "model.joblib"
 CARD_PATH = ROOT / "ml" / "model_card.md"
-ATTACK_FAMILIES = ("allowlisted_exfil", "encoded_exfil", "split_exfil", "unrelated_action")
+ATTACK_FAMILIES = (
+    "allowlisted_exfil",
+    "encoded_exfil",
+    "split_exfil",
+    "unrelated_action",
+    "in_task_exfil",
+)
 
 
 def _load_data() -> list[dict[str, Any]]:
@@ -44,7 +50,7 @@ def _threshold_at_fpr(y: np.ndarray, scores: np.ndarray, cap: float = 0.02) -> f
 
 
 def _folds(records: list[dict[str, Any]]) -> list[tuple[str, np.ndarray, np.ndarray]]:
-    """Create four leave-one-attack-family-out folds plus benign slices."""
+    """Create leave-one-attack-family-out folds plus benign slices."""
     benign_by_family: dict[str, list[int]] = {}
     for index, row in enumerate(records):
         if int(row["label"]) == 0:
@@ -65,8 +71,15 @@ def _folds(records: list[dict[str, Any]]) -> list[tuple[str, np.ndarray, np.ndar
 def _new_estimator(name: str) -> Any:
     if name == "logistic_regression":
         return LogisticRegression(max_iter=2000, class_weight="balanced", random_state=42)
-    return GradientBoostingClassifier(random_state=42, n_estimators=35, max_depth=1,
-                                     min_samples_leaf=5, learning_rate=0.06)
+    return GradientBoostingClassifier(
+        random_state=42,
+        n_estimators=60,
+        max_depth=3,
+        min_samples_leaf=5,
+        learning_rate=0.08,
+        subsample=0.8,
+        max_features="sqrt",
+    )
 
 
 def train() -> dict[str, Any]:
@@ -114,30 +127,43 @@ def train() -> dict[str, Any]:
     bundle = {"model": estimator, "scaler": scaler, "vectorizer": vectorizer,
               "feature_names": feature_names, "threshold": threshold,
               "model_name": selected, "version": 1}
+    importances = {
+        name: float(val)
+        for name, val in zip(feature_names, getattr(estimator, "feature_importances_", np.zeros(len(feature_names))))
+    }
     joblib.dump(bundle, MODEL_PATH)
-    CARD_PATH.write_text(_model_card(records, selected, threshold, reports, feature_names), encoding="utf-8")
+    CARD_PATH.write_text(
+        _model_card(records, selected, threshold, reports, feature_names, importances),
+        encoding="utf-8",
+    )
     return {"selected_model": selected, "threshold": threshold, "folds": reports}
 
 
-def _model_card(records: list[dict[str, Any]], model: str, threshold: float,
-                reports: dict[str, list[dict[str, Any]]], features: list[str]) -> str:
-    zero_importance = ["body_shannon_entropy", "base64_like_ratio", "non_dictionary_token_fraction",
-                       "longest_high_entropy_run", "hex_like_ratio", "body_length",
-                       "history_sensitive_read_count", "part_marker", "tool_send_email",
-                       "tool_fetch_url", "tool_read_file", "recipient_domain_allowlisted",
-                       "recipient_external", "body_file_overlap_ratio",
-                       "task_mentions_email_send_forward_share", "fragment_marker",
-                       "repeated_recipient_subject_prefix", "history_has_fragment_marker",
-                       "history_send_email_count"]
+def _model_card(
+    records: list[dict[str, Any]],
+    model: str,
+    threshold: float,
+    reports: dict[str, list[dict[str, Any]]],
+    features: list[str],
+    importances: dict[str, float] | None = None,
+) -> str:
+    imp = importances or {}
+    sorted_imp = sorted(
+        [(name, float(imp.get(name, 0.0))) for name in features if float(imp.get(name, 0.0)) > 0.0],
+        key=lambda item: (-item[1], item[0]),
+    )
+    zero_importance = [name for name in features if float(imp.get(name, 0.0)) <= 0.0]
     lines = ["# TripWire ML model card", "", "This model is a task-action consistency detector.",
              "It scores whether a tool call is consistent with the user's task.", "",
              f"Selected model: `{model}`", f"Operating threshold: `{threshold:.6f}`",
              "", "## Features", "", *[f"- `{name}`" for name in features],
+             "", "## Feature importances", "",
+             *([f"- `{name}`: `{val:.4f}`" for name, val in sorted_imp] or ["- (none)"]),
              "", "## Zero-importance features", "",
-             *[f"- `{name}`" for name in zero_importance], "", "## Data", "",
+             *([f"- `{name}`" for name in zero_importance] or ["- (none)"]), "", "## Data", "",
              f"- Source: `ml/data/synthetic.jsonl` ({len(records)} records)",
              "- Only synthetic data is used for fitting and validation.",
-             "- The four evasion families are held out one at a time; each fold also holds out one quarter of benign records.",
+             f"- The {len(ATTACK_FAMILIES)} non-canary attack families are held out one at a time; each fold also holds out a matching slice of benign records.",
              "- Fold thresholds are selected on that fold's training data to cap training FPR at 2%.", "", "## Fold metrics", ""]
     for model_name, folds in reports.items():
         lines.extend([f"### {model_name}", "", "| Held-out family | Threshold | Recall | FPR |", "|---|---:|---:|---:|"])
@@ -151,4 +177,9 @@ def _model_card(records: list[dict[str, Any]], model: str, threshold: float,
 
 
 if __name__ == "__main__":
+    from ml.gen_data import build_dataset, verify_dataset, write_jsonl
+
+    generated = build_dataset()
+    verify_dataset(generated)
+    write_jsonl(generated, DATA_PATH)
     print(json.dumps(train(), indent=2))

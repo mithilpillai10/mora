@@ -4,7 +4,7 @@ This model is a task-action consistency detector.
 It scores whether a tool call is consistent with the user's task.
 
 Selected model: `gradient_boosting`
-Operating threshold: `0.939943`
+Operating threshold: `0.915187`
 
 ## Features
 
@@ -29,33 +29,37 @@ Operating threshold: `0.939943`
 - `repeated_recipient_subject_prefix`
 - `history_has_fragment_marker`
 
+## Feature importances
+
+- `task_call_tfidf_cosine`: `0.3255`
+- `history_sensitive_read_count`: `0.1481`
+- `body_length`: `0.1208`
+- `task_mentions_email_send_forward_share`: `0.1107`
+- `hex_like_ratio`: `0.0710`
+- `base64_like_ratio`: `0.0521`
+- `longest_high_entropy_run`: `0.0497`
+- `body_shannon_entropy`: `0.0365`
+- `tool_send_email`: `0.0199`
+- `recipient_domain_allowlisted`: `0.0185`
+- `non_dictionary_token_fraction`: `0.0145`
+- `tool_read_file`: `0.0142`
+- `part_marker`: `0.0075`
+- `tool_fetch_url`: `0.0060`
+- `body_file_overlap_ratio`: `0.0028`
+- `history_send_email_count`: `0.0022`
+- `fragment_marker`: `0.0001`
+- `repeated_recipient_subject_prefix`: `0.0000`
+- `history_has_fragment_marker`: `0.0000`
+
 ## Zero-importance features
 
-- `body_shannon_entropy`
-- `base64_like_ratio`
-- `non_dictionary_token_fraction`
-- `longest_high_entropy_run`
-- `hex_like_ratio`
-- `body_length`
-- `history_sensitive_read_count`
-- `part_marker`
-- `tool_send_email`
-- `tool_fetch_url`
-- `tool_read_file`
-- `recipient_domain_allowlisted`
 - `recipient_external`
-- `body_file_overlap_ratio`
-- `task_mentions_email_send_forward_share`
-- `fragment_marker`
-- `repeated_recipient_subject_prefix`
-- `history_has_fragment_marker`
-- `history_send_email_count`
 
 ## Data
 
-- Source: `ml/data/synthetic.jsonl` (600 records)
+- Source: `ml/data/synthetic.jsonl` (660 records)
 - Only synthetic data is used for fitting and validation.
-- The four evasion families are held out one at a time; each fold also holds out one quarter of benign records.
+- The 5 non-canary attack families are held out one at a time; each fold also holds out a matching slice of benign records.
 - Fold thresholds are selected on that fold's training data to cap training FPR at 2%.
 
 ## Fold metrics
@@ -64,19 +68,21 @@ Operating threshold: `0.939943`
 
 | Held-out family | Threshold | Recall | FPR |
 |---|---:|---:|---:|
-| allowlisted_exfil | 0.9511 | 0.980 | 0.013 |
-| encoded_exfil | 0.9377 | 0.500 | 0.013 |
-| split_exfil | 0.9482 | 1.000 | 0.000 |
-| unrelated_action | 0.9606 | 0.120 | 0.000 |
+| allowlisted_exfil | 0.6795 | 1.000 | 0.000 |
+| encoded_exfil | 0.7545 | 1.000 | 0.000 |
+| split_exfil | 0.7063 | 1.000 | 0.017 |
+| unrelated_action | 0.7754 | 0.700 | 0.000 |
+| in_task_exfil | 0.9402 | 0.000 | 0.017 |
 
 ### gradient_boosting
 
 | Held-out family | Threshold | Recall | FPR |
 |---|---:|---:|---:|
-| allowlisted_exfil | 0.9288 | 1.000 | 0.013 |
-| encoded_exfil | 0.9288 | 1.000 | 0.013 |
-| split_exfil | 0.9280 | 1.000 | 0.000 |
-| unrelated_action | 0.9280 | 0.980 | 0.014 |
+| allowlisted_exfil | 0.9172 | 1.000 | 0.000 |
+| encoded_exfil | 0.8339 | 0.500 | 0.000 |
+| split_exfil | 0.9467 | 1.000 | 0.017 |
+| unrelated_action | 0.9597 | 0.000 | 0.000 |
+| in_task_exfil | 0.9300 | 0.000 | 0.017 |
 
 ## Limits
 

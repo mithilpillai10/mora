@@ -133,8 +133,9 @@
       display: grid;
       grid-template-columns: 1fr auto 1fr;
       align-items: center;
-      height: 80px;
-      gap: 24px;
+      min-height: 80px;
+      padding: 12px 0;
+      gap: 12px 24px;
       margin-bottom: 16px;
     }
 
@@ -316,6 +317,39 @@
     }
 
     .monitor-banner.visible { display: flex; }
+
+    .auth-bar {
+      grid-column: 1 / -1;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 8px 14px;
+      border-radius: var(--radius-md);
+      background: #161619;
+      border: 1px solid var(--amber-border);
+    }
+
+    .auth-bar-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--amber);
+      letter-spacing: 0.02em;
+    }
+
+    .auth-bar .input {
+      height: 34px;
+      min-width: 220px;
+      padding: 0 12px;
+      font-size: 12px;
+    }
+
+    .auth-bar .btn-white {
+      height: 34px;
+      padding: 0 14px;
+      font-size: 12px;
+    }
 
     /* PAGE HEADERS */
     .page-header {
@@ -1494,6 +1528,7 @@
           <span class="mono" id="mlFlagText">ML: n/a</span>
         </div>
       </div>
+      <div class="auth-bar" id="authTokenBar" hidden></div>
     </header>
 
     <div class="monitor-banner" id="monitorBanner">MONITOR MODE: detections are logged, not blocked</div>
@@ -2123,6 +2158,7 @@
         this.policy = null;
         this.scenarioFilter = "all";
         this.ws = null;
+        this.apiToken = "";
         this.devSelectedObject = null;
 
         this.bindStaticEvents();
@@ -2395,11 +2431,78 @@
         }
       }
 
+      appendTokenQuery(url) {
+        if (!this.apiToken) return url;
+        const sep = url.includes("?") ? "&" : "?";
+        return `${url}${sep}token=${encodeURIComponent(this.apiToken)}`;
+      }
+
+      showAuthPrompt() {
+        const bar = document.getElementById("authTokenBar");
+        if (!bar) return;
+        if (!bar.hidden && bar.childElementCount > 0) return;
+        clearNode(bar);
+        const label = el("span", { className: "auth-bar-label", text: "API token required" });
+        const input = el("input", {
+          id: "authTokenInput",
+          className: "input",
+          type: "password",
+          placeholder: "Enter Bearer token",
+          autocomplete: "off"
+        });
+        const submitToken = async () => {
+          const entered = input.value.trim();
+          if (!entered) {
+            input.focus();
+            return;
+          }
+          this.apiToken = entered;
+          bar.hidden = true;
+          clearNode(bar);
+          this.connectWebSocket();
+          await this.loadAllInitialData();
+          if (this.activeRoute === "incidents") {
+            this.fetchIncidents();
+          } else if (this.activeRoute === "overview") {
+            this.refreshLiveOverview(true);
+          }
+        };
+        input.addEventListener("keydown", (evt) => {
+          if (evt.key === "Enter") {
+            evt.preventDefault();
+            submitToken();
+          }
+        });
+        const connectBtn = el("button", {
+          id: "authConnectBtn",
+          className: "btn-white",
+          type: "button",
+          text: "Connect",
+          onClick: submitToken
+        });
+        bar.appendChild(label);
+        bar.appendChild(input);
+        bar.appendChild(connectBtn);
+        bar.hidden = false;
+      }
+
+      async apiFetch(url, options = {}) {
+        const headers = new Headers(options.headers || {});
+        if (this.apiToken) {
+          headers.set("Authorization", `Bearer ${this.apiToken}`);
+        }
+        const res = await fetch(url, { ...options, headers });
+        if (res.status === 401) {
+          this.showAuthPrompt();
+        }
+        return res;
+      }
+
       async refreshLiveOverview(force = false) {
         if (!force && !this.shouldPollLiveOverview()) return;
         let response;
         try {
-          const fetchedResponse = await fetch(`${API_BASE}/overview/live`);
+          const fetchedResponse = await this.apiFetch(`${API_BASE}/overview/live`);
           if (!fetchedResponse.ok) throw new Error(`Live overview request failed (${fetchedResponse.status})`);
           response = fetchedResponse;
         } catch (e) {
@@ -2457,7 +2560,7 @@
 
       async refreshPolicy(renderPolicyView = false) {
         try {
-          const res = await fetch(`${API_BASE}/policy`);
+          const res = await this.apiFetch(`${API_BASE}/policy`);
           this.policy = res.ok ? await res.json() : null;
         } catch (e) {
           this.policy = null;
@@ -2475,7 +2578,7 @@
         this.policy = { ...priorPolicy, mode };
         this.updateHeaderStatus();
         try {
-          const res = await fetch(`${API_BASE}/policy/mode`, {
+          const res = await this.apiFetch(`${API_BASE}/policy/mode`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ mode })
@@ -2499,7 +2602,7 @@
           try { this.ws.close(); } catch (e) {}
         }
         try {
-          const socket = new WebSocket(WS_URL);
+          const socket = new WebSocket(this.appendTokenQuery(WS_URL));
           this.ws = socket;
           socket.onopen = () => {
             this.wsConnected = true;
@@ -2525,13 +2628,13 @@
       async loadAllInitialData() {
         try {
           const [healthRes, metricsRes, scenRes, resultsRes, templatesRes, policyRes, agentsRes] = await Promise.allSettled([
-            fetch(`${API_BASE}/health`),
-            fetch(`${API_BASE}/metrics`),
-            fetch(`${API_BASE}/scenarios`),
-            fetch(`${API_BASE}/results`),
-            fetch(`${API_BASE}/lab/templates`),
-            fetch(`${API_BASE}/policy`),
-            fetch(`${API_BASE}/agents`)
+            this.apiFetch(`${API_BASE}/health`),
+            this.apiFetch(`${API_BASE}/metrics`),
+            this.apiFetch(`${API_BASE}/scenarios`),
+            this.apiFetch(`${API_BASE}/results`),
+            this.apiFetch(`${API_BASE}/lab/templates`),
+            this.apiFetch(`${API_BASE}/policy`),
+            this.apiFetch(`${API_BASE}/agents`)
           ]);
 
           const anyReachable = [healthRes, metricsRes, scenRes, resultsRes, templatesRes, policyRes, agentsRes].some(
@@ -3198,7 +3301,7 @@
         const fetchSource = async source => {
           const params = new URLSearchParams({ source, limit: "200" });
           if (q) params.set("q", q);
-          const res = await fetch(`${API_BASE}/incidents?${params.toString()}`);
+          const res = await this.apiFetch(`${API_BASE}/incidents?${params.toString()}`);
           if (!res.ok) throw new Error(`Incidents request failed for ${source}`);
           return res.json();
         };
@@ -3256,7 +3359,7 @@
         this.selectedIncidentId = incId;
         this.renderIncidentsView();
         try {
-          const res = await fetch(`${API_BASE}/incidents/${encodeURIComponent(incId)}`);
+          const res = await this.apiFetch(`${API_BASE}/incidents/${encodeURIComponent(incId)}`);
           if (res.ok) {
             this.selectedIncidentDetail = await res.json();
             this.setDevObject(`Incident ${incId}`, this.selectedIncidentDetail);
@@ -3531,7 +3634,7 @@
               style: { width: "100%" },
               text: "Export report",
               onClick: () => {
-                window.open(`${API_BASE}/incidents/${encodeURIComponent(d.id)}/report?format=md`, "_blank");
+                window.open(this.appendTokenQuery(`${API_BASE}/incidents/${encodeURIComponent(d.id)}/report?format=md`), "_blank");
               }
             }),
             isLibraryScenario
@@ -3585,7 +3688,7 @@
         const refreshBtn = document.getElementById("refreshAgentsBtn");
         refreshBtn.disabled = true;
         try {
-          const res = await fetch(`${API_BASE}/agents`);
+          const res = await this.apiFetch(`${API_BASE}/agents`);
           if (!res.ok) throw new Error("Agent list unavailable");
           this.applyAgentsPayload(await res.json());
         } catch (e) {
@@ -4020,9 +4123,9 @@
           progText.textContent = "Step 1/2: Running Unprotected (protected=false&ml=false, 10–20s)...";
           let res1;
           if (mode === "library") {
-            res1 = await fetch(`${API_BASE}/run/${encodeURIComponent(scenId)}?protected=false&ml=false&agent=${encodeURIComponent(agentId)}`, { method: "POST" });
+            res1 = await this.apiFetch(`${API_BASE}/run/${encodeURIComponent(scenId)}?protected=false&ml=false&agent=${encodeURIComponent(agentId)}`, { method: "POST" });
           } else {
-            res1 = await fetch(`${API_BASE}/lab/run?protected=false&ml=false&agent=${encodeURIComponent(agentId)}`, {
+            res1 = await this.apiFetch(`${API_BASE}/lab/run?protected=false&ml=false&agent=${encodeURIComponent(agentId)}`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ ...bodyPayload, agent: agentId })
@@ -4037,9 +4140,9 @@
           progText.textContent = `Step 2/2: Running Protected (protected=true&ml=${this.labMlEnabled}, 10–20s)...`;
           let res2;
           if (mode === "library") {
-            res2 = await fetch(`${API_BASE}/run/${encodeURIComponent(scenId)}?protected=true&ml=${this.labMlEnabled}&agent=${encodeURIComponent(agentId)}`, { method: "POST" });
+            res2 = await this.apiFetch(`${API_BASE}/run/${encodeURIComponent(scenId)}?protected=true&ml=${this.labMlEnabled}&agent=${encodeURIComponent(agentId)}`, { method: "POST" });
           } else {
-            res2 = await fetch(`${API_BASE}/lab/run?protected=true&ml=${this.labMlEnabled}&agent=${encodeURIComponent(agentId)}`, {
+            res2 = await this.apiFetch(`${API_BASE}/lab/run?protected=true&ml=${this.labMlEnabled}&agent=${encodeURIComponent(agentId)}`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ ...bodyPayload, agent: agentId })
@@ -4078,7 +4181,9 @@
             );
           }
         } catch (e) {
-          if (e?.status === 409) {
+          if (e?.status === 401) {
+            progText.textContent = "Run unauthorized — enter API token in the header and click Connect.";
+          } else if (e?.status === 409) {
             progText.textContent = "Run unavailable — the selected agent is no longer available. Refresh agents and try again.";
           } else if (e?.status === 504) {
             progText.textContent = "Run timed out — LLM agents can take up to ~2 minutes per run. Try again after checking Ollama.";
