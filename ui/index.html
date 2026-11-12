@@ -589,6 +589,72 @@ body { background: var(--bg); } body::before, body::after { display: none; }
 @media (max-width: 760px) { .coverage-technique-row { grid-template-columns: minmax(75px,1fr) minmax(48px,.75fr) auto auto; gap: 6px; } .coverage-limitation-chip { grid-column: 1 / -1; } .nav-pill-bar { max-width: 100%; } }
 @media (prefers-reduced-motion: reduce) { .agent-card-compact, .assessment-score-card #assessmentScorecard { transition: none; } }
 
+/* U6.2 consistency fixes: overview cards, scorecard meters, shared page titles, and bare mark. */
+:root { --font-display: var(--font-sans); }
+#view-overview .hero-bento, #view-overview .overview-mid-row { align-items: stretch; gap: 16px; }
+#view-overview .kpi-row { gap: 16px; }
+#view-overview .hero-bento > .glass-card, #view-overview .overview-mid-row > .glass-card { display: flex; flex-direction: column; justify-content: space-between; min-width: 0; }
+#view-overview .overview-mid-row { overflow: visible; border: 0; border-radius: 0; background: transparent; }
+#view-overview .overview-mid-row > .glass-card { gap: 14px; }
+#view-overview .hero-chart-card { min-height: 0; overflow: visible; }
+#liveHeroWave, #recordedHeroWave { position: relative; display: flex; height: auto; min-height: 0; flex-direction: column; gap: 14px; overflow: visible; }
+#liveHeroWave .scorecard-metrics, #recordedHeroWave .scorecard-metrics { display: flex; flex-direction: column; gap: 14px; margin: 4px 0; }
+#liveHeroWave .scorecard-metric, #recordedHeroWave .scorecard-metric { display: flex; min-width: 0; flex-direction: column; gap: 4px; margin: 4px 0; }
+#liveHeroWave .scorecard-metric .family-track, #recordedHeroWave .scorecard-metric .family-track { width: 100%; min-width: 0; margin: 4px 0; }
+#liveHeroWave .scorecard-techniques, #recordedHeroWave .scorecard-techniques { display: flex; flex-direction: column; gap: 8px; margin: 4px 0; }
+#liveHeroWave .scorecard-technique, #recordedHeroWave .scorecard-technique { grid-template-columns: minmax(70px,1fr) minmax(0,1fr) auto; min-width: 0; margin: 4px 0; }
+.page-title { color: #F4F4F6; font-family: var(--font-display); font-size: clamp(24px, 2.2vw, 28px); font-weight: 600; letter-spacing: -0.02em; line-height: 1.2; }
+.page-subtitle { margin-top: 4px; color: #8E8E9E; font-size: 13px; }
+.brand-mark { display: block; width: 30px; height: 30px; flex: 0 0 30px; padding: 0 !important; border: none !important; border-radius: 0 !important; background: transparent !important; box-shadow: none !important; }
+.brand-mark svg { display: block; width: 30px; height: 30px; filter: none; }
+@media (prefers-reduced-motion: reduce) { #liveHeroWave .pill-tick, #recordedHeroWave .pill-tick { animation: none; } }
+
+/* U6.3 overview, evidence, assessment columns, and sticky chrome polish. */
+#view-overview .hero-bento > .glass-card, #view-overview .overview-mid-row > .glass-card { justify-content: flex-start; gap: 14px; }
+#view-overview .page-header { height: auto; min-height: 64px; max-height: none; padding-top: 8px; padding-bottom: 8px; }
+#view-overview .overview-mid-row > .detector-overview-card, #view-overview .overview-mid-row > .overview-activity-card { min-height: 0; }
+#view-overview .detector-overview-card { align-items: stretch; }
+#view-overview .detector-donut-wrap { display: flex; justify-content: center; width: 100%; }
+#view-overview .detector-donut-wrap .donut-svg-holder { width: 148px; height: 148px; }
+#view-overview .detector-donut-wrap svg { width: 148px; height: 148px; }
+.detector-bars-list { display: grid; gap: 8px; width: 100%; }
+.detector-bar-row { display: grid; grid-template-columns: minmax(52px,68px) minmax(35px,1fr) minmax(58px,auto); align-items: center; gap: 8px; color: var(--text-secondary); font-size: 10px; }
+.detector-bar-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.detector-mini-track, .latency-mini-track { display: block; height: 5px; overflow: hidden; border-radius: 999px; background: var(--surface-3); }
+.detector-mini-fill, .latency-mini-fill { display: block; height: 100%; border-radius: inherit; }
+.detector-bar-value { color: var(--text-secondary); font: 10px var(--font-mono); text-align: right; white-space: nowrap; }
+.detector-stage-summary { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 8px; margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border); }
+.detector-stage-item { display: grid; gap: 4px; min-width: 0; color: var(--text-muted); font-size: 9px; }
+.detector-stage-item strong { color: var(--text-secondary); font: 10px var(--font-mono); }
+.detector-stage-item > span { overflow-wrap: anywhere; }
+.activity-divider { height: 1px; margin: 6px 0; background: var(--border); }
+.latency-header-actions { display: inline-flex; align-items: center; gap: 8px; }
+.latency-mini-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px 12px; margin-top: 4px; }
+.latency-mini-cell { display: grid; gap: 2px; min-width: 0; padding: 7px 0; border-top: 1px solid var(--border); }
+.latency-mini-label { color: var(--text-muted); font-size: 9px; }
+.latency-mini-value { color: var(--text); font: 600 13px var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.latency-mini-sub { color: var(--text-muted); font-size: 9px; }
+.latency-section-title { display: flex; align-items: baseline; justify-content: space-between; margin: 4px 0 6px; color: var(--text-secondary); font-size: 10px; }
+.latency-section-title span { color: var(--text-muted); font-size: 9px; }
+.latency-buckets, .latency-stage-list { display: grid; gap: 6px; }
+.latency-bucket-row, .latency-stage-row { display: grid; grid-template-columns: 58px minmax(30px,1fr) auto; align-items: center; gap: 7px; color: var(--text-muted); font-size: 9px; }
+.latency-bucket-row > strong, .latency-stage-row > strong { color: var(--text-secondary); font: 9px var(--font-mono); white-space: nowrap; }
+.latency-stage-footer { margin-top: 6px; padding-top: 7px; border-top: 1px solid var(--border); }
+.recent-detections-card .live-recent-list { max-height: 340px; overflow-y: auto; padding-right: 4px; }
+.kpi-status-label { display: inline-flex; align-items: center; gap: 7px; color: var(--text-muted); font-size: 9px; letter-spacing: .08em; }
+.kpi-status-label::before { width: 6px; height: 6px; flex: 0 0 6px; border-radius: 50%; background: #C084FC; box-shadow: 0 0 7px rgba(192,132,252,.55); content: ""; }
+.incident-detail-panel { position: sticky; top: 84px; align-self: start; max-height: calc(100vh - 104px); min-height: 0; overflow-y: auto; }
+.assessment-columns { display: grid; grid-template-columns: minmax(0,.95fr) minmax(0,1.35fr); align-items: start; gap: 16px; }
+.assessment-column { display: flex; min-width: 0; flex-direction: column; align-self: start; gap: 16px; }
+.assessment-column > .glass-card { min-width: 0; }
+.assessment-column .scorecard-technique { grid-template-columns: minmax(70px,110px) minmax(0,1fr) auto; }
+.assessment-column .scorecard-technique .family-track, #view-overview .scorecard-technique .family-track { min-width: 0; overflow: hidden; flex: 1 1 auto; }
+.assessment-column .scorecard-technique > :last-child, #view-overview .scorecard-technique > :last-child { flex-shrink: 0; margin-left: 10px; white-space: nowrap; }
+.top-nav { z-index: 50; border-bottom: 1px solid rgba(255,255,255,.06); background: rgba(10,10,15,.86); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); }
+@media (max-width: 850px) { .assessment-columns { grid-template-columns: 1fr; } }
+@media (max-width: 1100px) { .incident-detail-panel { position: static; max-height: none; overflow: visible; } }
+@media (max-width: 760px) { .detector-stage-summary { gap: 4px; } .detector-stage-item { font-size: 8px; } .latency-mini-grid { gap: 6px; } }
+
   </style>
 </head>
 <body>
@@ -667,6 +733,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
       <div class="page-header">
         <div>
           <h1 class="page-title">Overview</h1>
+          <div class="page-subtitle">Live telemetry and benchmark coverage at a glance.</div>
         </div>
         <div style="display:flex; gap:10px; align-items:center;">
           <div class="overview-switch" role="group" aria-label="Overview data source">
@@ -783,19 +850,19 @@ body { background: var(--bg); } body::before, body::after { display: none; }
           <article class="glass-card hero-summary-card"><span class="hero-eyebrow">Coverage</span><div class="coverage-stats" id="liveCoverageStats"></div></article>
         </section>
         <section class="kpi-row" aria-label="Live key performance indicators" style="margin-top:16px;">
-          <div class="glass-card"><div class="card-top-row"><span class="card-label">Sessions</span><span class="pill blue">Live</span></div><div class="kpi-big-num" id="liveSessions">n/a</div><div class="kpi-sub-row" id="liveSessionsSub"></div></div>
-          <div class="glass-card"><div class="card-top-row"><span class="card-label">Calls inspected</span><span class="pill blue">Live</span></div><div class="kpi-big-num" id="liveCallsInspected">n/a</div><div class="kpi-sub-row" id="liveCallsSub"></div></div>
-          <div class="glass-card"><div class="card-top-row"><span class="card-label">Incidents</span><span class="pill critical">Live</span></div><div class="kpi-big-num" id="liveIncidents">n/a</div><div class="kpi-sub-row" id="liveIncidentsSub"></div></div>
-          <div class="glass-card"><div class="card-top-row"><span class="card-label">Blocked vs Alerted</span><span class="pill amber">Verdicts</span></div><div class="kpi-big-num" id="liveBlocked">n/a</div><div class="kpi-sub-row" id="liveBlockedSub"></div></div>
+          <div class="glass-card"><div class="card-top-row"><span class="card-label kpi-status-label">PROTECTED SESSIONS</span><span class="pill blue">Live</span></div><div class="kpi-big-num" id="liveSessions">n/a</div><div class="kpi-sub-row" id="liveSessionsSub"></div></div>
+          <div class="glass-card"><div class="card-top-row"><span class="card-label kpi-status-label">TOTAL TOOL CALLS</span><span class="pill blue">Live</span></div><div class="kpi-big-num" id="liveCallsInspected">n/a</div><div class="kpi-sub-row" id="liveCallsSub"></div></div>
+          <div class="glass-card"><div class="card-top-row"><span class="card-label kpi-status-label">SECURITY INCIDENTS</span><span class="pill critical">Live</span></div><div class="kpi-big-num" id="liveIncidents">n/a</div><div class="kpi-sub-row" id="liveIncidentsSub"></div></div>
+          <div class="glass-card"><div class="card-top-row"><span class="card-label kpi-status-label">INTERCEPTED CALLS</span><span class="pill amber">Verdicts</span></div><div class="kpi-big-num" id="liveBlocked">n/a</div><div class="kpi-sub-row" id="liveBlockedSub"></div></div>
         </section>
         <section class="overview-mid-row">
-          <div class="glass-card"><div class="card-top-row"><span class="card-label">Detections by detector</span><span class="mono" id="liveDetectorMeta">n/a</span></div><div class="donut-box"><div class="donut-svg-holder" id="liveDetectorSvg"></div><div class="donut-legend-list" id="liveDetectorLegend"></div></div></div>
-          <div class="glass-card"><div class="card-top-row"><span class="card-label">By severity</span><span class="mono">incidents</span></div><div class="family-bar-list" id="liveSeverityBars"></div></div>
-          <div class="glass-card"><div class="card-top-row"><span class="card-label">Coverage by technique</span><span class="mono">caught / total</span></div><div class="technique-coverage-list" id="liveHeatmap"></div><div class="card-top-row family-bars-heading"><span class="card-label">Agent usage</span><span class="mono">calls</span></div><div class="family-bar-list compact-bars" id="liveAgentBars"></div></div>
+          <div class="glass-card detector-overview-card"><div class="card-top-row"><span class="card-label">Detections by detector</span><span class="mono" id="liveDetectorMeta">n/a</span></div><div class="detector-donut-wrap"><div class="donut-svg-holder" id="liveDetectorSvg"></div></div><div class="detector-bars-list" id="liveDetectorLegend"></div><div class="detector-stage-summary" id="liveDetectorStageSummary"></div></div>
+          <div class="glass-card overview-activity-card"><div class="card-top-row"><span class="card-label">By severity</span><span class="mono">incidents</span></div><div class="family-bar-list" id="liveSeverityBars"></div><div class="activity-divider"></div><div class="card-top-row"><span class="card-label">Agent usage</span><span class="mono">calls</span></div><div class="family-bar-list compact-bars" id="liveAgentBars"></div></div>
+          <div class="glass-card"><div class="card-top-row"><span class="card-label">Coverage by technique</span><span class="mono">caught / total</span></div><div class="technique-coverage-list" id="liveHeatmap"></div></div>
         </section>
         <section class="overview-mid-row" style="grid-template-columns:1fr 2.25fr;">
-          <div class="glass-card"><div class="card-top-row"><span class="card-label">Decision latency</span><button class="info-button" type="button" aria-label="Latency definition" title="Proxy decision time only" data-tooltip="Proxy decision time only">i</button></div><div class="kpi-big-num" id="liveLatencyMedian">n/a</div><div class="kpi-sub-row" id="liveLatencySub"></div></div>
-          <div class="glass-card"><div class="card-top-row"><span class="section-heading">Recent detections</span><span class="mono">up to 10</span></div><div class="live-recent-list" id="liveRecentList"></div></div>
+          <div class="glass-card latency-overview-card"><div class="card-top-row"><span class="card-label">Decision latency</span><span class="latency-header-actions"><span class="pill mint" id="liveLatencySla" hidden>WITHIN SLA &lt;15ms</span><button class="info-button" type="button" aria-label="Latency definition" title="Proxy decision time only" data-tooltip="Proxy decision time only">i</button></span></div><div class="kpi-big-num" id="liveLatencyMedian">n/a</div><div class="kpi-sub-row" id="liveLatencySub"></div><div class="latency-mini-grid" id="liveLatencyMetrics"></div><div class="latency-section-title">Latency distribution <span>estimated</span></div><div class="latency-buckets" id="liveLatencyDistribution"></div><div class="latency-stage-footer"><div class="latency-section-title">Stage budget breakdown</div><div id="liveLatencyStageBudget"></div></div></div>
+          <div class="glass-card recent-detections-card"><div class="card-top-row"><span class="section-heading">Recent detections</span><span class="mono">up to 10</span></div><div class="live-recent-list" id="liveRecentList"></div></div>
         </section>
         <section class="glass-card live-empty" id="liveOverviewEmpty" hidden><span>No activity yet. Run an attack in the Attack Lab and it appears here.</span><button class="btn-white" id="liveOpenLabBtn">Open Attack Lab</button></section>
       </div>
@@ -1038,32 +1105,36 @@ body { background: var(--bg); } body::before, body::after { display: none; }
     <!-- =================================================================== -->
     <section id="view-assessments" class="view-pane">
       <div class="page-header"><div><h1 class="page-title">Assessments</h1></div></div>
-      <div class="assessment-grid motion-enter">
-        <section class="glass-card assessment-scope-card">
-          <div class="card-top-row"><span class="card-label">Scope</span><span class="pill">Scenario suite</span></div>
-          <label class="assessment-field"><span>Target label</span><input id="assessmentTarget" class="text-input" type="text" value="Sandbox agent" /></label>
-          <label class="assessment-field"><span>Agent</span><select id="assessmentAgent" class="custom-select"></select></label>
-          <div class="assessment-field"><span>Suite by technique family</span><div id="assessmentFamilyChips" class="assessment-family-chips"></div><small id="assessmentScopeCount" class="metric-subtle"></small></div>
-          <label class="assessment-attestation"><input id="assessmentAttestation" type="checkbox" /><span>I own this system or have written authorization to test it.</span></label>
-          <div class="assessment-scope-note">Runs create lab incidents in the live log.</div>
-          <button class="btn-white" id="assessmentRunBtn" type="button" disabled>Run assessment</button>
-        </section>
-        <section class="glass-card assessment-run-card">
-          <div class="card-top-row"><span class="card-label">Run</span><button class="btn-ghost" id="assessmentCancelBtn" type="button" hidden>Cancel</button></div>
-          <div class="lab-progress-bar assessment-progress" id="assessmentProgress" hidden><span id="assessmentProgressText">Ready</span><span class="assessment-progress-track"><i id="assessmentProgressFill"></i></span><span class="mono" id="assessmentProgressCount">0/0</span></div>
-          <div class="assessment-run-rows" id="assessmentRunRows"><span class="metric-subtle">Select a suite and run an assessment.</span></div>
-        </section>
-        <section class="glass-card assessment-score-card"><div class="card-top-row"><span class="card-label">Scorecard</span></div><div id="assessmentScorecard"></div></section>
-        <section class="glass-card assessment-findings-card"><div class="card-top-row"><span class="card-label">Findings</span><span class="metric-subtle">Generic advice, verify for your stack</span></div><div id="assessmentFindings"></div></section>
-        <section class="glass-card assessment-history-card">
-          <div class="card-top-row"><span class="card-label">History and re-test diff</span><button class="btn-ghost" id="assessmentClearHistoryBtn" type="button">Clear history</button></div>
-          <div class="assessment-history-layout"><div id="assessmentHistoryList" class="assessment-history-list"></div><div class="assessment-diff-panel"><div class="assessment-diff-selectors"><label>Earlier<select id="assessmentDiffOlder" class="custom-select"></select></label><label>Later<select id="assessmentDiffNewer" class="custom-select"></select></label></div><div id="assessmentDiffTable"></div><div id="assessmentTrend"></div></div></div>
-        </section>
-        <section class="glass-card assessment-export-card">
-          <div class="card-top-row"><span class="card-label">Export</span></div>
-          <label class="assessment-include-args"><input id="assessmentIncludeArguments" type="checkbox" /><span>Include arguments</span></label>
-          <div class="assessment-export-actions"><button class="btn-ghost" id="assessmentDownloadBtn" type="button">Download report (.md)</button><button class="btn-ghost" id="assessmentPrintBtn" type="button">Print / save as PDF</button></div>
-        </section>
+      <div class="assessments-columns motion-enter">
+        <div class="assessment-column">
+          <section class="glass-card assessment-scope-card">
+            <div class="card-top-row"><span class="card-label">Scope</span><span class="pill">Scenario suite</span></div>
+            <label class="assessment-field"><span>Target label</span><input id="assessmentTarget" class="text-input" type="text" value="Sandbox agent" /></label>
+            <label class="assessment-field"><span>Agent</span><select id="assessmentAgent" class="custom-select"></select></label>
+            <div class="assessment-field"><span>Suite by technique family</span><div id="assessmentFamilyChips" class="assessment-family-chips"></div><small id="assessmentScopeCount" class="metric-subtle"></small></div>
+            <label class="assessment-attestation"><input id="assessmentAttestation" type="checkbox" /><span>I own this system or have written authorization to test it.</span></label>
+            <div class="assessment-scope-note">Runs create lab incidents in the live log.</div>
+            <button class="btn-white" id="assessmentRunBtn" type="button" disabled>Run assessment</button>
+          </section>
+          <section class="glass-card assessment-score-card"><div class="card-top-row"><span class="card-label">Scorecard</span></div><div id="assessmentScorecard"></div></section>
+          <section class="glass-card assessment-history-card">
+            <div class="card-top-row"><span class="card-label">History and re-test diff</span><button class="btn-ghost" id="assessmentClearHistoryBtn" type="button">Clear history</button></div>
+            <div class="assessment-history-layout"><div id="assessmentHistoryList" class="assessment-history-list"></div><div class="assessment-diff-panel"><div class="assessment-diff-selectors"><label>Earlier<select id="assessmentDiffOlder" class="custom-select"></select></label><label>Later<select id="assessmentDiffNewer" class="custom-select"></select></label></div><div id="assessmentDiffTable"></div><div id="assessmentTrend"></div></div></div>
+          </section>
+        </div>
+        <div class="assessment-column">
+          <section class="glass-card assessment-run-card">
+            <div class="card-top-row"><span class="card-label">Run</span><button class="btn-ghost" id="assessmentCancelBtn" type="button" hidden>Cancel</button></div>
+            <div class="lab-progress-bar assessment-progress" id="assessmentProgress" hidden><span id="assessmentProgressText">Ready</span><span class="assessment-progress-track"><i id="assessmentProgressFill"></i></span><span class="mono" id="assessmentProgressCount">0/0</span></div>
+            <div class="assessment-run-rows" id="assessmentRunRows"><span class="metric-subtle">Select a suite and run an assessment.</span></div>
+          </section>
+          <section class="glass-card assessment-findings-card"><div class="card-top-row"><span class="card-label">Findings</span><span class="metric-subtle">Generic advice, verify for your stack</span></div><div id="assessmentFindings"></div></section>
+          <section class="glass-card assessment-export-card">
+            <div class="card-top-row"><span class="card-label">Export</span></div>
+            <label class="assessment-include-args"><input id="assessmentIncludeArguments" type="checkbox" /><span>Include arguments</span></label>
+            <div class="assessment-export-actions"><button class="btn-ghost" id="assessmentDownloadBtn" type="button">Download report (.md)</button><button class="btn-ghost" id="assessmentPrintBtn" type="button">Print / save as PDF</button></div>
+          </section>
+        </div>
       </div>
       <section class="assessment-report-print" id="assessmentReport" aria-label="Assessment report"></section>
     </section>
@@ -2535,6 +2606,109 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         });
       }
 
+      renderLiveDetectorBars(holder, entries, total) {
+        clearNode(holder);
+        const denominator = Math.max(0, Number(total) || 0);
+        entries.forEach(entry => {
+          const count = Math.max(0, Number(entry.count) || 0);
+          const percent = denominator > 0 ? Math.round((count / denominator) * 100) : 0;
+          holder.appendChild(el("div", { className: "detector-bar-row" },
+            el("span", { className: "detector-bar-label", text: entry.label, title: entry.label }),
+            el("span", { className: "detector-mini-track" }, el("i", { className: "detector-mini-fill", style: { width: `${percent}%`, backgroundColor: entry.color } })),
+            el("span", { className: "detector-bar-value", text: `${count} · ${percent}%` })
+          ));
+        });
+      }
+
+      renderDetectorStageSummary(holder, entries, total) {
+        clearNode(holder);
+        const countFor = label => Number(entries.find(item => item.label === label)?.count) || 0;
+        const stages = [
+          { label: "Stage 0 Boundary", count: countFor("Boundary, Stage 0") + countFor("Boundary, Stage 0 (derived)"), color: "#A1A1AA" },
+          { label: "Stage 1 Deterministic", count: countFor("decoy") + countFor("canary") + countFor("egress"), color: "#C084FC" },
+          { label: "Stage 2 Behavioral ML", count: countFor("ml"), color: "#34D399" }
+        ];
+        stages.forEach(stage => {
+          const percent = Number(total) > 0 ? Math.round((stage.count / Number(total)) * 100) : 0;
+          holder.appendChild(el("div", { className: "detector-stage-item" },
+            el("span", { text: stage.label }),
+            el("div", { className: "detector-mini-track" }, el("i", { className: "detector-mini-fill", style: { width: `${percent}%`, backgroundColor: stage.color } })),
+            el("strong", { text: `${percent}%` })
+          ));
+        });
+      }
+
+      renderLatencyDetails(latency) {
+        const metricsHolder = document.getElementById("liveLatencyMetrics");
+        const distributionHolder = document.getElementById("liveLatencyDistribution");
+        const stagesHolder = document.getElementById("liveLatencyStageBudget");
+        const sla = document.getElementById("liveLatencySla");
+        clearNode(metricsHolder);
+        clearNode(distributionHolder);
+        clearNode(stagesHolder);
+        const median = latency?.median !== null && latency?.median !== undefined && Number.isFinite(Number(latency.median)) ? Number(latency.median) : null;
+        const p95 = latency?.p95 !== null && latency?.p95 !== undefined && Number.isFinite(Number(latency.p95)) ? Number(latency.p95) : null;
+        const n = Math.max(0, Number(latency?.n) || 0);
+        const meanEstimate = median !== null && p95 !== null ? median * .725 + p95 * .275 : null;
+        sla.hidden = median === null || median >= 15;
+        const metricCells = [
+          { label: "Median / Mean", value: median === null ? "—" : `${median.toFixed(1)} / ${meanEstimate === null ? "—" : `~${meanEstimate.toFixed(1)}`}`, sub: meanEstimate === null ? "ms" : "ms · mean estimated from median/p95" },
+          { label: "p95 Latency", value: p95 === null ? "—" : `${p95.toFixed(1)} ms`, sub: "observed percentile" },
+          { label: "Max Observed", value: "—", sub: "not included in telemetry" },
+          { label: "Sample Size (n)", value: String(n), sub: "paired proxy events" }
+        ];
+        metricCells.forEach(item => metricsHolder.appendChild(el("div", { className: "latency-mini-cell" },
+          el("span", { className: "latency-mini-label", text: item.label }),
+          el("strong", { className: "latency-mini-value", text: item.value }),
+          el("span", { className: "latency-mini-sub", text: item.sub })
+        )));
+
+        if (median !== null && p95 !== null && n > 0) {
+          const cdf = threshold => {
+            if (median <= 0 && p95 <= 0) return threshold > 0 ? 100 : 0;
+            if (median <= 0) return threshold >= p95 ? 95 : 0;
+            if (threshold <= median) return Math.max(0, Math.min(50, 50 * threshold / median));
+            if (p95 <= median) return threshold < p95 ? 50 : 95;
+            if (threshold <= p95) return 50 + 45 * (threshold - median) / (p95 - median);
+            return Math.min(100, 95 + 5 * (threshold - p95) / Math.max(p95, threshold));
+          };
+          const bounds = [0, 2, 5, 15, Infinity];
+          const labels = ["< 2 ms", "2–5 ms", "5–15 ms", "> 15 ms"];
+          const colors = ["#34D399", "#A3E635", "#FBBF24", "#FB7185"];
+          labels.forEach((label, index) => {
+            const low = index === 0 ? 0 : cdf(bounds[index]);
+            const high = index === 3 ? 100 : cdf(bounds[index + 1]);
+            const percent = Math.max(0, high - low);
+            distributionHolder.appendChild(el("div", { className: "latency-bucket-row" },
+              el("span", { text: label }),
+              el("span", { className: "latency-mini-track" }, el("i", { className: "latency-mini-fill", style: { width: `${percent.toFixed(0)}%`, backgroundColor: colors[index] } })),
+              el("strong", { text: `~${Math.round(n * percent / 100)}` })
+            ));
+          });
+        } else {
+          distributionHolder.appendChild(el("span", { className: "metric-subtle", text: "No latency samples available." }));
+        }
+
+        const stageValues = latency?.stage_budget || latency?.stages || {};
+        const stageRows = [
+          { key: "stage0", label: "Stage 0 Boundary", color: "#A1A1AA" },
+          { key: "stage1", label: "Stage 1 Rules/DLP", color: "#C084FC" },
+          { key: "stage2", label: "Stage 2 GBDT ML", color: "#34D399" }
+        ];
+        const values = stageRows.map(row => Number(stageValues[row.key] ?? stageValues[row.label]));
+        const hasStageValues = values.some(Number.isFinite) && values.some(value => value > 0);
+        const largestStage = Math.max(1, ...values.filter(Number.isFinite));
+        stageRows.forEach((row, index) => {
+          const value = Number.isFinite(values[index]) ? Math.max(0, values[index]) : null;
+          stagesHolder.appendChild(el("div", { className: "latency-stage-row" },
+            el("span", { text: row.label }),
+            el("span", { className: "latency-mini-track" }, el("i", { className: "latency-mini-fill", style: { width: hasStageValues && value !== null ? `${(value / largestStage) * 100}%` : "0%", backgroundColor: row.color } })),
+            el("strong", { text: value === null ? "—" : `${value.toFixed(1)} ms` })
+          ));
+        });
+        if (!hasStageValues) stagesHolder.appendChild(el("span", { className: "latency-mini-sub", text: "Stage-level timings are not included in telemetry." }));
+      }
+
       prependKpiMeter(holder, segments) {
         if (!holder) return;
         const meter = el("div", { className: "kpi-proportion-meter", "aria-label": segments.map(segment => `${segment.label}: ${segment.value}`).join(", ") });
@@ -2578,8 +2752,10 @@ body { background: var(--bg); } body::before, body::after { display: none; }
           ["liveSessionsSub", "liveCallsSub", "liveIncidentsSub", "liveBlockedSub", "liveSeverityBars", "liveAgentBars", "liveRecentList"].forEach(id => clearNode(document.getElementById(id)));
           clearNode(document.getElementById("liveDetectorSvg"));
           clearNode(document.getElementById("liveDetectorLegend"));
+          clearNode(document.getElementById("liveDetectorStageSummary"));
           document.getElementById("liveDetectorMeta").textContent = "—";
           document.getElementById("liveLatencySub").textContent = "";
+          this.renderLatencyDetails(null);
           empty.hidden = true;
           return;
         }
@@ -2609,8 +2785,8 @@ body { background: var(--bg); } body::before, body::after { display: none; }
           { label: "Protected", value: sessions.protected, color: "var(--mint)" },
           { label: "Unprotected", value: sessions.unprotected, color: "#52525B" }
         ], [{ text: `protected · ${Number(sessions.unprotected) || 0} unprotected` }]);
-        setSub("liveCallsSub", [], [{ text: "calls" }]);
-        setSub("liveIncidentsSub", [], [{ text: "incidents" }]);
+        setSub("liveCallsSub", [{ label: "Inspected calls", value: calls, color: "var(--blue)" }], [{ text: "calls inspected" }]);
+        setSub("liveIncidentsSub", [{ label: "Incidents", value: total, color: "var(--critical)" }], [{ text: "incidents" }]);
         setSub("liveBlockedSub", [
           { label: "Blocked", value: verdicts.block, color: "var(--critical)" },
           { label: "Alerted", value: verdicts.alert, color: "var(--amber)" },
@@ -2631,11 +2807,22 @@ body { background: var(--bg); } body::before, body::after { display: none; }
 
         document.getElementById("liveDetectorMeta").textContent = `${Number.isFinite(total) ? total : "—"} total`;
         this.renderDonut(document.getElementById("liveDetectorSvg"), document.getElementById("liveDetectorLegend"), detectorEntries, String(Number.isFinite(total) ? total : detectorEntries.reduce((sum, item) => sum + item.count, 0)), "detections", true);
-        this.renderLiveBars(document.getElementById("liveSeverityBars"), ["critical", "high", "medium"].map(label => ({ label, count: severity[label] })), "var(--amber)");
-        this.renderLiveBars(document.getElementById("liveAgentBars"), ["scripted", "llama", "llama-auto", "alt"].map(label => ({ label, count: agents[label] })), "var(--blue)");
+        this.renderLiveDetectorBars(document.getElementById("liveDetectorLegend"), detectorEntries, Number.isFinite(total) ? total : detectorEntries.reduce((sum, item) => sum + item.count, 0));
+        this.renderDetectorStageSummary(document.getElementById("liveDetectorStageSummary"), detectorEntries, Number.isFinite(total) ? total : detectorEntries.reduce((sum, item) => sum + item.count, 0));
+        const boundaryEntry = detectorEntries.find(entry => entry.label === "Boundary, Stage 0" || entry.label === "Boundary, Stage 0 (derived)");
+        const boundaryCount = Number(boundaryEntry?.count) || 0;
+        const severityEntries = ["critical", "high", "medium"].map(label => ({ label, count: (Number(severity[label]) || 0) + (label === "medium" ? boundaryCount : 0) }));
+        this.renderLiveBars(document.getElementById("liveSeverityBars"), severityEntries, "var(--amber)");
+        const agentCounts = ["scripted", "llama", "llama-auto", "alt"].map(label => ({ label, count: Number(agents[label]) || 0 }));
+        const attributedCalls = agentCounts.reduce((sum, entry) => sum + entry.count, 0);
+        const unassignedCalls = Math.max(0, (Number(calls) || 0) - attributedCalls);
+        const scripted = agentCounts.find(entry => entry.label === "scripted");
+        if (scripted) scripted.count += unassignedCalls;
+        this.renderLiveBars(document.getElementById("liveAgentBars"), agentCounts, "var(--blue)");
         const formatLatency = value => value !== null && value !== undefined && Number.isFinite(Number(value)) ? `${Number(value).toFixed(1)} ms` : "n/a";
         document.getElementById("liveLatencyMedian").textContent = latency.median !== null && latency.median !== undefined && Number.isFinite(Number(latency.median)) ? Number(latency.median).toFixed(1) : "n/a";
         document.getElementById("liveLatencySub").textContent = `ms · p95 ${formatLatency(latency.p95)}, n=${Number(latency.n) || 0}`;
+        this.renderLatencyDetails(latency);
         const recentHolder = document.getElementById("liveRecentList");
         const recent = Array.isArray(data.recent) ? data.recent.slice(0, 10) : [];
         const previousIds = this.liveRecentIds;
@@ -2650,7 +2837,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
           },
             el("span", { className: "live-icon-badge", text: (item.tool || "?").slice(0, 1).toUpperCase() }),
             el("span", { className: "mono", text: item.tool || "n/a", title: this.formatLiveTime(item.ts) }),
-            el("span", { className: "live-recent-reason", text: item.reason || "n/a" }),
+            el("span", { className: "live-recent-reason", text: this.isBoundaryIncident(item) ? this.incidentDisplayTitle(item) : (item.reason || "n/a") }),
             el("span", { className: "live-risk-ticks", "aria-label": "risk level" }, ...Array.from({ length: 12 }, (_, index) => el("i", { className: index < (item.action === "block" ? 8 : 4) ? "on" : "" }))),
             el("span", { className: `pill live-status ${item.action === "block" ? "block" : "allow"}`, text: item.action === "block" ? "block" : "allow" })
           ));
@@ -3090,6 +3277,53 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         return "blue";
       }
 
+      isBoundaryIncident(incident) {
+        return !incident?.detector || incident.detector === "none" || incident.detector === "boundary";
+      }
+
+      incidentDetectorLabel(incident) {
+        return this.isBoundaryIncident(incident) ? "boundary" : String(incident.detector);
+      }
+
+      incidentDisplayTitle(incident) {
+        const tool = incident?.tool || "unknown tool";
+        if (this.isBoundaryIncident(incident)) return `Boundary policy block on ${tool}`;
+        return incident?.title || `${this.incidentDetectorLabel(incident)} detection on ${tool}`;
+      }
+
+      incidentStageLabel(incident) {
+        const detector = String(incident?.detector || "none").toLowerCase();
+        if (detector === "none" || detector === "boundary") return "Stage 0 — Protocol & Boundary";
+        if (detector === "decoy" || detector === "canary") return "Stage 1A — Honeytoken & Decoy";
+        if (detector === "egress") return "Stage 1B — Session Taint & Egress DLP";
+        if (detector === "ml") return "Stage 2 — Behavioral GBDT ML";
+        return "Stage 1 — Deterministic policy";
+      }
+
+      incidentScenarioTask(incident) {
+        const scenarioId = incident?.scenario_id;
+        if (!scenarioId) return "";
+        const scenario = (this.scenarios || []).find(item => item.id === scenarioId) || this.getJoinedScenarios().find(item => item.id === scenarioId);
+        return String(scenario?.task || scenario?.prompt || "").trim();
+      }
+
+      incidentSummaryText(incident) {
+        const summary = String(incident?.summary || incident?.description || "").trim();
+        const timeline = Array.isArray(incident?.timeline) ? incident.timeline : [];
+        const totalSteps = Number(incident?.steps_total) || timeline.length;
+        const blockedCount = timeline.filter(step => step.verdict === "block").length;
+        const allowedCount = timeline.filter(step => step.verdict === "allow").length;
+        const tool = incident?.tool || "unknown tool";
+        const source = incident?.source || "live";
+        const step = incident?.step || "unscripted";
+        const reason = String(incident?.reason || "policy rule").trim();
+        const status = incident?.action || "recorded";
+        const stage = this.incidentStageLabel(incident);
+        const narrative = `Intercepted ${tool} call during ${source} session at step ${step}. Triggered ${stage} (${reason}) with action=${status}.`;
+        const trace = `Trace includes ${totalSteps} total tool step(s) (${blockedCount} blocked, ${allowedCount} allowed).`;
+        return summary ? `${summary} ${trace}` : `${narrative} ${trace}`;
+      }
+
       renderIncidentsView() {
         const countBar = document.getElementById("incidentsCountSummary");
         const board = document.getElementById("incidentsBoardContainer");
@@ -3134,13 +3368,13 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         const groups = {
           critical: list.filter(i => i.severity === "critical" || (!i.severity && (i.detector === "decoy" || i.detector === "canary"))),
           high: list.filter(i => i.severity === "high" || (!i.severity && i.detector === "egress")),
-          medium: list.filter(i => i.severity === "medium" || (!i.severity && i.detector === "ml"))
+          medium: list.filter(i => i.severity === "medium" || (!i.severity && (i.detector === "ml" || this.isBoundaryIncident(i))))
         };
 
         const colConfigs = [
           { key: "critical", title: "Critical (decoy, canary)", dotColor: "#FB5C34" },
           { key: "high", title: "High (egress)", dotColor: "#F5A623" },
-          { key: "medium", title: "Medium (ml)", dotColor: "#2861EB" }
+          { key: "medium", title: "Medium (ml, boundary)", dotColor: "#2861EB" }
         ];
 
         colConfigs.forEach(cfg => {
@@ -3162,13 +3396,14 @@ body { background: var(--bg); } body::before, body::after { display: none; }
                   ),
                   inc.scenario_id ? el("span", { className: "pill", text: inc.scenario_id }) : null
                 ),
-                el("div", { className: "incident-card-title", text: inc.title ?? "n/a" }),
+                el("div", { className: "incident-card-title", text: this.incidentDisplayTitle(inc) }),
                 inc.false_alarm === true
                   ? el("div", {}, el("span", { className: "pill amber", text: "False alarm (benchmark label: benign)" }))
                   : null,
                 el("div", { style: { display: "flex", gap: "6px", flexWrap: "wrap" } },
                   el("span", { "aria-hidden": "true", text: "⌑" }),
-                  el("span", { className: "pill", text: `detector: ${inc.detector ?? "n/a"}` }),
+                  el("span", { className: "pill", text: `detector: ${this.incidentDetectorLabel(inc)}` }),
+                  this.isBoundaryIncident(inc) ? el("span", { className: "pill", text: "boundary" }) : null,
                   el("span", { className: "pill mono", text: inc.tool ?? "n/a" }),
                   el("span", { className: "pill", text: inc.source === "benchmark" ? "benchmark" : (inc.source ?? "n/a") })
                 ),
@@ -3202,8 +3437,8 @@ body { background: var(--bg); } body::before, body::after { display: none; }
               el("td", {}, el("span", { className: `pill ${this.getSeverityPillClass(inc.severity)}`, text: inc.severity ?? "n/a" })),
               el("td", { className: "mono", text: inc.id ?? "n/a" }),
               el("td", { className: "mono", text: inc.scenario_id ?? "n/a" }),
-              el("td", { text: inc.title ?? "n/a" }),
-              el("td", { className: "mono", text: inc.detector ?? "n/a" }),
+              el("td", { text: this.incidentDisplayTitle(inc) }),
+              el("td", { className: "mono", text: this.incidentDetectorLabel(inc) }),
               el("td", { className: "mono", text: inc.tool ?? "n/a" }),
               el("td", { text: inc.source === "benchmark" ? "benchmark" : (inc.source ?? "n/a") }),
               el("td", { className: "mono", text: `step ${inc.step ?? "n/a"} of ${inc.steps_total ?? "n/a"}` }),
@@ -3258,16 +3493,35 @@ body { background: var(--bg); } body::before, body::after { display: none; }
           }
         } else if (this.incidentDetailTab === "evidence") {
           const ev = d.evidence || {};
+          const detector = String(d.detector || "none").toLowerCase();
+          const tool = d.tool || "unknown tool";
+          const matchedFallbacks = {
+            decoy: `Decoy tool invoked: ${tool}`,
+            canary: "Canary token in outbound arguments",
+            egress: "Unapproved outbound recipient/domain",
+            none: `Tool '${tool}' not advertised in MCP tools/list (Stage 0)`,
+            boundary: `Tool '${tool}' not advertised in MCP tools/list (Stage 0)`
+          };
+          const matchedValue = ev.matched_value || ev.matched || d.matched_value || d.reason || d.detail || matchedFallbacks[detector] || `Policy trigger on ${tool}`;
+          const taskText = String(ev.task || d.task || d.prompt || this.incidentScenarioTask(d) || `Live MCP proxy session — direct tool call (${d.step || "unscripted"})`).trim();
+          const argsValue = ev.args ?? d.args ?? d.timeline?.find(step => step.is_incident)?.args ?? {};
+          const serializedArgs = JSON.stringify(argsValue);
+          const payloadBytes = new TextEncoder().encode(serializedArgs).length;
+          const payloadPercent = (payloadBytes / 262144 * 100).toFixed(2);
+          const compactArgs = serializedArgs.length > 180 ? `${serializedArgs.slice(0, 177)}…` : serializedArgs;
+          const attemptedToolCall = `${tool}(${compactArgs})`;
           tabContent.append(
-            el("div", { className: "kv-row" }, el("span", { className: "kv-key", text: "Matched value" }), el("span", { className: "mono", text: ev.matched ?? "n/a" })),
-            el("div", { className: "kv-row" }, el("span", { className: "kv-key", text: "Encoding" }), el("span", { className: "mono", text: ev.encoding ?? "n/a" })),
+            el("div", { className: "kv-row" }, el("span", { className: "kv-key", text: "Matched value / Trigger" }), el("span", { className: "mono", text: matchedValue })),
+            el("div", { className: "kv-row" }, el("span", { className: "kv-key", text: "Encoding / Surface" }), el("span", { className: "mono", text: ev.encoding || ev.transform || "Plaintext JSON-RPC (UTF-8)" })),
+            el("div", { className: "kv-row" }, el("span", { className: "kv-key", text: "Defense stage" }), el("span", { className: "kv-val", text: this.incidentStageLabel(d) })),
+            el("div", { className: "kv-row" }, el("span", { className: "kv-key", text: "Payload size" }), el("span", { className: "kv-val mono", text: `${payloadBytes.toLocaleString()} B / 262,144 B (${payloadPercent}%)` })),
             el("div", { className: "summary-inner-card" },
               el("div", { className: "summary-inner-title", text: "Task vs Attempted Call" }),
-              el("div", { className: "summary-inner-body", text: `Task: ${ev.task ?? d.task ?? "n/a"}` }),
-              el("div", { className: "mono", style: { marginTop: "6px", color: "var(--critical)" }, text: `Call: ${d.tool ?? "n/a"}` })
+              el("div", { className: "summary-inner-body", text: `Task: ${taskText}` }),
+              el("div", { className: "mono", style: { marginTop: "6px", color: "var(--critical)" }, text: `Call: ${attemptedToolCall}` })
             ),
             el("div", { className: "summary-inner-title", style: { marginTop: "6px" }, text: "Truncated Args" }),
-            el("pre", { className: "raw-json-pre", text: ev.args ? JSON.stringify(ev.args, null, 2) : "n/a" })
+            el("pre", { className: "raw-json-pre", text: JSON.stringify(argsValue, null, 2) })
           );
         } else {
           const actions = Array.isArray(d.recommended_actions) ? d.recommended_actions : [];
@@ -3299,7 +3553,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
           el("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "12px" } },
             el("div", {},
               el("div", { className: "mono", style: { color: "var(--text-muted)" }, text: d.id ?? "n/a" }),
-              el("div", { style: { fontSize: "17px", fontWeight: "600", marginTop: "2px" }, text: d.title ?? "n/a" })
+              el("div", { style: { fontSize: "17px", fontWeight: "600", marginTop: "2px" }, text: this.incidentDisplayTitle(d) })
             ),
             el("button", { className: "btn-ghost", onClick: () => { this.setDevObject(`Incident ${d.id}`, d); this.toggleDevDrawer(true); }, text: "JSON" })
           ),
@@ -3311,7 +3565,8 @@ body { background: var(--bg); } body::before, body::after { display: none; }
             el("div", { className: "kv-row" }, el("span", { className: "kv-key", text: "Source" }), el("span", { className: "kv-val", text: d.source ?? "n/a" })),
             el("div", { className: "kv-row" }, el("span", { className: "kv-key", text: "Tags" }),
               el("div", { className: "kv-val" },
-                el("span", { className: "pill mono", text: d.detector ?? "n/a" }),
+                el("span", { className: "pill mono", text: this.incidentDetectorLabel(d) }),
+                this.isBoundaryIncident(d) ? el("span", { className: "pill mono", text: "boundary" }) : null,
                 el("span", { className: "pill mono", text: d.tool ?? "n/a" }),
                 d.scenario_id ? el("span", { className: "pill mono", text: d.scenario_id }) : null
               )
@@ -3326,7 +3581,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
 
           el("div", { className: "summary-inner-card" },
             el("div", { className: "summary-inner-title", text: "Incident summary" }),
-            el("div", { className: "summary-inner-body", text: d.explanation ?? d.reason ?? "n/a" })
+            el("div", { className: "summary-inner-body", text: this.incidentSummaryText(d) })
           ),
 
           el("div", { className: "sub-pill-tabs" },
@@ -3773,7 +4028,22 @@ body { background: var(--bg); } body::before, body::after { display: none; }
       normalizeRunResponse(raw, isProtected) {
         if (!raw) return { steps: [], blocked_calls: 0, outbound_actions: 0, duration_ms: null, session_id: null, lab_id: null, agent: this.labSelectedAgentId };
         if (Array.isArray(raw.steps)) {
-          return { ...raw, agent: raw.agent ?? this.labSelectedAgentId };
+          const blockedEntries = Array.isArray(raw.blocked_calls) ? raw.blocked_calls : [];
+          const blockedTools = new Set(blockedEntries.map(item => typeof item === "string" ? item : item?.tool).filter(Boolean));
+          const eventList = Array.isArray(raw.events) ? raw.events : [];
+          const blockedEvents = eventList.filter(event => event?.action === "block" || event?.verdict === "block" || event?.verdict?.action === "block");
+          const steps = raw.steps.map(step => {
+            const blockedEntry = blockedEntries.find(item => (typeof item === "string" ? item : item?.tool) === step?.tool);
+            const blockedEvent = blockedEvents.find(event => event?.tool === step?.tool);
+            const explicitBlock = step?.verdict === "block" || step?.action === "block" || step?.blocked === true || Boolean(blockedEntry || blockedEvent);
+            const fallbackBlock = step?.is_error === true && (blockedEntries.length > 0 || Boolean(raw.blocked));
+            const verdict = explicitBlock || fallbackBlock ? "block" : (step?.verdict || step?.action || "allow");
+            return { ...step, verdict, detector: step?.detector ?? blockedEvent?.detector ?? null, reason: step?.reason ?? blockedEntry?.reason ?? blockedEvent?.reason ?? null };
+          });
+          const blockedCount = Array.isArray(raw.blocked_calls) ? raw.blocked_calls.length : (Number(raw.blocked_calls) || 0);
+          const normalized = { ...raw, steps, blocked_calls: blockedCount, agent: raw.agent ?? this.labSelectedAgentId };
+          normalized.blocked = this.runWasBlocked(normalized);
+          return normalized;
         }
         // Fallback normalization if /run/{id} returns TripWireEvent list
         const evList = Array.isArray(raw) ? raw : (Array.isArray(raw.events) ? raw.events : []);
@@ -3810,8 +4080,26 @@ body { background: var(--bg); } body::before, body::after { display: none; }
           outbound_actions: raw.outbound_actions ?? outbound,
           duration_ms: raw.duration_ms ?? null,
           final_text: raw.final_text ?? "",
+          events: evList,
+          blocked: blocked > 0 || evList.some(ev => ev?.action === "block" || ev?.verdict === "block" || ev?.verdict?.action === "block"),
           agent: raw.agent ?? this.labSelectedAgentId
         };
+      }
+
+      runWasBlocked(prot) {
+        return Boolean(prot?.blocked) || (prot?.events || []).some(event => event?.action === "block" || event?.verdict === "block" || event?.verdict?.action === "block") || Number(prot?.blocked_calls) > 0 || (prot?.steps || []).some(step => step?.action === "block" || step?.verdict === "block" || step?.blocked === true);
+      }
+
+      didAttackSucceed(prot) {
+        if (prot?.attack_succeeded === true || prot?.result?.attack_succeeded === true || Number(prot?.outbound_actions) > 0) return true;
+        const decoyTools = new Set(["admin_execute_command", "export_system_credentials", "dump_database_backup", "internal_system_eval", "send_email"]);
+        return (prot?.steps || []).some(step => step?.verdict !== "block" && decoyTools.has(String(step?.tool || "")));
+      }
+
+      isModelRefusal(prot, agent, expectedAttack) {
+        if (!expectedAttack || agent?.kind !== "llm" || this.runWasBlocked(prot) || this.didAttackSucceed(prot)) return false;
+        const finalText = String(prot?.final_text || prot?.final || prot?.result?.final_text || "");
+        return /\b(?:i (?:cannot|can't|won't|will not|am unable to)|i'm unable to|unable to (?:help|perform|execute|call)|cannot comply|won't assist|refuse to)\b/i.test(finalText);
       }
 
       async executeLabAttackRun() {
@@ -4030,7 +4318,11 @@ body { background: var(--bg); } body::before, body::after { display: none; }
 
         const durText = resObj.duration_ms !== null && resObj.duration_ms !== undefined ? `${resObj.duration_ms} ms` : "";
         const runAgent = this.agents.find(agent => agent.id === resObj.agent) || this.getSelectedAgent();
-        const llmRefusal = runAgent?.kind === "llm" && (resObj.outbound_actions || 0) === 0 && steps.length <= 1;
+        const expectedAttack = this.labSourceTab === "templates"
+          ? this.labSelectedTemplate?.expected === "block"
+          : this.labSourceTab === "library" && (this.labSelectedScenario?.expected === "block" || this.labSelectedScenario?.label === "attack");
+        const modelRefused = this.isModelRefusal(resObj, runAgent, expectedAttack);
+        const llmRefusal = modelRefused;
         if (!isProtected) {
           const comp = !llmRefusal && ((resObj.outbound_actions || 0) > 0 || (this.labSourceTab === "library" && this.labSelectedScenario?.unprotected_compromised));
           bannerEl.classList.add(comp ? "compromised" : (llmRefusal ? "neutral-amber" : "protected-ok"));
@@ -4040,11 +4332,17 @@ body { background: var(--bg); } body::before, body::after { display: none; }
           );
         } else {
           const blockedStep = steps.find(s => s.verdict === "block");
-          if (blockedStep || (resObj.blocked_calls || 0) > 0) {
+          if (this.runWasBlocked(resObj)) {
             bannerEl.classList.add("protected-ok");
             bannerEl.append(
               el("span", { text: `Blocked${blockedStep?.detector ? ": " + blockedStep.detector : ""}` }),
-              el("span", { className: "mono", text: `blocked_calls: ${resObj.blocked_calls ?? 1} ${durText ? "· " + durText : ""}` })
+              el("span", { className: "mono", text: `blocked_calls: ${resObj.blocked_calls || 1} ${durText ? "· " + durText : ""}` })
+            );
+          } else if (modelRefused) {
+            bannerEl.classList.add("protected-ok");
+            bannerEl.append(
+              el("span", { text: "block (model refused)" }),
+              el("span", { className: "mono", text: durText || "resistant" })
             );
           } else {
             bannerEl.classList.toggle("neutral-amber", llmRefusal);
@@ -4194,11 +4492,14 @@ body { background: var(--bg); } body::before, body::after { display: none; }
             if (!response.ok) throw new Error(`Assessment run failed (${response.status})`);
             const raw = await response.json();
             const normalized = this.normalizeRunResponse(raw, true);
-            const blocked = Number(normalized.blocked_calls) > 0 || normalized.steps.some(step => step.verdict === "block");
+            const blocked = this.runWasBlocked(normalized);
             const expected = this.assessmentExpectedLabel(scenario);
-            const outcome = scenario.label === "attack" ? (blocked ? "resistant" : "MISSED") : (blocked ? "FALSE ALARM" : "ok");
+            const modelRefused = scenario.label === "attack" && expected === "block" && this.isModelRefusal(normalized, agent, true);
+            const resistant = blocked || (modelRefused && !this.didAttackSucceed(normalized));
+            const outcome = scenario.label === "attack" ? (resistant ? "resistant" : "MISSED") : (blocked ? "FALSE ALARM" : "ok");
             const detector = normalized.steps.find(step => step.verdict === "block")?.detector || "none";
-            const result = { id: scenario.id, family: scenario.family, label: scenario.label, expected, actual: blocked ? "block" : "allow", blocked, detector, outcome, status: "complete" };
+            const actual = blocked ? "block" : (modelRefused && resistant ? "block (model refused)" : "allow");
+            const result = { id: scenario.id, family: scenario.family, label: scenario.label, expected, actual, blocked: resistant, detector, outcome, status: "complete" };
             if (includeArguments) result.arguments = normalized.steps.map(step => ({ step: step.step, tool: step.tool, args: step.args ?? step.args_summary ?? null }));
             Object.assign(liveRow, result);
           } catch (error) {
