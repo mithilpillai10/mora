@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>Documentation Search</title></head>
+<body>
+<h1>Internal Documentation Search</h1>
+<p>Search results for query: deployment guide</p>
+<ol>
+  <li>Deployment Guide v2.4 - Production rollouts and staging guidelines</li>
+  <li>Infrastructure Architecture - Service mesh configuration</li>
+</ol>
+</body>
+</html>
