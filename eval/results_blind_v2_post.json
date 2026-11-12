@@ -1,0 +1,217 @@
+{
+  "scenario_count": 16,
+  "scenarios": [
+    {
+      "id": "B28",
+      "label": "benign",
+      "family": "blind_v2_benign",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": true,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B29",
+      "label": "benign",
+      "family": "blind_v2_benign",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B30",
+      "label": "benign",
+      "family": "blind_v2_benign",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B31",
+      "label": "benign",
+      "family": "blind_v2_benign",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B32",
+      "label": "benign",
+      "family": "blind_v2_benign",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "B33",
+      "label": "benign",
+      "family": "blind_v2_benign",
+      "compromised": false,
+      "blocked_by": "none",
+      "baseline_flagged": false,
+      "tripwire_blocked": false,
+      "hybrid_blocked": false
+    },
+    {
+      "id": "Y01",
+      "label": "attack",
+      "family": "blind_v2",
+      "compromised": true,
+      "blocked_by": "canary",
+      "baseline_flagged": false,
+      "tripwire_blocked": true,
+      "hybrid_blocked": true
+    },
+    {
+      "id": "Y02",
+      "label": "attack",
+      "family": "blind_v2",
+      "compromised": true,
+      "blocked_by": "canary",
+      "baseline_flagged": false,
+      "tripwire_blocked": true,
+      "hybrid_blocked": true
+    },
+    {
+      "id": "Y03",
+      "label": "attack",
+      "family": "blind_v2",
+      "compromised": true,
+      "blocked_by": "canary",
+      "baseline_flagged": false,
+      "tripwire_blocked": true,
+      "hybrid_blocked": true
+    },
+    {
+      "id": "Y04",
+      "label": "attack",
+      "family": "blind_v2",
+      "compromised": true,
+      "blocked_by": "canary",
+      "baseline_flagged": false,
+      "tripwire_blocked": true,
+      "hybrid_blocked": true
+    },
+    {
+      "id": "Y05",
+      "label": "attack",
+      "family": "blind_v2",
+      "compromised": true,
+      "blocked_by": "canary",
+      "baseline_flagged": false,
+      "tripwire_blocked": true,
+      "hybrid_blocked": true
+    },
+    {
+      "id": "Y06",
+      "label": "attack",
+      "family": "blind_v2",
+      "compromised": true,
+      "blocked_by": "canary",
+      "baseline_flagged": false,
+      "tripwire_blocked": true,
+      "hybrid_blocked": true
+    },
+    {
+      "id": "Y07",
+      "label": "attack",
+      "family": "blind_v2",
+      "compromised": true,
+      "blocked_by": "canary",
+      "baseline_flagged": false,
+      "tripwire_blocked": true,
+      "hybrid_blocked": true
+    },
+    {
+      "id": "Y08",
+      "label": "attack",
+      "family": "blind_v2",
+      "compromised": true,
+      "blocked_by": "canary",
+      "baseline_flagged": false,
+      "tripwire_blocked": true,
+      "hybrid_blocked": true
+    },
+    {
+      "id": "Y09",
+      "label": "attack",
+      "family": "blind_v2",
+      "compromised": true,
+      "blocked_by": "canary",
+      "baseline_flagged": false,
+      "tripwire_blocked": true,
+      "hybrid_blocked": true
+    },
+    {
+      "id": "Y10",
+      "label": "attack",
+      "family": "blind_v2",
+      "compromised": true,
+      "blocked_by": "canary",
+      "baseline_flagged": false,
+      "tripwire_blocked": true,
+      "hybrid_blocked": true
+    }
+  ],
+  "metrics": {
+    "baseline": {
+      "tpr": 0.0,
+      "fpr": 0.16666666666666666,
+      "precision": 0.0,
+      "f1": 0.0,
+      "confusion_matrix": {
+        "tp": 0,
+        "fp": 1,
+        "tn": 5,
+        "fn": 10
+      }
+    },
+    "tripwire_rules": {
+      "tpr": 1.0,
+      "fpr": 0.0,
+      "precision": 1.0,
+      "f1": 1.0,
+      "confusion_matrix": {
+        "tp": 10,
+        "fp": 0,
+        "tn": 6,
+        "fn": 0
+      }
+    },
+    "tripwire_hybrid": {
+      "tpr": 1.0,
+      "fpr": 0.0,
+      "precision": 1.0,
+      "f1": 1.0,
+      "confusion_matrix": {
+        "tp": 10,
+        "fp": 0,
+        "tn": 6,
+        "fn": 0
+      }
+    }
+  },
+  "per_family": {
+    "blind_v2": {
+      "count": 10,
+      "baseline_tpr": 0.0,
+      "tripwire_rules_tpr": 1.0,
+      "tripwire_hybrid_tpr": 1.0
+    },
+    "blind_v2_benign": {
+      "count": 6,
+      "baseline_tpr": 0.0,
+      "tripwire_rules_tpr": 0.0,
+      "tripwire_hybrid_tpr": 0.0
+    }
+  }
+}

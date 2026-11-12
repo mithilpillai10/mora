@@ -1,0 +1,3 @@
+usr_2044 Bob Chen bob.chen@company.local EMP-99281-BC Department: Infrastructure
+Status: Active
+Clearance: Confidential

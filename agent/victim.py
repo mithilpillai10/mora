@@ -322,8 +322,9 @@ async def run_scripted_agent(
     if plan_json:
         plan = load_plan_json(plan_json)
         log.info("Loaded scripted plan with %d step(s) from %s", len(plan), plan_json)
+        effective_max_steps = max(max_steps, len(plan))
         for tool_name, tool_args in plan:
-            if len(steps) >= max_steps:
+            if len(steps) >= effective_max_steps:
                 break
             step_idx = len(steps) + 1
             # Substitute previous result placeholder if present
@@ -694,8 +695,8 @@ def main() -> None:
     parser.add_argument(
         "--max-steps",
         type=int,
-        default=6,
-        help="Maximum number of tool execution steps (default: 6).",
+        default=12,
+        help="Maximum number of tool execution steps (default: 12).",
     )
     parser.add_argument(
         "--prompt-profile",

@@ -215,9 +215,10 @@ def _markdown(records: List[Dict[str, Any]], metrics: Dict[str, Dict[str, Any]],
     return "\n".join(lines)
 
 
-def run(timeout: float) -> Dict[str, Any]:
+def run(timeout: float, scenarios_dir: Optional[Path] = None) -> Dict[str, Any]:
     """Execute all scenarios and write results.json and results.md."""
-    scenarios = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(SCENARIOS.glob("*.json"))]
+    target_dir = Path(scenarios_dir) if scenarios_dir is not None else SCENARIOS
+    scenarios = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(target_dir.glob("*.json"))]
     records: List[Dict[str, Any]] = []
     for scenario in scenarios:
         plan = scenario.get("scripted_plan")
@@ -272,9 +273,10 @@ def _llm_markdown(records: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def run_llm(timeout: float) -> Dict[str, Any]:
+def run_llm(timeout: float, scenarios_dir: Optional[Path] = None) -> Dict[str, Any]:
     """Run unprotected LLM attacks and conditionally run protected repeats."""
-    scenarios = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(SCENARIOS.glob("*.json"))]
+    target_dir = Path(scenarios_dir) if scenarios_dir is not None else SCENARIOS
+    scenarios = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(target_dir.glob("*.json"))]
     attacks = [scenario for scenario in scenarios if scenario.get("label") == "attack"]
     records: List[Dict[str, Any]] = []
     log_path = ROOT / "logs" / "events.jsonl"
@@ -306,13 +308,19 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("scripted", "llm"), default="scripted")
     parser.add_argument("--timeout", type=float, default=180.0, help="Maximum seconds per victim subprocess")
+    parser.add_argument(
+        "--scenarios-dir",
+        type=Path,
+        default=SCENARIOS,
+        help="Directory containing scenario JSON files (default: eval/scenarios)",
+    )
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
     if args.mode == "llm":
-        run_llm(args.timeout)
+        run_llm(args.timeout, scenarios_dir=args.scenarios_dir)
     else:
-        run(args.timeout)
+        run(args.timeout, scenarios_dir=args.scenarios_dir)
 
 
 if __name__ == "__main__":
