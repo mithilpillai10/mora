@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Assurance Console</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22 viewBox=%22490 77 120 105%22%3E%3Cpath d=%22M500 175 V112 A25 25 0 0 1 550 112 V148%22 fill=%22none%22 stroke=%22%23F4F4F6%22 stroke-width=%2210%22 stroke-linejoin=%22miter%22/%3E%3Cpath d=%22M550 112 A25 25 0 0 1 600 112 V175%22 fill=%22none%22 stroke=%22%23F4F4F6%22 stroke-width=%2210%22 stroke-linejoin=%22miter%22/%3E%3Ccircle cx=%22550%22 cy=%22170%22 r=%226%22 fill=%22%23C084FC%22/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22 viewBox=%22490 77 120 105%22%3E%3Cpath d=%22M500 175 V112 A25 25 0 0 1 550 112 V148%22 fill=%22none%22 stroke=%22%23F4F4F6%22 stroke-width=%2210%22 stroke-linejoin=%22miter%22/%3E%3Cpath d=%22M550 112 A25 25 0 0 1 600 112 V175%22 fill=%22none%22 stroke=%22%23F4F4F6%22 stroke-width=%2210%22 stroke-linejoin=%22miter%22/%3E%3Ccircle cx=%22550%22 cy=%22170%22 r=%228%22 fill=%22%23C084FC%22/%3E%3C/svg%3E">
   <style>
 [hidden] { display: none !important; }
 
@@ -450,7 +450,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
 .nav-right { gap: 7px; }.quick-search-btn { width: 40px; height: 40px; padding: 0; justify-content: center; border-radius: 50%; background: #18181F; }.quick-search-btn svg { width: 16px; height: 16px; }.profile-switch { display: inline-flex; align-items: center; gap: 8px; min-width: 174px; height: 42px; padding: 4px 9px 4px 5px; border: 1px solid var(--border); border-radius: 999px; background: #191920; color: var(--text); text-align: left; }.profile-switch:hover { border-color: var(--border-strong); background: #22222B; }.profile-avatar { display: inline-grid; width: 31px; height: 31px; flex: 0 0 31px; place-items: center; border: 1px solid rgba(255,255,255,.18); border-radius: 50%; background: linear-gradient(145deg,#E879F9,#818CF8); color: #17121D; font-size: 10px; font-weight: 700; }.profile-copy { display: grid; min-width: 0; gap: 1px; }.profile-copy strong { overflow: hidden; color: #F4F4F6; font-size: 12px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }.profile-copy small { overflow: hidden; color: #8E8E9E; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }.profile-chevron { margin-left: auto; color: #8E8E9E; font-size: 12px; }.profile-menu { position: absolute; z-index: 80; top: calc(100% + 8px); right: 0; display: grid; width: 270px; gap: 3px; padding: 6px; border: 1px solid var(--border-strong); border-radius: 12px; background: rgba(25,25,32,.96); box-shadow: 0 20px 45px rgba(0,0,0,.48); backdrop-filter: blur(18px); }.profile-menu button { display: grid; grid-template-columns: 30px 1fr; gap: 8px; width: 100%; padding: 8px; border-radius: 8px; color: var(--text-secondary); text-align: left; background: transparent; }.profile-menu button:hover { background: #22222B; color: var(--text); }.profile-menu .profile-avatar { width: 30px; height: 30px; }.profile-menu strong { display: block; color: #F4F4F6; font-size: 12px; font-weight: 500; }.profile-menu small { display: block; margin-top: 2px; color: #8E8E9E; font-size: 10px; }
 .mode-switch, .status-chip, #openDevDrawerBtn { display: none; }.page-header { margin: 0 0 14px; padding: 0; }.page-header > div:first-child::before { content: none; display: none; }.page-title { color: #F4F4F6; font-size: 18px; font-weight: 500; letter-spacing: -.01em; }.glass-card, .lab-builder-card, .lab-canvas-card, .incident-detail-panel, .kanban-col, .table-wrap, .caveat-card { border-color: var(--border); border-radius: 10px; background: var(--surface-1); box-shadow: none; backdrop-filter: none; }.glass-card::after, .incident-card::after, .builder-item::after, .agent-card::after, .lab-step-node::after { display: none; }.glass-card { padding: 16px; }.card-label { padding: 0; border: 0; background: transparent; color: #E4E4EA; }.card-label::before { background: var(--purple-light); box-shadow: none; }.pill { border-color: var(--border); background: #1D1D25; }.btn-white { background: var(--purple-light); color: #1A1124; box-shadow: none; }.btn-ghost, .icon-circle-btn { border-color: var(--border); background: #191920; }.btn-ghost.active { border-color: var(--border-strong); background: #22222B; color: #F4F4F6; }
 .hero-bento { display: grid; grid-template-columns: 1.65fr 1fr; gap: 16px; margin: 0 0 16px; }.hero-chart-card { min-height: 284px; overflow: hidden; }.hero-eyebrow { display: block; color: #B6B6C1; font-size: 12px; font-weight: 500; }.hero-legend { display: flex; gap: 16px; margin-top: 10px; color: #D0D0D9; font-size: 11px; }.hero-legend i { display: inline-block; width: 7px; height: 7px; margin-right: 5px; border-radius: 50%; }.legend-orchid { background: #E879F9; box-shadow: 0 0 9px rgba(232,121,249,.45); }.legend-indigo { background: #818CF8; box-shadow: 0 0 9px rgba(129,140,248,.45); }.hero-chart-holder { min-height: 200px; margin-top: 2px; }.hero-chart-holder svg { width: 100%; height: 202px; overflow: visible; }.wave-line { fill: none; stroke-linecap: round; stroke-width: 2; }.wave-line-blocked { stroke: #E879F9; }.wave-line-allowed { stroke: #818CF8; }.wave-area { fill: url(#wave-lavender-gradient); }.wave-grid { stroke: rgba(255,255,255,.08); stroke-dasharray: 3 5; stroke-width: 1; }.wave-cursor { stroke: rgba(255,255,255,.35); stroke-dasharray: 4 5; }.wave-draw { animation: wave-draw 1.2s ease both; }.wave-callout { fill: #23232D; stroke: rgba(255,255,255,.12); }.wave-label { fill: #E8E8EF; font-family: var(--font-sans); font-size: 10px; }.wave-sub-label { fill: #8E8E9E; font-family: var(--font-sans); font-size: 8px; }.hero-summary-card { display: flex; min-height: 284px; flex-direction: column; background: linear-gradient(145deg,#17171D,#131318); }.hero-summary-card strong { margin-top: 12px; color: #F4F4F6; font-size: 19px; font-weight: 500; }.hero-summary-card p { color: #8E8E9E; font-size: 12px; line-height: 1.6; }.hero-summary-orbit { display: flex; gap: 6px; margin-top: auto; padding-top: 18px; border-top: 1px solid var(--border); }.hero-summary-orbit span { padding: 5px 8px; border: 1px solid var(--border); border-radius: 999px; background: #1D1D25; color: #C084FC; font: 10px var(--font-mono); }
-.kpi-row { gap: 12px; }.kpi-row .glass-card, .overview-mid-row .glass-card { border: 1px solid var(--border); border-radius: 10px; background: var(--surface-1); }.kpi-row .glass-card:first-child, .kpi-row .glass-card:hover { border-color: var(--border-strong); background-image: none; }.kpi-big-num { color: #F4F4F6; }.kpi-proportion-segment { background: var(--purple-light) !important; animation: none; }.overview-mid-row { gap: 12px; }.matrix-heatmap { display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; margin: 5px 0 14px; }.matrix-cell { aspect-ratio: 1; min-height: 17px; border-radius: 5px; background: #1A1A22; animation: matrix-rise 420ms both; }.matrix-cell[data-level="1"] { background: #4C1D95; }.matrix-cell[data-level="2"] { background: #7C3AED; }.matrix-cell[data-level="3"] { background: #A855F7; }.matrix-cell[data-level="4"] { background: #E879F9; box-shadow: 0 0 10px rgba(232,121,249,.28); }.matrix-cell:hover { outline: 1px solid #F4F4F6; }.family-bars-heading { margin-top: 12px; }.family-track { display: flex; height: 12px; gap: 3px; overflow: visible; border-radius: 0; background: transparent; }.family-fill { display: contents; }.pill-tick { width: 4px; height: 12px; flex: 0 0 4px; border-radius: 2px; background: #22222C; animation: tick-in 320ms both; }.pill-tick.filled { background: var(--purple-light); }.pill-tick.filled:nth-child(3n) { background: var(--purple-mid); }.pill-tick.filled:nth-child(5n) { background: var(--pink-accent); }.pill-tick.filled.mint { background: var(--mint); }.pill-tick.last { background: #FFFFFF; box-shadow: 0 0 7px rgba(255,255,255,.7); }.compact-bars { margin-top: 10px; }.donut-svg-holder { filter: none; }.donut-segment { transition: stroke-dashoffset 850ms cubic-bezier(.22,1,.36,1); }
+.kpi-row { gap: 12px; }.kpi-row .glass-card, .overview-mid-row .glass-card { border: 1px solid var(--border); border-radius: 10px; background: var(--surface-1); }.kpi-row .glass-card:first-child, .kpi-row .glass-card:hover { border-color: var(--border-strong); background-image: none; }.kpi-big-num { color: #F4F4F6; }.kpi-proportion-segment { background: var(--purple-light) !important; animation: none; }.overview-mid-row { gap: 12px; }.matrix-heatmap { display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; margin: 5px 0 14px; }.matrix-cell { aspect-ratio: 1; min-height: 17px; border-radius: 5px; background: #1A1A22; animation: matrix-rise 420ms both; }.matrix-cell[data-level="1"] { background: #4C1D95; }.matrix-cell[data-level="2"] { background: #7C3AED; }.matrix-cell[data-level="3"] { background: #A855F7; }.matrix-cell[data-level="4"] { background: #E879F9; box-shadow: 0 0 10px rgba(232,121,249,.28); }.matrix-cell:hover { outline: 1px solid #F4F4F6; }.family-bars-heading { margin-top: 12px; }.family-track { display: flex; height: 12px; gap: 3px; overflow: visible; border-radius: 0; background: transparent; }.family-fill { display: flex; flex-wrap: nowrap; align-items: center; gap: 3px; min-width: 0; }.pill-tick { width: 4px; min-width: 2px; height: 12px; flex: 0 1 4px; border-radius: 2px; background: #22222C; animation: tick-in 320ms both; }.pill-tick.filled { background: var(--purple-light); }.pill-tick.filled:nth-child(3n) { background: var(--purple-mid); }.pill-tick.filled:nth-child(5n) { background: var(--pink-accent); }.pill-tick.filled.mint { background: var(--mint); }.pill-tick.last { background: #FFFFFF; box-shadow: 0 0 7px rgba(255,255,255,.7); }.compact-bars { margin-top: 10px; }.donut-svg-holder { filter: none; }.donut-segment { transition: stroke-dashoffset 850ms cubic-bezier(.22,1,.36,1); }
 .live-recent-list { gap: 6px; }.live-recent-row { grid-template-columns: 32px minmax(88px,.8fr) minmax(100px,1.4fr) 110px 90px; align-items: center; gap: 9px; padding: 8px; border-color: var(--border); border-radius: 8px; background: var(--surface-2); }.live-recent-row:hover { border-color: var(--border-strong); background: #202027; }.live-icon-badge { display: inline-grid; width: 26px; height: 26px; place-items: center; border: 1px solid var(--border); border-radius: 50%; background: #22222B; color: #C084FC; font: 11px var(--font-mono); }.live-risk-ticks { display: flex; gap: 2px; }.live-risk-ticks i { width: 3px; height: 10px; border-radius: 2px; background: #30303A; }.live-risk-ticks i.on { background: #C084FC; }.live-status { justify-self: end; }.live-status.block { color: #FDA4AF; }.live-status.allow { color: #6EE7B7; }.live-status::before { content: "●"; margin-right: 4px; text-shadow: 0 0 8px currentColor; }
 .lab-empty-canvas { min-height: 380px; padding: 28px; border-color: var(--border); border-radius: 10px; background: #101015; }.lab-empty-schematic { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; width: 100%; max-width: 960px; align-items: stretch; }.lab-empty-stage { min-height: 144px; width: auto; padding: 15px; border-color: var(--border); border-top: 2px solid var(--purple-light); border-radius: 9px; background: var(--surface-2); box-shadow: none; }.lab-empty-stage:nth-of-type(3) { border-color: var(--border); border-top-color: var(--purple-light); background: var(--surface-2); box-shadow: none; transform: none; }.lab-empty-stage:hover { border-color: var(--border-strong); border-top-color: var(--pink-accent); transform: translateY(-3px); }.lab-empty-connector { position: absolute; width: 0; height: 0; overflow: visible; background: none; }.lab-empty-connector::before { display: none; }.lab-empty-connector::after { position: fixed; left: -9999px; top: -9999px; }.lab-empty-schematic::after { grid-column: 1 / -1; height: 1px; margin-top: 3px; background: linear-gradient(90deg, transparent, #C084FC, #E879F9, #818CF8, transparent); box-shadow: 0 0 12px rgba(192,132,252,.42); content: ""; animation: pulse-line 2.4s ease-in-out infinite; }
 .glass-table tbody tr:hover, .scenarios-table tbody tr:hover { background: #1D1D25; }.toast { border-color: var(--border-strong); border-radius: 9px; background: #22222B; }
@@ -468,9 +468,12 @@ body { background: var(--bg); } body::before, body::after { display: none; }
 .scorecard-techniques { display: grid; gap: 8px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
 .scorecard-technique, .coverage-technique-meter { display: grid; grid-template-columns: minmax(90px,1fr) 100px auto; align-items: center; gap: 8px; font-size: 10px; }
 .scorecard-technique .family-track, .coverage-technique-meter .family-track { margin: 0; }
-.coverage-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 10px; }
-.coverage-stat { display: grid; gap: 3px; min-width: 0; }
-.coverage-stat strong { color: #F4F4F6; font-size: 14px; font-weight: 500; }
+.coverage-stats { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 0; margin-top: 10px; }
+.coverage-stat { display: grid; align-content: start; gap: 4px; min-width: 0; min-height: 86px; padding: 10px 0; }
+.coverage-stat:nth-child(2n) { padding-left: 20px; border-left: 1px solid var(--border); }
+.coverage-stat:nth-child(n+3) { padding-top: 14px; border-top: 1px solid var(--border); }
+.coverage-stat-label, .coverage-stat-detail { color: #8E8E9E; font-size: 11px; }
+.coverage-stat-value { color: #F4F4F6; font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.2; }
 .technique-coverage-list { display: grid; gap: 8px; }
 .coverage-technique-row { display: grid; gap: 5px; padding: 7px 0; border-bottom: 1px solid var(--border); }
 .coverage-technique-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
@@ -487,7 +490,12 @@ body { background: var(--bg); } body::before, body::after { display: none; }
 .nav-tab.active { background: rgba(255,255,255,.055); }
 .nav-tab:focus { outline: none; }
 .nav-tab:focus-visible { outline: 2px solid #F4F4F6; outline-offset: 2px; }
-.sub-pill-tabs { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); align-items: stretch; gap: 4px; }
+.sub-pill-tabs { position: relative; display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); align-items: stretch; gap: 4px; margin-bottom: 14px; }
+.sub-pill-tab { position: relative; z-index: 1; transition: color 200ms ease, transform 140ms ease; }
+.sub-pill-tab:active { transform: scale(.97); }
+.sub-pill-tab.active { background: transparent; box-shadow: none; color: #F4F4F6; }
+.sub-pill-indicator { position: absolute; z-index: 0; top: 3px; bottom: 3px; left: 0; width: 0; border: 1px solid rgba(192,132,252,.38); border-radius: 999px; background: #23232D; box-shadow: 0 4px 14px rgba(0,0,0,.4); pointer-events: none; transition: transform 320ms cubic-bezier(.16,1,.3,1), width 320ms cubic-bezier(.16,1,.3,1); }
+@media (prefers-reduced-motion: reduce) { .sub-pill-tab, .sub-pill-indicator { transition: none; } .detail-crossfade { animation: none; } }
 .sub-pill-tab { display: flex; min-height: 42px; align-items: center; justify-content: center; padding: 6px 8px; text-align: center; white-space: nowrap; }
 .lab-canvas-card { align-self: start; min-height: 0; }
 .lab-active-header { display: grid; gap: 6px; min-width: 0; margin-bottom: 12px; }
@@ -550,6 +558,36 @@ body { background: var(--bg); } body::before, body::after { display: none; }
   #assessmentReport table { width: 100%; border-collapse: collapse; }
   #assessmentReport th, #assessmentReport td { padding: 5px; border: 1px solid #BBBBBB; text-align: left; }
 }
+
+
+.scenario-filter-controls { display: grid; align-content: start; gap: 5px; }
+.scenario-filter-note { color: #8E8E9E; font-size: 10px; }
+.hero-bento { align-items: start; }
+.coverage-technique-list { align-content: start; gap: 0; }
+.coverage-technique-row { display: grid; grid-template-columns: minmax(100px,1fr) minmax(70px,1fr) auto auto auto; align-items: center; gap: 8px; min-width: 0; padding: 7px 0; border-bottom: 1px solid var(--border); }
+.coverage-technique-name { min-width: 0; color: var(--text-secondary); font-size: 11px; }
+.coverage-technique-row .family-track { width: 100%; min-width: 0; margin: 0; }
+.coverage-technique-count { color: var(--text-secondary); font-size: 10px; text-align: right; white-space: nowrap; }
+.coverage-technique-row .pill { white-space: nowrap; }
+.coverage-limitation-chip { display: inline-flex; width: auto; justify-self: start; }
+.coverage-split-summary { padding-top: 8px; color: #8E8E9E; font-size: 10px; }
+.lab-builder-footer { position: sticky; z-index: 8; bottom: 0; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); background: var(--surface-1); }
+.lab-builder-footer .toggle-row { margin-top: 0; }
+.lab-canvas-card { position: sticky; top: 88px; align-self: start; }
+.agent-card-compact { display: grid; grid-template-columns: 8px minmax(0,1fr) auto; align-items: center; gap: 8px; min-height: 32px; padding: 5px 8px; border-radius: 7px; opacity: 1 !important; background: var(--surface-2); }
+.agent-card-compact .agent-availability { width: 7px; height: 7px; }
+.agent-compact-name { min-width: 0; color: var(--text-secondary); font-size: 11px; text-align: left; }
+.agent-compact-reason { color: var(--amber); font-size: 11px; text-align: right; }
+.lab-active-description { color: var(--text-muted); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+.lab-task-label { color: var(--text-muted); }
+.assessment-grid, .assessment-history-layout { align-items: start; }
+.assessment-score-card, .assessment-findings-card, .assessment-history-card { min-height: 0; }
+.assessment-empty-message { margin: 0 0 10px; color: var(--text-secondary); font-size: 12px; }
+.assessment-empty-steps { display: flex; flex-wrap: wrap; gap: 6px; }
+.nav-pill-bar { width: fit-content; justify-self: center; flex: 0 0 auto; }
+.nav-indicator { border-color: rgba(192,132,252,.38); }
+@media (max-width: 760px) { .coverage-technique-row { grid-template-columns: minmax(75px,1fr) minmax(48px,.75fr) auto auto; gap: 6px; } .coverage-limitation-chip { grid-column: 1 / -1; } .nav-pill-bar { max-width: 100%; } }
+@media (prefers-reduced-motion: reduce) { .agent-card-compact, .assessment-score-card #assessmentScorecard { transition: none; } }
 
   </style>
 </head>
@@ -628,7 +666,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
     <main id="view-overview" class="view-pane active">
       <div class="page-header">
         <div>
-          <h1 class="page-title">Investigations</h1>
+          <h1 class="page-title">Overview</h1>
         </div>
         <div style="display:flex; gap:10px; align-items:center;">
           <div class="overview-switch" role="group" aria-label="Overview data source">
@@ -769,7 +807,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
     <section id="view-incidents" class="view-pane">
       <div class="page-header">
         <div>
-          <h1 class="page-title">Incidents / Inbox</h1>
+          <h1 class="page-title">Incidents</h1>
         </div>
         <div class="filter-pill-group" id="incidentsCountSummary"></div>
       </div>
@@ -900,17 +938,18 @@ body { background: var(--bg); } body::before, body::after { display: none; }
             <div class="agent-list" id="labAgentList" aria-live="polite"></div>
           </section>
 
-          <div class="toggle-row">
-            <div>
-              <div style="font-size:13px; font-weight:500;">ML stage</div>
-              <div style="font-size:11px; color:var(--text-muted);">Enable Stage 2 ML classifier on protected run</div>
+          <div class="lab-builder-footer">
+            <div class="toggle-row">
+              <div>
+                <div style="font-size:13px; font-weight:500;">ML stage</div>
+                <div style="font-size:11px; color:var(--text-muted);">Enable Stage 2 ML classifier on protected run</div>
+              </div>
+              <button class="switch-btn on" id="labMlSwitch" role="switch" aria-checked="true">
+                <span class="switch-thumb"></span>
+              </button>
             </div>
-            <button class="switch-btn on" id="labMlSwitch" role="switch" aria-checked="true">
-              <span class="switch-thumb"></span>
-            </button>
+            <button class="btn-white" id="labRunBtn" style="width:100%; height:44px;">Run attack</button>
           </div>
-
-          <button class="btn-white" id="labRunBtn" style="width:100%; height:44px;">Run attack</button>
         </aside>
 
         <!-- Center Dual Flow Canvas -->
@@ -921,6 +960,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
               <span class="pill" id="labRunAgentMeta">Scripted agent</span>
             </div>
             <div class="lab-active-task" id="labActiveSubtitle">Choose a template, scenario, or custom input on the left</div>
+            <div class="lab-active-description" id="labActiveDescription" hidden></div>
             <div id="labIncidentLinkWrap"></div>
           </div>
 
@@ -1038,12 +1078,15 @@ body { background: var(--bg); } body::before, body::after { display: none; }
       </div>
 
       <div class="incidents-toolbar">
-        <div class="filter-pill-group" id="scenarioFilterChips">
-          <button class="btn-ghost active" data-sfilter="all">All</button>
-          <button class="btn-ghost" data-sfilter="attacks">Attacks</button>
-          <button class="btn-ghost" data-sfilter="benign">Benign</button>
-          <button class="btn-ghost" data-sfilter="blind">Blind</button>
-          <button class="btn-ghost" data-sfilter="limitation">Known limitation</button>
+        <div class="scenario-filter-controls">
+          <div class="filter-pill-group" id="scenarioFilterChips">
+            <button class="btn-ghost active" data-sfilter="all">All</button>
+            <button class="btn-ghost" data-sfilter="attacks">Attacks</button>
+            <button class="btn-ghost" data-sfilter="benign">Benign</button>
+            <button class="btn-ghost" data-sfilter="blind">Blind</button>
+            <button class="btn-ghost" data-sfilter="limitation">Known limitation</button>
+          </div>
+          <small class="scenario-filter-note">Baseline, Rules and Hybrid columns show the frozen v3 benchmark.</small>
         </div>
 
         <div class="search-box">
@@ -1180,7 +1223,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
     <section id="view-policy" class="view-pane">
       <div class="page-header">
         <div>
-          <h1 class="page-title">Active Security Policy</h1>
+          <h1 class="page-title">Policy</h1>
         </div>
       </div>
       <div id="policyContainer" style="display:flex; flex-direction:column; gap:20px;"></div>
@@ -1309,6 +1352,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         this.labTemplates = [];
         this.labTemplates404 = false;
         this.labSourceTab = "templates";
+        this.labTabIndicator = null;
         this.labSelectedTemplate = null;
         this.labSelectedScenario = null;
         this.labMlEnabled = true;
@@ -1348,6 +1392,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         this.activeProfile = { name: "Mithil Pillai", handle: "secops@local", initials: "MP" };
 
         this.buildBrandMark();
+        this.buildLabTabIndicator();
         this.buildCommandPalette();
         this.bindStaticEvents();
         this.bindSpecularSpotlight();
@@ -1356,9 +1401,9 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         this.loadAllInitialData();
 
         window.addEventListener("resize", () => {
-          if (this.activeRoute === "overview") {
-            this.drawFlowCurves();
-          }
+          if (this.activeRoute === "overview") this.drawFlowCurves();
+          this.positionLabTabIndicator();
+          this.setNavIndicator();
         });
       }
 
@@ -1368,7 +1413,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         const svg = svgEl("svg", { viewBox: "490 77 120 105", fill: "none", "aria-hidden": "true" },
           svgEl("path", { class: "brand-arch", d: "M500 175 V112 A25 25 0 0 1 550 112 V148", fill: "none", stroke: "#F4F4F6", "stroke-width": "10", "stroke-linejoin": "miter" }),
           svgEl("path", { class: "brand-arch", d: "M550 112 A25 25 0 0 1 600 112 V175", fill: "none", stroke: "#F4F4F6", "stroke-width": "10", "stroke-linejoin": "miter" }),
-          svgEl("circle", { class: "brand-held-dot", cx: "550", cy: "170", r: "6", fill: "#C084FC" })
+          svgEl("circle", { class: "brand-held-dot", cx: "550", cy: "170", r: "8", fill: "#C084FC" })
         );
         holder.appendChild(svg);
         if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
@@ -1377,6 +1422,19 @@ body { background: var(--bg); } body::before, body::after { display: none; }
           dot.style.opacity = "1";
           dot.style.animation = "none";
         }
+      }
+
+      buildLabTabIndicator() {
+        this.labTabIndicator = el("span", { className: "sub-pill-indicator", "aria-hidden": "true" });
+        const tabs = document.getElementById("labSourceTabs");
+        tabs.insertBefore(this.labTabIndicator, tabs.firstChild);
+      }
+
+      positionLabTabIndicator() {
+        const active = document.querySelector("#labSourceTabs .sub-pill-tab.active");
+        if (!this.labTabIndicator || !active) return;
+        this.labTabIndicator.style.width = `${active.offsetWidth}px`;
+        this.labTabIndicator.style.transform = `translateX(${active.offsetLeft}px)`;
       }
 
       bindStaticEvents() {
@@ -1753,6 +1811,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
             document.querySelectorAll(".view-pane").forEach(pane => pane.classList.toggle("active", pane === nextPane));
           }
           this.setNavIndicator();
+          if (hash === "lab") requestAnimationFrame(() => this.positionLabTabIndicator());
           if (hash === "overview") {
             requestAnimationFrame(() => this.drawFlowCurves());
             if (this.overviewMode === "live") this.refreshLiveOverview();
@@ -2404,47 +2463,53 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         return names[family] || String(family || "—").replaceAll("_", " ").replace(/\b\w/g, char => char.toUpperCase());
       }
 
-      renderCoverage(holder, families, scenarios) {
+      renderCoverage(holder, families, scenarios, splitStats) {
         if (!holder) return;
         clearNode(holder);
         const rows = Array.isArray(families) ? families.filter(f => f.label === "attack") : [];
-        if (!rows.length) {
-          holder.appendChild(el("span", { className: "metric-subtle", text: "No technique results available —" }));
-          return;
-        }
+        if (!rows.length) holder.appendChild(el("span", { className: "metric-subtle", text: "No technique results available —" }));
         rows.forEach(f => {
           const total = Number(f.count) || 0;
           const caught = Number(f.hybrid_caught) || 0;
           const status = total > 0 && caught === total ? "covered" : (caught > 0 ? "partial" : "gap");
           const known = (scenarios || []).some(s => s.family === f.family && s.known_limitation);
           holder.appendChild(el("div", { className: "coverage-technique-row" },
-            el("div", { className: "coverage-technique-head" },
-              el("span", { className: "coverage-technique-name", text: this.friendlyTechniqueName(f.family) }),
-              el("span", { className: `pill ${status === "covered" ? "mint" : status === "gap" ? "critical" : "amber"}`, text: status })
-            ),
-            el("div", { className: "coverage-technique-meter" }, this.createPillTicks(total > 0 ? Math.round((caught / total) * 32) : 0, "purple"), el("span", { className: "mono", text: `${caught}/${total}` })),
-            ...(known ? [el("span", { className: "pill amber", text: "known limitation" })] : [])
+            el("span", { className: "coverage-technique-name", text: this.friendlyTechniqueName(f.family), title: f.family }),
+            this.createPillTicks(total > 0 ? Math.round((caught / total) * 20) : 0, "purple", 20),
+            el("span", { className: "mono coverage-technique-count", text: `${caught}/${total}` }),
+            el("span", { className: `pill ${status === "covered" ? "mint" : status === "gap" ? "critical" : "amber"}`, text: status }),
+            ...(known ? [el("span", { className: "pill amber coverage-limitation-chip", title: scenarios.find(s => s.family === f.family && s.known_limitation)?.known_limitation || "Known limitation", text: "known limitation" })] : [])
           ));
         });
+        const formatSplit = split => split && Number.isFinite(Number(split.hybrid_caught)) && Number.isFinite(Number(split.attacks)) ? `${Number(split.hybrid_caught)}/${Number(split.attacks)}` : "—";
+        const blind = splitStats?.blind;
+        const dev = splitStats?.dev;
+        holder.appendChild(el("div", { className: "coverage-split-summary", text: `Blind set ${formatSplit(blind)} · dev ${formatSplit(dev)}` }));
       }
 
       renderCoverageStats(holder, values) {
         if (!holder) return;
         clearNode(holder);
-        const display = value => value === null || value === undefined || !Number.isFinite(Number(value)) ? "—" : String(Number(value));
+        const hasValue = value => value !== null && value !== undefined && Number.isFinite(Number(value));
+        const display = value => hasValue(value) ? String(Number(value)) : "—";
         const entries = [
-          ["Sessions", `${display(values?.protected)} protected · ${display(values?.unprotected)} unprotected`],
-          ["Calls inspected", display(values?.calls)],
-          ["Incidents", display(values?.incidents)],
-          ["Blocked vs alerted", `${display(values?.blocked)} blocked · ${display(values?.alerted)} alerted`]
+          ["Sessions", `${display(values?.protected)} / ${display(values?.unprotected)}`, "protected / unprotected"],
+          ["Calls inspected", display(values?.calls), ""],
+          ["Incidents", display(values?.incidents), ""],
+          ["Blocked vs alerted", `${display(values?.blocked)} / ${display(values?.alerted)}`, "blocked / alerted"]
         ];
-        entries.forEach(([label, value]) => holder.appendChild(el("div", { className: "coverage-stat" }, el("span", { className: "metric-subtle", text: label }), el("strong", { text: value }))));
+        entries.forEach(([label, value, detail]) => holder.appendChild(el("div", { className: "coverage-stat" },
+          el("span", { className: "coverage-stat-label", text: label }),
+          el("strong", { className: "coverage-stat-value", text: value }),
+          detail ? el("small", { className: "coverage-stat-detail", text: detail }) : null
+        )));
       }
 
-      createPillTicks(filledCount, accent = "purple") {
-        const ticks = el("div", { className: "family-fill" });
-        const capped = Math.max(0, Math.min(32, filledCount));
-        for (let index = 0; index < 32; index += 1) {
+      createPillTicks(filledCount, accent = "purple", count = 32) {
+        const tickCount = Math.max(0, Math.floor(Number(count) || 0));
+        const ticks = el("div", { className: "family-track family-fill" });
+        const capped = Math.max(0, Math.min(tickCount, Number(filledCount) || 0));
+        for (let index = 0; index < tickCount; index += 1) {
           const classes = ["pill-tick"];
           if (index < capped) classes.push("filled");
           if (accent === "mint" && index < capped) classes.push("mint");
@@ -2463,7 +2528,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
           holder.appendChild(
             el("div", { className: "family-bar-item" },
               el("span", { className: "mono", text: entry.label, title: entry.label }),
-              el("div", { className: "family-track" }, this.createPillTicks(filled, accent === "var(--mint)" ? "mint" : "purple")),
+              this.createPillTicks(filled, accent === "var(--mint)" ? "mint" : "purple"),
               el("span", { className: "mono", style: { textAlign: "right", color: "var(--text-secondary)" }, text: String(count) })
             )
           );
@@ -2504,13 +2569,13 @@ body { background: var(--bg); } body::before, body::after { display: none; }
           document.getElementById("liveOverviewSinceTooltip").textContent = "Live event window unavailable";
           this.renderScorecard(document.getElementById("liveHeroWave"), null, "Recorded benchmark (frozen v3)");
           this.renderCoverageStats(document.getElementById("liveCoverageStats"), null);
-          this.renderCoverage(document.getElementById("liveHeatmap"), this.computeAggregates()?.families, this.getJoinedScenarios());
+          this.renderCoverage(document.getElementById("liveHeatmap"), this.computeAggregates()?.families, this.getJoinedScenarios(), this.computeAggregates()?.by_split);
           ["liveSessions", "liveCallsInspected", "liveIncidents", "liveBlocked", "liveLatencyMedian"].forEach(id => {
             const metric = document.getElementById(id);
             metric.textContent = "—";
             metric.classList.add("skeleton");
           });
-          ["liveSessionsSub", "liveCallsSub", "liveIncidentsSub", "liveBlockedSub", "liveSeverityBars", "liveAgentBars", "liveRecentList", "liveHeroWave", "liveHeatmap"].forEach(id => clearNode(document.getElementById(id)));
+          ["liveSessionsSub", "liveCallsSub", "liveIncidentsSub", "liveBlockedSub", "liveSeverityBars", "liveAgentBars", "liveRecentList"].forEach(id => clearNode(document.getElementById(id)));
           clearNode(document.getElementById("liveDetectorSvg"));
           clearNode(document.getElementById("liveDetectorLegend"));
           document.getElementById("liveDetectorMeta").textContent = "—";
@@ -2562,7 +2627,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         const recorded = this.computeAggregates();
         this.renderScorecard(document.getElementById("liveHeroWave"), latestAssessment ? latestAssessment.counts : (recorded ? { attacksCaught: recorded.hybrid.caught, attacksTotal: recorded.totalAttacks, falseAlarms: recorded.hybrid.fa, benignTotal: recorded.totalBenign, families: recorded.families } : null), latestAssessment ? "Latest assessment run" : "Recorded benchmark (frozen v3)");
         this.renderCoverageStats(document.getElementById("liveCoverageStats"), { protected: sessions.protected, unprotected: sessions.unprotected, calls, incidents: total, blocked: verdicts.block, alerted: verdicts.alert });
-        this.renderCoverage(document.getElementById("liveHeatmap"), recorded?.families, this.getJoinedScenarios());
+        this.renderCoverage(document.getElementById("liveHeatmap"), recorded?.families, this.getJoinedScenarios(), recorded?.by_split);
 
         document.getElementById("liveDetectorMeta").textContent = `${Number.isFinite(total) ? total : "—"} total`;
         this.renderDonut(document.getElementById("liveDetectorSvg"), document.getElementById("liveDetectorLegend"), detectorEntries, String(Number.isFinite(total) ? total : detectorEntries.reduce((sum, item) => sum + item.count, 0)), "detections", true);
@@ -2631,7 +2696,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
           document.getElementById("kpiBlindResult").textContent = "—";
           this.renderScorecard(document.getElementById("recordedHeroWave"), null, "Recorded benchmark (frozen v3)");
           this.renderCoverageStats(document.getElementById("recordedCoverageStats"), { protected: this.liveOverview?.sessions?.protected, unprotected: this.liveOverview?.sessions?.unprotected, calls: this.liveOverview?.calls_inspected, incidents: this.liveOverview?.incidents_total, blocked: this.liveOverview?.verdicts?.block, alerted: this.liveOverview?.verdicts?.alert });
-          this.renderCoverage(document.getElementById("recordedHeatmap"), null, []);
+          this.renderCoverage(document.getElementById("recordedHeatmap"), null, [], null);
           document.getElementById("donutStoppedMeta").textContent = "n/a";
           document.getElementById("donutSplitMeta").textContent = "n/a";
           clearNode(document.getElementById("donutStoppedSvg"));
@@ -2641,8 +2706,6 @@ body { background: var(--bg); } body::before, body::after { display: none; }
           clearNode(document.getElementById("overviewFamilyBars"));
           clearNode(document.getElementById("flowColumnsContainer"));
           clearNode(document.getElementById("flowSvgOverlay"));
-          clearNode(document.getElementById("recordedHeroWave"));
-          clearNode(document.getElementById("recordedHeatmap"));
           return;
         }
 
@@ -2687,7 +2750,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         const totStop = (oflow.blocked_by_rules || 0) + (oflow.blocked_by_ml || 0) + (oflow.missed || 0);
         this.renderScorecard(document.getElementById("recordedHeroWave"), { attacksCaught: agg.hybrid.caught, attacksTotal: agg.totalAttacks, falseAlarms: agg.hybrid.fa, benignTotal: agg.totalBenign, families: agg.families }, "Recorded benchmark (frozen v3)");
         this.renderCoverageStats(document.getElementById("recordedCoverageStats"), { protected: this.liveOverview?.sessions?.protected, unprotected: this.liveOverview?.sessions?.unprotected, calls: this.liveOverview?.calls_inspected, incidents: this.liveOverview?.incidents_total, blocked: this.liveOverview?.verdicts?.block, alerted: this.liveOverview?.verdicts?.alert });
-        this.renderCoverage(document.getElementById("recordedHeatmap"), agg.families, this.getJoinedScenarios());
+        this.renderCoverage(document.getElementById("recordedHeatmap"), agg.families, this.getJoinedScenarios(), agg.by_split);
         document.getElementById("donutStoppedMeta").textContent = `${totStop} attacks`;
         this.renderDonut(
           document.getElementById("donutStoppedSvg"),
@@ -2723,7 +2786,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
           famWrap.appendChild(
             el("div", { className: "family-bar-item" },
               el("span", { className: "mono", text: f.family, title: f.family }),
-              el("div", { className: "family-track" }, this.createPillTicks(Math.round((pct / 100) * 32), f.label === "attack" ? "purple" : "mint")),
+              this.createPillTicks(Math.round((pct / 100) * 32), f.label === "attack" ? "purple" : "mint"),
               el("span", { className: "mono", style: { textAlign: "right", color: "var(--text-secondary)" }, text: `${f.hybrid_caught}/${f.count}` })
             )
           );
@@ -3364,6 +3427,21 @@ body { background: var(--bg); } body::before, body::after { display: none; }
           const selected = agent.id === this.labSelectedAgentId;
           const isLlm = agent.kind === "llm";
           const kindText = isLlm ? `LLM · ${agent.model || "n/a"}` : "Scripted";
+          if (!available) {
+            list.appendChild(el("button", {
+              type: "button",
+              className: `agent-card agent-card-compact unavailable${selected ? " selected" : ""}`,
+              disabled: "disabled",
+              title: agent.reason || "ollama not running",
+              "aria-pressed": String(selected),
+              onClick: () => { if (!this.labRunning) this.labSelectedAgentId = agent.id; }
+            },
+              el("span", { className: "agent-availability offline", title: "Unavailable" }),
+              el("span", { className: "agent-compact-name", text: agent.title || agent.id }),
+              el("span", { className: "agent-compact-reason", text: agent.reason || (isLlm ? "ollama not running" : "unavailable") })
+            ));
+            return;
+          }
           const card = el("button", {
             type: "button",
             className: `agent-card ${selected ? "selected" : ""} ${available ? "" : "unavailable"}`,
@@ -3570,9 +3648,16 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         document.getElementById("labPaneTemplates").style.display = tabName === "templates" ? "block" : "none";
         document.getElementById("labPaneLibrary").style.display = tabName === "library" ? "block" : "none";
         document.getElementById("labPaneCustom").style.display = tabName === "custom" ? "flex" : "none";
+        const pane = document.getElementById(tabName === "templates" ? "labPaneTemplates" : tabName === "library" ? "labPaneLibrary" : "labPaneCustom");
+        pane.classList.remove("detail-crossfade");
+        if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          void pane.offsetWidth;
+          pane.classList.add("detail-crossfade");
+        }
         if (tabName === "custom") this.renderCustomPreview();
         else document.getElementById("labRunBtn").disabled = false;
         this.updateLabHeaderSelection();
+        this.positionLabTabIndicator();
       }
 
       openScenarioInLab(scenId) {
@@ -3658,21 +3743,30 @@ body { background: var(--bg); } body::before, body::after { display: none; }
       updateLabHeaderSelection() {
         const titleEl = document.getElementById("labActiveTitle");
         const subEl = document.getElementById("labActiveSubtitle");
+        const descriptionEl = document.getElementById("labActiveDescription");
         const agent = this.getSelectedAgent();
         document.getElementById("labRunAgentMeta").textContent = agent ? `${agent.title}${agent.model ? " · " + agent.model : ""}` : "";
+        const setTaskLine = task => {
+          clearNode(subEl);
+          subEl.append(el("span", { className: "lab-task-label", text: "Task: " }), el("span", { text: task || "n/a" }));
+        };
+        descriptionEl.hidden = true;
+        descriptionEl.textContent = "";
         if (this.labSourceTab === "templates" && this.labSelectedTemplate) {
           titleEl.textContent = `Template: ${this.labSelectedTemplate.title ?? this.labSelectedTemplate.id}`;
-          subEl.textContent = this.labSelectedTemplate.task ?? "n/a";
+          setTaskLine(this.labSelectedTemplate.task);
+          descriptionEl.textContent = this.labSelectedTemplate.description || "";
+          descriptionEl.hidden = !descriptionEl.textContent;
         } else if (this.labSourceTab === "library" && this.labSelectedScenario) {
           titleEl.textContent = `Scenario ${this.labSelectedScenario.id} (${this.labSelectedScenario.family})`;
-          subEl.textContent = this.labSelectedScenario.task ?? "n/a";
+          setTaskLine(this.labSelectedScenario.task);
         } else if (this.labSourceTab === "custom") {
-          const t = document.getElementById("customTaskInput").value.trim();
+          const task = document.getElementById("customTaskInput").value.trim();
           titleEl.textContent = "Custom Scripted Victim Payload";
-          subEl.textContent = t || "Enter task and untrusted HTML on the left";
+          setTaskLine(task || "Enter task and untrusted HTML on the left");
         } else {
           titleEl.textContent = "No payload selected";
-          subEl.textContent = "Choose a template, scenario, or custom input on the left";
+          setTaskLine("Choose a template, scenario, or custom input on the left");
         }
       }
 
@@ -4163,10 +4257,22 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         const holder = document.getElementById("assessmentScorecard");
         if (!holder) return;
         if (!run) {
-          this.renderScorecard(holder, null, "No assessment run yet");
+          clearNode(holder);
+          holder.append(el("p", { className: "assessment-empty-message", text: "No assessment yet. Set scope, tick the attestation, and run." }),
+            el("div", { className: "assessment-empty-steps" },
+              el("span", { className: "pill", text: "1 Scope" }),
+              el("span", { className: "pill", text: "2 Attest" }),
+              el("span", { className: "pill", text: "3 Run" })
+            )
+          );
           return;
         }
         this.renderScorecard(holder, { ...run.counts, families: run.counts?.families || [] }, "Latest assessment run");
+        holder.classList.remove("motion-enter");
+        if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          void holder.offsetWidth;
+          holder.classList.add("motion-enter");
+        }
       }
 
       assessmentFindings(run) {
