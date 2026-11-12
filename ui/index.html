@@ -3,7 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORA // Autonomous Agent Defense &amp; Taint Engine</title>
+  <title>Assurance Console</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22 viewBox=%22490 77 120 105%22%3E%3Cpath d=%22M500 175 V112 A25 25 0 0 1 550 112 V148%22 fill=%22none%22 stroke=%22%23F4F4F6%22 stroke-width=%2210%22 stroke-linejoin=%22miter%22/%3E%3Cpath d=%22M550 112 A25 25 0 0 1 600 112 V175%22 fill=%22none%22 stroke=%22%23F4F4F6%22 stroke-width=%2210%22 stroke-linejoin=%22miter%22/%3E%3Ccircle cx=%22550%22 cy=%22170%22 r=%226%22 fill=%22%23C084FC%22/%3E%3C/svg%3E">
   <style>
 [hidden] { display: none !important; }
 
@@ -94,7 +95,7 @@ a { color: inherit; }
 .page-header { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; justify-content: space-between; gap: 16px; height: 64px; min-height: 64px; max-height: 64px; margin: 0 -28px 24px; padding: 0 28px; border-bottom: 1px solid var(--border); background: rgba(9, 9, 11, .88); backdrop-filter: blur(12px); }
 .page-header > div:last-child { display: flex; align-items: center; flex-wrap: wrap; }
 .page-title { margin: 0; color: #F4F4F6; font-family: var(--font-sans); font-size: 18px; font-weight: 600; letter-spacing: -.02em; line-height: 1.2; }
-.page-title::before { color: #71717A; content: "Mora  /  "; font-size: 13px; font-weight: 400; letter-spacing: 0; white-space: pre; }
+
 .page-subtitle { margin-top: 3px; color: var(--text-secondary); font-size: 12px; }
 .section-heading { color: #E4E4E7; font-size: 13px; font-weight: 500; letter-spacing: 0; }
 
@@ -159,7 +160,7 @@ a { color: inherit; }
 
 .lab-workspace { display: grid; grid-template-columns: 300px minmax(0,1fr); gap: 16px; }.lab-builder-card { padding: 12px; }.builder-list, .agent-list, .lab-flow-list, .custom-instruction-list { display: flex; flex-direction: column; gap: 7px; }.builder-item, .agent-card { width: 100%; padding: 10px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface-2); color: var(--text-secondary); text-align: left; }.builder-item:hover, .builder-item.active, .agent-card.selected { border-color: var(--mint-border); background: var(--mint-soft); color: var(--text); }.agent-section { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }.agent-section-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }.toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 14px 0; padding: 11px 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }.switch-btn { position: relative; width: 34px; height: 20px; padding: 2px; border-radius: 10px; background: var(--surface-3); }.switch-btn.on { background: var(--mint); }.switch-thumb { display: block; width: 16px; height: 16px; border-radius: 50%; background: white; transition: transform 150ms ease; }.switch-btn.on .switch-thumb { transform: translateX(14px); }.lab-canvas-card { min-width: 0; padding: 18px; }.lab-progress-bar { display: flex; justify-content: space-between; gap: 12px; margin: 14px 0; padding: 8px 10px; border: 1px solid var(--blue-border); border-radius: 5px; background: var(--blue-soft); color: #BFDBFE; }.lab-empty-canvas { display: grid; min-height: 380px; place-content: center; gap: 20px; color: var(--text-secondary); text-align: center; }.lab-empty-eyebrow { color: var(--text-muted); font: 11px var(--font-mono); }.lab-empty-schematic { display: flex; align-items: center; gap: 7px; }.lab-empty-stage { display: grid; gap: 5px; width: 132px; padding: 11px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface-2); font-size: 10px; }.lab-empty-stage-index { color: var(--mint); font-family: var(--font-mono); }.lab-empty-connector { color: var(--text-muted); }.lab-dual-columns { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius); background: var(--border); }.lab-col { display: flex; flex-direction: column; justify-content: space-between; gap: 20px; padding: 14px; background: var(--surface-1); }.lab-step-node { padding: 10px; border: 1px solid var(--border); border-left: 2px solid var(--blue); border-radius: 5px; background: var(--surface-2); }.outcome-banner { min-height: 40px; padding: 10px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface-2); }.custom-step-card { padding: 11px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface-1); }.custom-step-title, .field-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 7px; color: var(--text-secondary); font-size: 11px; }.step-number { color: var(--mint); font-family: var(--font-mono); }.field-group { display: block; }.text-input, .code-textarea, .custom-select, .custom-preview { width: 100%; border: 1px solid var(--border); border-radius: 5px; outline: 0; background: #09090B; color: var(--text); padding: 8px; font-size: 11px; }.code-textarea { resize: vertical; font-family: var(--font-mono); }.custom-preview { max-height: 150px; overflow: auto; white-space: pre-wrap; }.custom-chip-row, .custom-controls { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
 
-.table-wrap { overflow: auto; }.glass-table { width: 100%; border-collapse: collapse; font-size: 12px; }.glass-table th { position: sticky; top: 0; z-index: 1; padding: 10px 12px; border-bottom: 1px solid var(--border); background: var(--surface-2); color: var(--text-muted); font-size: 10px; font-weight: 500; text-align: left; white-space: nowrap; }.glass-table td { padding: 10px 12px; border-bottom: 1px solid var(--border); color: var(--text-secondary); vertical-align: middle; }.glass-table tbody tr:hover { background: var(--surface-2); }.truncate-cell { max-width: 330px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.results-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }.mora-results-callout, .caveat-card { margin-bottom: 16px; padding: 12px; color: var(--text-secondary); font-size: 12px; }.mora-results-callout { display: flex; flex-wrap: wrap; gap: 8px 18px; border-left: 2px solid var(--blue); background: var(--blue-soft); }.mora-results-callout-label { color: #93C5FD; font-size: 10px; font-weight: 500; }.caveat-card { border-left: 2px solid var(--amber); background: var(--amber-soft); }
+.table-wrap { overflow: auto; }.glass-table { width: 100%; border-collapse: collapse; font-size: 12px; }.glass-table th { position: sticky; top: 0; z-index: 1; padding: 10px 12px; border-bottom: 1px solid var(--border); background: var(--surface-2); color: var(--text-muted); font-size: 10px; font-weight: 500; text-align: left; white-space: nowrap; }.glass-table td { padding: 10px 12px; border-bottom: 1px solid var(--border); color: var(--text-secondary); vertical-align: middle; }.glass-table tbody tr:hover { background: var(--surface-2); }.truncate-cell { max-width: 330px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.results-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }.runtime-callout, .caveat-card { margin-bottom: 16px; padding: 12px; color: var(--text-secondary); font-size: 12px; }.runtime-callout { display: flex; flex-wrap: wrap; gap: 8px 18px; border-left: 2px solid var(--blue); background: var(--blue-soft); }.runtime-callout-label { color: #93C5FD; font-size: 10px; font-weight: 500; }.caveat-card { border-left: 2px solid var(--amber); background: var(--amber-soft); }
 
 .drawer-backdrop { position: fixed; z-index: 49; inset: 0; display: none; background: rgba(0,0,0,.45); }.drawer-backdrop.open { display: block; }.dev-drawer { position: fixed; z-index: 50; top: 0; right: 0; bottom: 0; display: flex; width: min(480px,100vw); flex-direction: column; transform: translateX(100%); border-left: 1px solid var(--border); background: var(--surface-1); transition: transform 180ms ease; }.dev-drawer.open { transform: translateX(0); }.dev-drawer-head { display: flex; justify-content: space-between; gap: 12px; padding: 16px; border-bottom: 1px solid var(--border); }.dev-drawer-body { min-height: 0; flex: 1; padding: 16px; overflow: auto; }.toast { position: fixed; z-index: 60; right: 20px; bottom: 20px; display: none; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface-3); color: var(--text); font-size: 12px; }.toast.visible { display: block; }
 .cmd-backdrop { position: fixed; z-index: 70; inset: 0; display: flex; align-items: flex-start; justify-content: center; padding: min(12vh, 110px) 16px 16px; opacity: 0; pointer-events: none; background: rgba(0,0,0,.56); transition: opacity 160ms ease; }.cmd-backdrop.open { opacity: 1; pointer-events: auto; }.cmd-palette { display: flex; width: min(680px, 100%); max-height: min(720px, 78vh); flex-direction: column; overflow: hidden; border: 1px solid var(--border-strong); border-radius: 9px; background: #111115; box-shadow: 0 24px 70px rgba(0,0,0,.55); opacity: 0; transform: scale(.96) translateY(-8px); transition: opacity 200ms cubic-bezier(0.22, 1, 0.36, 1), transform 200ms cubic-bezier(0.22, 1, 0.36, 1); }.cmd-backdrop.open .cmd-palette { opacity: 1; transform: scale(1) translateY(0); }.cmd-input-wrap { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--border); color: var(--text-muted); }.cmd-input { width: 100%; border: 0; outline: 0; background: transparent; color: var(--text); font-size: 14px; }.cmd-input::placeholder { color: var(--text-muted); }.cmd-results { min-height: 80px; overflow: auto; padding: 8px; }.cmd-group-label { padding: 10px 8px 5px; color: var(--text-muted); font: 10px var(--font-mono); letter-spacing: .07em; text-transform: uppercase; }.cmd-item { display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: 9px; width: 100%; padding: 9px 10px; border-radius: 5px; background: transparent; color: var(--text-secondary); text-align: left; }.cmd-item:hover, .cmd-item.active { background: var(--mint-soft); color: var(--text); }.cmd-item-meta { overflow: hidden; color: var(--text-muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }.cmd-scenario-id { min-width: 44px; color: #93C5FD; font: 10px var(--font-mono); }.cmd-footer { display: flex; gap: 13px; padding: 8px 14px; border-top: 1px solid var(--border); color: var(--text-muted); font-size: 10px; }.cmd-footer kbd { padding: 0 3px; border: 1px solid var(--border); border-radius: 3px; font-size: 9px; }
@@ -198,7 +199,7 @@ a { color: inherit; }
 @media (prefers-reduced-motion: reduce) { *,*::before,*::after { animation-duration: .01ms !important; transition-duration: .01ms !important; } }
 
 /* -----------------------------------------------------------------------
-   MORA v0.4 — luminous command-center skin
+   assurance v0.4 — luminous command-center skin
    ----------------------------------------------------------------------- */
 :root {
   --bg: #07050E;
@@ -444,7 +445,7 @@ body::after { right: -22vw; bottom: -28vw; background: radial-gradient(circle, r
 body { background: var(--bg); } body::before, body::after { display: none; }
 .app-shell { max-width: 1480px; padding: 0 28px 48px; }
 .top-nav { top: 10px; height: 64px; min-height: 64px; margin-bottom: 18px; padding: 7px 10px; gap: 14px; border-color: var(--border); border-radius: 16px; background: #101015; box-shadow: 0 14px 34px rgba(0,0,0,.32); }
-.brand-mark { width: 40px; height: 40px; border: 1px solid rgba(255,255,255,.08); border-radius: 50%; background: #181820; box-shadow: none; }.brand-mark svg { width: 30px; height: 30px; }.brand-mark svg path:nth-child(1) { stroke: #C084FC; }.brand-mark svg path:nth-child(2), .brand-mark svg path:nth-child(3) { stroke: #E879F9; }.brand-mark svg rect { fill: #C084FC; }.brand-name { color: #F4F4F6; font-size: 16px; font-weight: 600; }.brand-subtitle { display: none !important; }
+.brand-mark { width: 40px; height: 40px; border: 1px solid rgba(255,255,255,.08); border-radius: 50%; background: #181820; box-shadow: none; }.brand-mark svg { width: 32px; height: 32px; overflow: visible; } .brand-arch { stroke-dasharray: 900; stroke-dashoffset: 900; animation: wave-draw 900ms ease-out forwards; } .brand-arch:nth-child(2) { animation-delay: 120ms; } .brand-held-dot { opacity: 0; transform-origin: 550px 170px; animation: brand-dot-hold 700ms ease-out 900ms forwards; } .brand-mark:hover .brand-held-dot { transform: translateY(3px); transition: transform 160ms ease; } @keyframes brand-dot-hold { 0% { opacity: 0; transform: scale(.8); } 45% { opacity: 1; transform: scale(1.14); } 100% { opacity: 1; transform: scale(1); } } @media (prefers-reduced-motion: reduce) { .brand-arch { animation: none; stroke-dashoffset: 0; } .brand-held-dot { animation: none; opacity: 1; } }.brand-name { color: #F4F4F6; font-size: 16px; font-weight: 600; }.brand-subtitle { display: none !important; }
 .nav-pill-bar { gap: 2px; padding: 4px; border-color: rgba(255,255,255,.06); background: #18181F; }.nav-tab { display: inline-flex; justify-content: flex-start; gap: 8px; height: 34px; padding: 0 12px; color: #9E9EAD; font-size: 12px; }.nav-tab svg { width: 14px; height: 14px; flex: 0 0 14px; fill: none; stroke: currentColor; stroke-width: 1.35; }.nav-tab:first-of-type svg rect { fill: currentColor; stroke: none; }.nav-tab:hover, .nav-tab.active { color: #F4F4F6; background: transparent; }.nav-indicator { top: 4px; height: 34px; border: 1px solid rgba(255,255,255,.16); background: #23232D; box-shadow: 0 4px 14px rgba(0,0,0,.4); }
 .nav-right { gap: 7px; }.quick-search-btn { width: 40px; height: 40px; padding: 0; justify-content: center; border-radius: 50%; background: #18181F; }.quick-search-btn svg { width: 16px; height: 16px; }.profile-switch { display: inline-flex; align-items: center; gap: 8px; min-width: 174px; height: 42px; padding: 4px 9px 4px 5px; border: 1px solid var(--border); border-radius: 999px; background: #191920; color: var(--text); text-align: left; }.profile-switch:hover { border-color: var(--border-strong); background: #22222B; }.profile-avatar { display: inline-grid; width: 31px; height: 31px; flex: 0 0 31px; place-items: center; border: 1px solid rgba(255,255,255,.18); border-radius: 50%; background: linear-gradient(145deg,#E879F9,#818CF8); color: #17121D; font-size: 10px; font-weight: 700; }.profile-copy { display: grid; min-width: 0; gap: 1px; }.profile-copy strong { overflow: hidden; color: #F4F4F6; font-size: 12px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }.profile-copy small { overflow: hidden; color: #8E8E9E; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }.profile-chevron { margin-left: auto; color: #8E8E9E; font-size: 12px; }.profile-menu { position: absolute; z-index: 80; top: calc(100% + 8px); right: 0; display: grid; width: 270px; gap: 3px; padding: 6px; border: 1px solid var(--border-strong); border-radius: 12px; background: rgba(25,25,32,.96); box-shadow: 0 20px 45px rgba(0,0,0,.48); backdrop-filter: blur(18px); }.profile-menu button { display: grid; grid-template-columns: 30px 1fr; gap: 8px; width: 100%; padding: 8px; border-radius: 8px; color: var(--text-secondary); text-align: left; background: transparent; }.profile-menu button:hover { background: #22222B; color: var(--text); }.profile-menu .profile-avatar { width: 30px; height: 30px; }.profile-menu strong { display: block; color: #F4F4F6; font-size: 12px; font-weight: 500; }.profile-menu small { display: block; margin-top: 2px; color: #8E8E9E; font-size: 10px; }
 .mode-switch, .status-chip, #openDevDrawerBtn { display: none; }.page-header { margin: 0 0 14px; padding: 0; }.page-header > div:first-child::before { content: none; display: none; }.page-title { color: #F4F4F6; font-size: 18px; font-weight: 500; letter-spacing: -.01em; }.glass-card, .lab-builder-card, .lab-canvas-card, .incident-detail-panel, .kanban-col, .table-wrap, .caveat-card { border-color: var(--border); border-radius: 10px; background: var(--surface-1); box-shadow: none; backdrop-filter: none; }.glass-card::after, .incident-card::after, .builder-item::after, .agent-card::after, .lab-step-node::after { display: none; }.glass-card { padding: 16px; }.card-label { padding: 0; border: 0; background: transparent; color: #E4E4EA; }.card-label::before { background: var(--purple-light); box-shadow: none; }.pill { border-color: var(--border); background: #1D1D25; }.btn-white { background: var(--purple-light); color: #1A1124; box-shadow: none; }.btn-ghost, .icon-circle-btn { border-color: var(--border); background: #191920; }.btn-ghost.active { border-color: var(--border-strong); background: #22222B; color: #F4F4F6; }
@@ -457,32 +458,116 @@ body { background: var(--bg); } body::before, body::after { display: none; }
 @keyframes wave-draw { from { stroke-dashoffset: 900; } to { stroke-dashoffset: 0; } } @keyframes tick-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: translateY(0); } } @keyframes matrix-rise { from { opacity: 0; transform: scale(.6); } to { opacity: 1; transform: scale(1); } } @keyframes pulse-line { 50% { opacity: .45; box-shadow: 0 0 20px rgba(232,121,249,.7); } }
 @media (max-width: 900px) { .hero-bento { grid-template-columns: 1fr; }.hero-summary-card { min-height: 150px; }.profile-copy { display: none; }.profile-switch { min-width: 42px; width: 42px; padding: 4px; }.profile-chevron { display: none; }.lab-empty-schematic { grid-template-columns: repeat(2,minmax(0,1fr)); } }
 @media (max-width: 620px) { .app-shell { padding: 0 12px 28px; }.top-nav { gap: 6px; }.nav-pill-bar { justify-content: flex-start; }.nav-tab span { display: none; }.nav-tab { padding: 0 10px; }.lab-empty-schematic { grid-template-columns: 1fr; }.hero-legend { gap: 8px; font-size: 10px; }.live-recent-row { grid-template-columns: 30px 1fr 1fr; }.live-recent-row .live-risk-ticks, .live-recent-row .live-status { display: none; } }
+
+.scorecard-source { display: inline-flex; margin: 0 0 8px; color: #C084FC; }
+.scorecard-metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.scorecard-metric { display: grid; gap: 4px; }
+.scorecard-metric-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.scorecard-percent { color: #F4F4F6; font-size: 32px; line-height: 1.1; font-weight: 600; }
+.scorecard-metric .family-track { margin-top: 5px; }
+.scorecard-techniques { display: grid; gap: 8px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+.scorecard-technique, .coverage-technique-meter { display: grid; grid-template-columns: minmax(90px,1fr) 100px auto; align-items: center; gap: 8px; font-size: 10px; }
+.scorecard-technique .family-track, .coverage-technique-meter .family-track { margin: 0; }
+.coverage-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 10px; }
+.coverage-stat { display: grid; gap: 3px; min-width: 0; }
+.coverage-stat strong { color: #F4F4F6; font-size: 14px; font-weight: 500; }
+.technique-coverage-list { display: grid; gap: 8px; }
+.coverage-technique-row { display: grid; gap: 5px; padding: 7px 0; border-bottom: 1px solid var(--border); }
+.coverage-technique-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.coverage-technique-name { font-size: 11px; }
+.coverage-technique-meter { grid-template-columns: minmax(80px,1fr) auto; }
+.donut-box { align-items: center; justify-content: center; gap: 20px; min-height: 0; }
+.overview-mid-row { align-items: start; }
+.hero-chart-holder { min-height: 0; margin-top: 0; }
+.hero-chart-card { min-height: 0; }
+.hero-summary-card { min-height: 0; }
+@media (max-width: 760px) { .scorecard-metrics { grid-template-columns: 1fr; } .donut-box { flex-wrap: nowrap; } }
+
+
+.nav-tab.active { background: rgba(255,255,255,.055); }
+.nav-tab:focus { outline: none; }
+.nav-tab:focus-visible { outline: 2px solid #F4F4F6; outline-offset: 2px; }
+.sub-pill-tabs { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); align-items: stretch; gap: 4px; }
+.sub-pill-tab { display: flex; min-height: 42px; align-items: center; justify-content: center; padding: 6px 8px; text-align: center; white-space: nowrap; }
+.lab-canvas-card { align-self: start; min-height: 0; }
+.lab-active-header { display: grid; gap: 6px; min-width: 0; margin-bottom: 12px; }
+.lab-active-title-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; }
+#labActiveTitle { min-width: 0; }
+#labRunAgentMeta { flex: 0 0 auto; color: var(--text-secondary); }
+.lab-active-task { min-width: 0; color: var(--text-secondary); overflow-wrap: anywhere; white-space: normal; }
+#labIncidentLinkWrap { justify-self: start; }
+.lab-empty-canvas { align-content: start; min-height: 0; gap: 16px; padding: 20px; }
+.lab-empty-schematic { max-width: 100%; }
+.lab-quick-starts { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.quick-start-chip { cursor: pointer; }
+.builder-item { display: grid; min-width: 0; gap: 8px; overflow: visible; }
+.builder-item > * { min-width: 0; }
+.builder-item span, .agent-card span { overflow-wrap: anywhere; }
+.agent-card { display: grid; min-width: 0; gap: 8px; overflow: visible; }
+.agent-card-row { display: grid; grid-template-columns: minmax(0,1fr) auto auto; align-items: center; gap: 8px; min-width: 0; }
+.agent-card-row > * { min-width: 0; }
+.agent-card-row .pill { max-width: 100%; white-space: normal; }
+.agent-description, .agent-reason { line-height: 1.45; overflow-wrap: anywhere; white-space: normal; }
+@media (prefers-reduced-motion: reduce) { .nav-tab, .lab-canvas-card, .builder-item, .agent-card { transition: none; } }
+
+
+.assessment-grid { display: grid; grid-template-columns: minmax(280px,.9fr) minmax(0,1.6fr); align-items: start; gap: 14px; }
+.assessment-scope-card, .assessment-run-card, .assessment-score-card, .assessment-findings-card, .assessment-history-card, .assessment-export-card { min-width: 0; }
+.assessment-field { display: grid; gap: 6px; margin: 0 0 12px; color: var(--text-secondary); font-size: 11px; }
+.assessment-family-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.assessment-family-chip.active { border-color: #C084FC; color: #F4F4F6; background: rgba(192,132,252,.15); }
+.assessment-attestation, .assessment-include-args { display: flex; align-items: flex-start; gap: 8px; color: var(--text-secondary); font-size: 11px; }
+.assessment-attestation input, .assessment-include-args input { margin: 3px 0 0; accent-color: #C084FC; }
+.assessment-scope-note { margin: 9px 0 12px; color: var(--text-muted); font-size: 10px; }
+.assessment-progress { align-items: center; }
+.assessment-progress-track { display: block; flex: 1; height: 7px; overflow: hidden; border-radius: 999px; background: rgba(255,255,255,.1); }
+.assessment-progress-track i { display: block; width: 0; height: 100%; background: #C084FC; transition: width 160ms ease; }
+.assessment-run-rows { display: grid; gap: 5px; max-height: 380px; overflow: auto; }
+.assessment-run-row { display: grid; grid-template-columns: 54px minmax(0,1fr) auto auto; align-items: center; gap: 8px; padding: 7px; border-bottom: 1px solid var(--border); font-size: 10px; }
+.assessment-run-row > * { min-width: 0; }
+.assessment-run-row .assessment-row-family { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.assessment-score-card .scorecard-metrics { grid-template-columns: 1fr 1fr; }
+.assessment-findings-list { display: grid; gap: 8px; }
+.assessment-finding { display: grid; gap: 5px; padding: 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-2); font-size: 11px; }
+.assessment-history-layout { display: grid; grid-template-columns: minmax(210px,.75fr) minmax(0,1.4fr); gap: 14px; }
+.assessment-history-list { display: grid; align-content: start; gap: 5px; }
+.assessment-history-item { display: grid; gap: 3px; width: 100%; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); color: var(--text-secondary); text-align: left; font-size: 10px; }
+.assessment-history-item.selected { border-color: #C084FC; }
+.assessment-diff-selectors { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.assessment-diff-selectors label { display: grid; gap: 4px; color: var(--text-muted); font-size: 10px; }
+.assessment-diff-table { margin-top: 10px; }
+.assessment-trend { margin-top: 12px; color: var(--text-secondary); font-size: 10px; }
+.assessment-trend svg { display: block; width: 100%; max-width: 300px; height: 64px; }
+.assessment-export-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.assessment-report-print { display: none; }
+@media (max-width: 850px) { .assessment-grid, .assessment-history-layout { grid-template-columns: 1fr; } }
+@media print {
+  @page { margin: 18mm; }
+  body, body * { visibility: hidden !important; }
+  #assessmentReport, #assessmentReport * { visibility: visible !important; }
+  #assessmentReport { position: absolute; inset: 0; display: block !important; width: 100%; padding: 0; background: #FFFFFF !important; color: #111111 !important; font: 11pt/1.45 Arial,sans-serif; }
+  #assessmentReport h1, #assessmentReport h2, #assessmentReport p, #assessmentReport li, #assessmentReport td, #assessmentReport th { color: #111111 !important; }
+  #assessmentReport table { width: 100%; border-collapse: collapse; }
+  #assessmentReport th, #assessmentReport td { padding: 5px; border: 1px solid #BBBBBB; text-align: left; }
+}
+
   </style>
 </head>
 <body>
   <div class="app-shell">
     <!-- TOP NAVIGATION -->
     <header class="top-nav">
-      <a href="#overview" class="brand-cluster">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
-            <path d="M10 3.75h16l6.25 6.25v16L26 32.25H10L3.75 26V10L10 3.75Z" stroke="#E4E4E7" stroke-width="1.5" stroke-linejoin="miter"></path>
-            <path d="M8.5 12.1 18 6.6l9.5 5.5M8.5 23.9 18 29.4l9.5-5.5M8.5 12.1v11.8M27.5 12.1v11.8" stroke="#10B981" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter"></path>
-            <path d="m10.7 21.7 7.3-12.5 7.3 12.5M10.7 14.3 18 26.8l7.3-12.5M18 9.2v17.6" stroke="#10B981" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter"></path>
-            <rect x="15.75" y="15.75" width="4.5" height="4.5" rx=".25" transform="rotate(45 18 18)" fill="#10B981"></rect>
-          </svg>
-        </span>
-        <span class="brand-lockup">
-          <span class="brand-name">Mora</span>
-        </span>
-      </a>
+      <a href="#overview" class="brand-cluster" aria-label="Home" title="Home">
+        <span class="brand-mark" data-brand-holder aria-hidden="true"></span>
+</a>
 
       <nav class="nav-pill-bar" aria-label="Main Navigation">
         <span class="nav-indicator" aria-hidden="true"></span>
         <a href="#overview" class="nav-tab active" data-route="overview"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2" width="4" height="4" rx=".7"></rect><rect x="10" y="2" width="4" height="4" rx=".7"></rect><rect x="2" y="10" width="4" height="4" rx=".7"></rect><rect x="10" y="10" width="4" height="4" rx=".7"></rect></svg><span>Overview</span></a>
         <a href="#incidents" class="nav-tab" data-route="incidents"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 13 3.4v3.8c0 3-2.1 5.7-5 7.3-2.9-1.6-5-4.3-5-7.3V3.4L8 1.5Z"></path><path d="M8 4.5v3.1M8 10.4h.01"></path></svg><span>Incidents</span></a>
         <a href="#lab" class="nav-tab" data-route="lab"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 4 3 4-3 4M8 12h5"></path><path d="m11 2 .5 1.5L13 4l-1.5.5L11 6l-.5-1.5L9 4l1.5-.5L11 2Z"></path></svg><span>Attack Lab</span></a>
-        <a href="#scenarios" class="nav-tab" data-route="scenarios"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m8 2 5 2.6-5 2.6-5-2.6L8 2Z"></path><path d="m3 7.5 5 2.6 5-2.6M3 10.5l5 2.6 5-2.6"></path></svg><span>Scenarios</span></a>
+        <a href="#assessments" class="nav-tab" data-route="assessments"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="2.5" width="10" height="12" rx="1.5"></rect><path d="M6 2.5v-1h4v1M5.5 6h5M5.5 8.5h5M5.5 11h3"></path><path d="m4.5 6 .5.5 1-1"></path></svg><span>Assessments</span></a>
+         <a href="#scenarios" class="nav-tab" data-route="scenarios"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m8 2 5 2.6-5 2.6-5-2.6L8 2Z"></path><path d="m3 7.5 5 2.6 5-2.6M3 10.5l5 2.6 5-2.6"></path></svg><span>Scenarios</span></a>
         <a href="#results" class="nav-tab" data-route="results"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 13.5h12M3 11l3-3 2 1.8L13 4"></path><circle cx="3" cy="11" r=".8"></circle><circle cx="6" cy="8" r=".8"></circle><circle cx="8" cy="9.8" r=".8"></circle><circle cx="13" cy="4" r=".8"></circle></svg><span>Results</span></a>
         <a href="#policy" class="nav-tab" data-route="policy"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4h10M3 8h10M3 12h10"></path><circle cx="6" cy="4" r="1.5"></circle><circle cx="10" cy="8" r="1.5"></circle><circle cx="7" cy="12" r="1.5"></circle></svg><span>Policy</span></a>
       </nav>
@@ -496,7 +581,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         </button>
         <button class="profile-switch" id="profileSwitch" type="button" aria-expanded="false" aria-label="Switch active profile">
           <span class="profile-avatar" id="profileAvatar">MP</span>
-          <span class="profile-copy"><strong id="profileName">Mithil Pillai</strong><small id="profileHandle">secops@mora.local</small></span>
+          <span class="profile-copy"><strong id="profileName">Mithil Pillai</strong><small id="profileHandle">secops@local</small></span>
           <span class="profile-chevron" aria-hidden="true">▾</span>
         </button>
         <button class="icon-circle-btn" id="openDevDrawerBtn" title="Developer Raw JSON Inspector" aria-label="Developer Drawer">
@@ -563,10 +648,10 @@ body { background: var(--bg); } body::before, body::after { display: none; }
       <div id="recordedOverview" hidden>
       <section class="hero-bento">
         <article class="glass-card hero-chart-card">
-          <div class="card-top-row"><div><span class="hero-eyebrow">Interceptions &amp; inspected telemetry overtime</span><div class="hero-legend"><span><i class="legend-orchid"></i>Blocked / Caught</span><span><i class="legend-indigo"></i>Allowed / Inspected</span></div></div><span class="pill">30 days</span></div>
+          <div class="card-top-row"><span class="hero-eyebrow">Attack resistance</span></div>
           <div class="hero-chart-holder" id="recordedHeroWave"></div>
         </article>
-        <article class="glass-card hero-summary-card"><span class="hero-eyebrow">Coverage</span><strong>Benchmark readiness</strong><p>Recorded scenario results across the current policy and hybrid inspection path.</p><div class="hero-summary-orbit"><span>ML v2</span><span>Rules</span><span>Canary</span></div></article>
+        <article class="glass-card hero-summary-card"><span class="hero-eyebrow">Coverage</span><div class="coverage-stats" id="recordedCoverageStats"></div></article>
       </section>
       <section class="kpi-row" aria-label="Key Performance Indicators">
         <div class="glass-card">
@@ -631,10 +716,10 @@ body { background: var(--bg); } body::before, body::after { display: none; }
 
         <div class="glass-card">
           <div class="card-top-row">
-            <span class="card-label">Threat tactics</span>
-            <span class="mono">density</span>
+            <span class="card-label">Coverage by technique</span>
+            <span class="mono">caught / total</span>
           </div>
-          <div class="matrix-heatmap" id="recordedHeatmap"></div>
+          <div class="technique-coverage-list" id="recordedHeatmap"></div>
           <div class="card-top-row family-bars-heading"><span class="card-label">Privileged users at risk</span><span class="mono">caught / count</span></div>
           <div class="family-bar-list" id="overviewFamilyBars"></div>
         </div>
@@ -654,10 +739,10 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         <div class="live-caption"><span class="tooltip-wrap"><span class="pill" id="liveOverviewSince">Since --:--</span><span class="tooltip-popover" id="liveOverviewSinceTooltip"></span></span><span class="pill amber live-stale" id="liveOverviewStale" hidden>stale</span></div>
         <section class="hero-bento">
           <article class="glass-card hero-chart-card">
-            <div class="card-top-row"><div><span class="hero-eyebrow">Interceptions &amp; inspected telemetry overtime</span><div class="hero-legend"><span><i class="legend-orchid"></i>Blocked / Caught</span><span><i class="legend-indigo"></i>Allowed / Inspected</span></div></div><span class="pill">Live window</span></div>
+            <div class="card-top-row"><span class="hero-eyebrow">Attack resistance</span></div>
             <div class="hero-chart-holder" id="liveHeroWave"></div>
           </article>
-          <article class="glass-card hero-summary-card"><span class="hero-eyebrow">Coverage</span><strong>Protected perimeter</strong><p>Every active session is evaluated through the enforcement and observability pipeline.</p><div class="hero-summary-orbit"><span>Live</span><span>ML v2</span><span>Policy</span></div></article>
+          <article class="glass-card hero-summary-card"><span class="hero-eyebrow">Coverage</span><div class="coverage-stats" id="liveCoverageStats"></div></article>
         </section>
         <section class="kpi-row" aria-label="Live key performance indicators" style="margin-top:16px;">
           <div class="glass-card"><div class="card-top-row"><span class="card-label">Sessions</span><span class="pill blue">Live</span></div><div class="kpi-big-num" id="liveSessions">n/a</div><div class="kpi-sub-row" id="liveSessionsSub"></div></div>
@@ -668,7 +753,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         <section class="overview-mid-row">
           <div class="glass-card"><div class="card-top-row"><span class="card-label">Detections by detector</span><span class="mono" id="liveDetectorMeta">n/a</span></div><div class="donut-box"><div class="donut-svg-holder" id="liveDetectorSvg"></div><div class="donut-legend-list" id="liveDetectorLegend"></div></div></div>
           <div class="glass-card"><div class="card-top-row"><span class="card-label">By severity</span><span class="mono">incidents</span></div><div class="family-bar-list" id="liveSeverityBars"></div></div>
-          <div class="glass-card"><div class="card-top-row"><span class="card-label">Threat tactics</span><span class="mono">density</span></div><div class="matrix-heatmap" id="liveHeatmap"></div><div class="family-bar-list compact-bars" id="liveAgentBars"></div></div>
+          <div class="glass-card"><div class="card-top-row"><span class="card-label">Coverage by technique</span><span class="mono">caught / total</span></div><div class="technique-coverage-list" id="liveHeatmap"></div><div class="card-top-row family-bars-heading"><span class="card-label">Agent usage</span><span class="mono">calls</span></div><div class="family-bar-list compact-bars" id="liveAgentBars"></div></div>
         </section>
         <section class="overview-mid-row" style="grid-template-columns:1fr 2.25fr;">
           <div class="glass-card"><div class="card-top-row"><span class="card-label">Decision latency</span><button class="info-button" type="button" aria-label="Latency definition" title="Proxy decision time only" data-tooltip="Proxy decision time only">i</button></div><div class="kpi-big-num" id="liveLatencyMedian">n/a</div><div class="kpi-sub-row" id="liveLatencySub"></div></div>
@@ -830,15 +915,13 @@ body { background: var(--bg); } body::before, body::after { display: none; }
 
         <!-- Center Dual Flow Canvas -->
         <div class="lab-canvas-card">
-          <div class="card-top-row" style="margin-bottom:0;">
-            <div>
+          <div class="lab-active-header">
+            <div class="lab-active-title-row">
               <div style="font-size:16px; font-weight:600;" id="labActiveTitle">No payload selected</div>
-              <div class="mono" style="color:var(--text-secondary);" id="labActiveSubtitle">Choose a template, scenario, or custom input on the left</div>
+              <span class="pill" id="labRunAgentMeta">Scripted agent</span>
             </div>
-            <div style="display:flex; align-items:center; gap:10px;">
-              <span class="mono" id="labRunAgentMeta" style="color:var(--text-secondary);"></span>
-              <div id="labIncidentLinkWrap"></div>
-            </div>
+            <div class="lab-active-task" id="labActiveSubtitle">Choose a template, scenario, or custom input on the left</div>
+            <div id="labIncidentLinkWrap"></div>
           </div>
 
           <div class="lab-progress-bar" id="labProgressBanner">
@@ -848,8 +931,8 @@ body { background: var(--bg); } body::before, body::after { display: none; }
           </div>
 
           <div id="labEmptyCanvas" class="lab-empty-canvas">
-            <div class="lab-empty-eyebrow">MORA // FOUR-STAGE ARCHITECTURE SPEC</div>
-            <div class="lab-empty-schematic" aria-label="Four-stage MORA interception architecture">
+            <div class="lab-empty-eyebrow">ASSURANCE // FOUR-STAGE ARCHITECTURE SPEC</div>
+            <div class="lab-empty-schematic" aria-label="Four-stage assurance interception architecture">
               <div class="lab-empty-stage">
                 <span class="lab-empty-stage-index">STAGE 0</span>
                 <strong>Boundary</strong>
@@ -873,6 +956,12 @@ body { background: var(--bg); } body::before, body::after { display: none; }
                 <strong>ML v2 GBDT</strong>
                 <small>Eight behavioral features score the call before an enforce or monitor verdict is committed.</small>
               </div>
+            </div>
+            <div class="lab-quick-starts" aria-label="Quick start scenarios">
+              <span class="metric-subtle">Quick start</span>
+              <button class="pill quick-start-chip" id="labQuickStartA03" type="button" data-quick-scenario="A03">A03</button>
+              <button class="pill quick-start-chip" id="labQuickStartA12" type="button" data-quick-scenario="A12">A12</button>
+              <button class="pill quick-start-chip" id="labQuickStartZ08" type="button" data-quick-scenario="Z08">Z08</button>
             </div>
             <div class="lab-empty-instruction">Select a template, library scenario, or custom payload and press Run attack.</div>
           </div>
@@ -905,7 +994,41 @@ body { background: var(--bg); } body::before, body::after { display: none; }
     </section>
 
     <!-- =================================================================== -->
-    <!-- VIEW 4: #scenarios                                                  -->
+    <!-- VIEW 4: #assessments                                                -->
+    <!-- =================================================================== -->
+    <section id="view-assessments" class="view-pane">
+      <div class="page-header"><div><h1 class="page-title">Assessments</h1></div></div>
+      <div class="assessment-grid motion-enter">
+        <section class="glass-card assessment-scope-card">
+          <div class="card-top-row"><span class="card-label">Scope</span><span class="pill">Scenario suite</span></div>
+          <label class="assessment-field"><span>Target label</span><input id="assessmentTarget" class="text-input" type="text" value="Sandbox agent" /></label>
+          <label class="assessment-field"><span>Agent</span><select id="assessmentAgent" class="custom-select"></select></label>
+          <div class="assessment-field"><span>Suite by technique family</span><div id="assessmentFamilyChips" class="assessment-family-chips"></div><small id="assessmentScopeCount" class="metric-subtle"></small></div>
+          <label class="assessment-attestation"><input id="assessmentAttestation" type="checkbox" /><span>I own this system or have written authorization to test it.</span></label>
+          <div class="assessment-scope-note">Runs create lab incidents in the live log.</div>
+          <button class="btn-white" id="assessmentRunBtn" type="button" disabled>Run assessment</button>
+        </section>
+        <section class="glass-card assessment-run-card">
+          <div class="card-top-row"><span class="card-label">Run</span><button class="btn-ghost" id="assessmentCancelBtn" type="button" hidden>Cancel</button></div>
+          <div class="lab-progress-bar assessment-progress" id="assessmentProgress" hidden><span id="assessmentProgressText">Ready</span><span class="assessment-progress-track"><i id="assessmentProgressFill"></i></span><span class="mono" id="assessmentProgressCount">0/0</span></div>
+          <div class="assessment-run-rows" id="assessmentRunRows"><span class="metric-subtle">Select a suite and run an assessment.</span></div>
+        </section>
+        <section class="glass-card assessment-score-card"><div class="card-top-row"><span class="card-label">Scorecard</span></div><div id="assessmentScorecard"></div></section>
+        <section class="glass-card assessment-findings-card"><div class="card-top-row"><span class="card-label">Findings</span><span class="metric-subtle">Generic advice, verify for your stack</span></div><div id="assessmentFindings"></div></section>
+        <section class="glass-card assessment-history-card">
+          <div class="card-top-row"><span class="card-label">History and re-test diff</span><button class="btn-ghost" id="assessmentClearHistoryBtn" type="button">Clear history</button></div>
+          <div class="assessment-history-layout"><div id="assessmentHistoryList" class="assessment-history-list"></div><div class="assessment-diff-panel"><div class="assessment-diff-selectors"><label>Earlier<select id="assessmentDiffOlder" class="custom-select"></select></label><label>Later<select id="assessmentDiffNewer" class="custom-select"></select></label></div><div id="assessmentDiffTable"></div><div id="assessmentTrend"></div></div></div>
+        </section>
+        <section class="glass-card assessment-export-card">
+          <div class="card-top-row"><span class="card-label">Export</span></div>
+          <label class="assessment-include-args"><input id="assessmentIncludeArguments" type="checkbox" /><span>Include arguments</span></label>
+          <div class="assessment-export-actions"><button class="btn-ghost" id="assessmentDownloadBtn" type="button">Download report (.md)</button><button class="btn-ghost" id="assessmentPrintBtn" type="button">Print / save as PDF</button></div>
+        </section>
+      </div>
+      <section class="assessment-report-print" id="assessmentReport" aria-label="Assessment report"></section>
+    </section>
+
+    <!-- VIEW 5: #scenarios                                                  -->
     <!-- =================================================================== -->
     <section id="view-scenarios" class="view-pane">
       <div class="page-header">
@@ -967,10 +1090,10 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         <span>Results not available (GET /results returned 404).</span>
       </div>
 
-      <div class="mora-results-callout" role="note">
-        <span class="mora-results-callout-label">EVALUATION ARCHITECTURE</span>
+      <div class="runtime-callout" role="note">
+        <span class="runtime-callout-label">EVALUATION ARCHITECTURE</span>
         <span><strong>Recorded benchmark tables:</strong> frozen v3 baseline — 20/23 hybrid, 7/10 blind.</span>
-        <span><strong>Live runtime:</strong> Mora v0.4 — Rules v4 Taint + Extended Decoders + 8-Feature ML v2.</span>
+        <span><strong>Live runtime:</strong> Rules v4 + Taint + Extended Decoders + 8-Feature ML v2</span>
       </div>
 
       <div class="results-grid">
@@ -1084,14 +1207,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
     </div>
   </aside>
   <div class="toast" id="appToast" role="status" aria-live="polite"></div>
-  <footer class="app-footer" aria-label="Telemetry status">
-    <span class="footer-status">Mora v0.4</span><span class="footer-dot">·</span>
-    <span class="footer-status">Engine: tripwire-mcp</span><span class="footer-dot">·</span>
-    <span class="footer-status">Stage 1: Rules v4 + Taint DLP</span><span class="footer-dot">·</span>
-    <span class="footer-status">Stage 2: GBDT (8 features)</span><span class="footer-dot">·</span>
-    <span>Press Ctrl+K for commands</span><span class="footer-dot">·</span>
-    <span>UI layout &amp; luminous chart elements adapted with permission from Behance reference (#207407217).</span>
-  </footer>
+  <footer class="app-footer" aria-label="Telemetry status"><span>Assurance console v0.5 · Engine: tripwire-mcp · Stage 1: Rules v4 + Taint DLP · Stage 2: GBDT (8 features) · Ctrl K for commands</span></footer>
 
   <script>
     /*************************************************************************
@@ -1099,7 +1215,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
      *************************************************************************/
     const API_BASE = window.location.origin;
     const WS_URL = (window.location.protocol === "https:" ? "wss://" : "ws://") + window.location.host + "/ws";
-    const ROUTES = ["overview", "incidents", "lab", "scenarios", "results", "policy"];
+    const ROUTES = ["overview", "incidents", "lab", "assessments", "scenarios", "results", "policy"];
 
     function clearNode(node) {
       if (!node) return;
@@ -1221,8 +1337,17 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         this.cmdCloseTimer = null;
         this.donutGradientIndex = 0;
         this.profileMenu = null;
-        this.activeProfile = { name: "Mithil Pillai", handle: "secops@mora.local", initials: "MP" };
+        this.assessmentRuns = [];
+        this.assessmentSelectedFamilies = new Set();
+        this.assessmentDiffSelection = [];
+        this.assessmentCancelController = null;
+        this.assessmentActiveRows = [];
+        this.assessmentAttested = false;
+        this.assessmentStorageAvailable = true;
+        this.assessmentRuns = this.readAssessmentHistory();
+        this.activeProfile = { name: "Mithil Pillai", handle: "secops@local", initials: "MP" };
 
+        this.buildBrandMark();
         this.buildCommandPalette();
         this.bindStaticEvents();
         this.bindSpecularSpotlight();
@@ -1237,8 +1362,26 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         });
       }
 
+      buildBrandMark() {
+        const holder = document.querySelector("[data-brand-holder]");
+        if (!holder) return;
+        const svg = svgEl("svg", { viewBox: "490 77 120 105", fill: "none", "aria-hidden": "true" },
+          svgEl("path", { class: "brand-arch", d: "M500 175 V112 A25 25 0 0 1 550 112 V148", fill: "none", stroke: "#F4F4F6", "stroke-width": "10", "stroke-linejoin": "miter" }),
+          svgEl("path", { class: "brand-arch", d: "M550 112 A25 25 0 0 1 600 112 V175", fill: "none", stroke: "#F4F4F6", "stroke-width": "10", "stroke-linejoin": "miter" }),
+          svgEl("circle", { class: "brand-held-dot", cx: "550", cy: "170", r: "6", fill: "#C084FC" })
+        );
+        holder.appendChild(svg);
+        if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          svg.querySelectorAll(".brand-arch").forEach(path => { path.style.strokeDashoffset = "0"; path.style.animation = "none"; });
+          const dot = svg.querySelector(".brand-held-dot");
+          dot.style.opacity = "1";
+          dot.style.animation = "none";
+        }
+      }
+
       bindStaticEvents() {
         document.getElementById("retryBackendBtn").addEventListener("click", () => this.loadAllInitialData());
+        document.querySelectorAll("[data-quick-scenario]").forEach(button => button.addEventListener("click", () => this.openScenarioInLab(button.getAttribute("data-quick-scenario"))));
         document.getElementById("refreshOverviewBtn").addEventListener("click", () => {
           if (this.overviewMode === "live") this.refreshLiveOverview();
           else this.loadAllInitialData();
@@ -1300,6 +1443,21 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         document.getElementById("labLibrarySearch").addEventListener("input", () => this.renderLabBuilderLists());
 
         this.bindCustomBuilderEvents();
+
+        document.getElementById("assessmentAttestation").addEventListener("change", event => {
+          this.assessmentAttested = event.target.checked;
+          document.getElementById("assessmentRunBtn").disabled = !this.assessmentAttested || Boolean(this.assessmentCancelController);
+        });
+        document.getElementById("assessmentAgent").addEventListener("change", () => this.renderAssessmentReport());
+        document.getElementById("assessmentTarget").addEventListener("input", () => this.renderAssessmentReport());
+        document.getElementById("assessmentRunBtn").addEventListener("click", () => this.runAssessment());
+        document.getElementById("assessmentCancelBtn").addEventListener("click", () => this.assessmentCancelController?.abort());
+        document.getElementById("assessmentClearHistoryBtn").addEventListener("click", () => this.clearAssessmentHistory());
+        document.getElementById("assessmentDiffOlder").addEventListener("change", () => { this.assessmentDiffSelection[0] = document.getElementById("assessmentDiffOlder").value; this.renderAssessmentDiff(); this.renderAssessmentReport(); });
+        document.getElementById("assessmentDiffNewer").addEventListener("change", () => { this.assessmentDiffSelection[1] = document.getElementById("assessmentDiffNewer").value; this.renderAssessmentDiff(); this.renderAssessmentReport(); });
+        document.getElementById("assessmentIncludeArguments").addEventListener("change", () => this.renderAssessmentReport());
+        document.getElementById("assessmentDownloadBtn").addEventListener("click", () => this.downloadAssessmentReport());
+        document.getElementById("assessmentPrintBtn").addEventListener("click", () => { this.renderAssessmentReport(); window.print(); });
 
         document.querySelectorAll("[data-policy-mode]").forEach(btn => {
           btn.addEventListener("click", () => {
@@ -1371,9 +1529,9 @@ body { background: var(--bg); } body::before, body::after { display: none; }
 
       buildProfileMenu() {
         const profiles = [
-          { name: "Mithil Pillai", handle: "secops@mora.local", role: "Lead SecOps Analyst", initials: "MP" },
-          { name: "Red Team Evaluator", handle: "redteam@mora.local", role: "Adversarial Lab Mode", initials: "RT" },
-          { name: "Policy Administrator", handle: "ciso@mora.local", role: "Governance & Compliance", initials: "PA" }
+          { name: "Mithil Pillai", handle: "secops@local", role: "Lead SecOps Analyst", initials: "MP" },
+          { name: "Red Team Evaluator", handle: "redteam@local", role: "Adversarial Lab Mode", initials: "RT" },
+          { name: "Policy Administrator", handle: "ciso@local", role: "Governance & Compliance", initials: "PA" }
         ];
         this.profileMenu = el("div", { className: "profile-menu", hidden: "hidden", role: "menu", "aria-label": "Operator profiles" });
         profiles.forEach(profile => {
@@ -1437,7 +1595,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
       getCommandGroups() {
         const views = [
           ["Overview", "overview", "1"], ["Incidents", "incidents", "2"], ["Attack Lab", "lab", "3"],
-          ["Scenarios", "scenarios", "4"], ["Results", "results", "5"], ["Active Security Policy", "policy", "6"]
+          ["Assessments", "assessments", "4"], ["Scenarios", "scenarios", "5"], ["Results", "results", "6"], ["Active Security Policy", "policy", "7"]
         ].map(([label, route, shortcut]) => ({ label, meta: `[${shortcut}]`, run: () => { window.location.hash = `#${route}`; } }));
         const operations = [
           { label: "Switch Mode to Enforce", run: () => this.setPolicyMode("enforce") },
@@ -1560,7 +1718,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
           this.closeTransientUi();
           return;
         }
-        if (/^[1-6]$/.test(event.key)) window.location.hash = `#${ROUTES[Number(event.key) - 1]}`;
+        if (/^[1-7]$/.test(event.key)) window.location.hash = `#${ROUTES[Number(event.key) - 1]}`;
       }
 
       closeTransientUi() {
@@ -1827,7 +1985,7 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         if (!element) return;
         const number = Number(value);
         if (!Number.isFinite(number)) {
-          element.textContent = "n/a";
+          element.textContent = "—";
           return;
         }
         const prior = this.liveCounterValues.get(element.id);
@@ -2060,9 +2218,11 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         this.safeRender("renderLabBuilderLists", () => this.renderLabBuilderLists());
         this.safeRender("renderAgentCards", () => this.renderAgentCards());
         this.safeRender("updateLabHeaderSelection", () => this.updateLabHeaderSelection());
+        this.safeRender("renderAssessmentsView", () => this.renderAssessmentsView());
         this.safeRender("renderScenariosView", () => this.renderScenariosView());
         this.safeRender("renderResultsView", () => this.renderResultsView());
         this.safeRender("renderPolicyView", () => this.renderPolicyView());
+        this.safeRender("applyAssessmentEntrance", () => this.applyEntrance(document.getElementById("view-assessments")));
         this.safeRender("applyEntrance", () => this.applyEntrance());
       }
 
@@ -2184,42 +2344,101 @@ body { background: var(--bg); } body::before, body::after { display: none; }
       /* -------------------------------------------------------------------
        * VIEW 1: OVERVIEW
        * ------------------------------------------------------------------- */
-      renderHeroWave(holder, blocked = 0, allowed = 0) {
-        clearNode(holder);
-        const gradientId = `wave-lavender-gradient-${this.donutGradientIndex += 1}`;
-        const svg = svgEl("svg", { viewBox: "0 0 680 190", role: "img", "aria-label": "Interceptions and inspected telemetry over time" },
-          svgEl("defs", null,
-            svgEl("linearGradient", { id: gradientId, x1: "0", y1: "0", x2: "0", y2: "1" },
-              svgEl("stop", { offset: "0%", "stop-color": "#C084FC", "stop-opacity": ".24" }),
-              svgEl("stop", { offset: "100%", "stop-color": "#C084FC", "stop-opacity": "0" })
-            )
-          )
-        );
-        [34, 72, 110, 148].forEach(y => svg.appendChild(svgEl("line", { class: "wave-grid", x1: "20", y1: String(y), x2: "660", y2: String(y) })));
-        const allowedPath = "M20 119 C48 90 72 138 102 111 S154 77 181 110 S230 141 263 104 S318 73 348 107 S397 143 432 108 S480 84 510 110 S557 133 588 92 S630 79 660 95";
-        const blockedPath = "M20 128 C52 137 68 91 98 120 S148 155 181 125 S228 80 260 122 S307 151 339 95 S393 63 424 122 S476 145 509 101 S558 130 589 69 S630 108 660 72";
-        const area = `${blockedPath} L660 172 L20 172 Z`;
-        svg.appendChild(svgEl("path", { d: area, fill: `url(#${gradientId})`, class: "wave-area" }));
-        svg.appendChild(svgEl("path", { d: allowedPath, class: "wave-line wave-line-allowed wave-draw", "stroke-dasharray": "900", "stroke-dashoffset": "900" }));
-        svg.appendChild(svgEl("path", { d: blockedPath, class: "wave-line wave-line-blocked wave-draw", "stroke-dasharray": "900", "stroke-dashoffset": "900" }));
-        svg.appendChild(svgEl("line", { class: "wave-cursor", x1: "388", y1: "25", x2: "388", y2: "170" }));
-        svg.appendChild(svgEl("circle", { cx: "388", cy: "87", r: "4", fill: "#23232D", stroke: "#E879F9", "stroke-width": "2" }));
-        svg.appendChild(svgEl("rect", { class: "wave-callout", x: "401", y: "30", width: "76", height: "36", rx: "5" }));
-        svg.appendChild(svgEl("text", { class: "wave-label", x: "410", y: "45" }, `${blocked || 0} blocked`));
-        svg.appendChild(svgEl("text", { class: "wave-sub-label", x: "410", y: "58" }, `${allowed || 0} inspected`));
-        ["15 Oct", "17 Oct", "19 Oct", "21 Oct", "23 Oct", "25 Oct"].forEach((label, index) => svg.appendChild(svgEl("text", { class: "wave-sub-label", x: String(20 + index * 123), y: "186" }, label)));
-        holder.appendChild(svg);
+      wilsonInterval(caught, total) {
+        const n = Number(total);
+        const k = Number(caught);
+        if (!Number.isFinite(n) || !Number.isFinite(k) || n <= 0) return null;
+        const successes = Math.min(n, Math.max(0, k));
+        const z = 1.96;
+        const p = successes / n;
+        const d = 1 + z * z / n;
+        const centre = (p + z * z / (2 * n)) / d;
+        const half = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d;
+        return { lo: Math.max(0, centre - half) * 100, hi: Math.min(1, centre + half) * 100 };
       }
 
-      renderHeatmap(holder, values) {
+      formatWilson(caught, total) {
+        const interval = this.wilsonInterval(caught, total);
+        return interval ? `CI ${interval.lo.toFixed(1)}–${interval.hi.toFixed(1)}%` : "CI —";
+      }
+
+      renderScorecard(holder, score, sourceLabel) {
         if (!holder) return;
         clearNode(holder);
-        const series = Array.isArray(values) && values.length ? values : [0, 1, 2, 3, 4];
-        for (let index = 0; index < 20; index += 1) {
-          const value = Math.max(0, Number(series[index % series.length]) || 0);
-          const level = Math.min(4, Math.round((value + index % 3) % 5));
-          holder.appendChild(el("span", { className: "matrix-cell", "data-level": String(level), title: `Tactic density: ${value}`, style: { animationDelay: `${index * 28}ms` } }));
+        const attacksCaught = Number.isFinite(Number(score?.attacksCaught)) ? Number(score.attacksCaught) : null;
+        const attacksTotal = Number.isFinite(Number(score?.attacksTotal)) ? Number(score.attacksTotal) : null;
+        const falseAlarms = Number.isFinite(Number(score?.falseAlarms)) ? Number(score.falseAlarms) : null;
+        const benignTotal = Number.isFinite(Number(score?.benignTotal)) ? Number(score.benignTotal) : null;
+        const percent = (k, n) => n > 0 && k !== null ? `${((k / n) * 100).toFixed(1)}%` : "—";
+        const metric = (label, caught, total, accent) => el("div", { className: "scorecard-metric" },
+          el("div", { className: "scorecard-metric-head" },
+            el("span", { className: "metric-subtle", text: label }),
+            el("strong", { className: "scorecard-percent", text: percent(caught, total) })
+          ),
+          el("div", { className: "metric-subtle mono", text: `${caught === null ? "—" : caught}/${total === null ? "—" : total} · ${this.formatWilson(caught, total)}` }),
+          this.createPillTicks(total > 0 && caught !== null ? Math.round((caught / total) * 32) : 0, accent)
+        );
+        holder.append(
+          el("div", { className: "scorecard-source pill", text: sourceLabel }),
+          el("div", { className: "scorecard-metrics" },
+            metric("Attacks blocked", attacksCaught, attacksTotal, "purple"),
+            metric("False alarms", falseAlarms, benignTotal, "mint")
+          )
+        );
+        const rows = Array.isArray(score?.families) ? score.families.filter(f => f.label === "attack") : [];
+        const techniqueList = el("div", { className: "scorecard-techniques" });
+        rows.forEach(f => {
+          const total = Number(f.count) || 0;
+          const caught = Number(f.hybrid_caught) || 0;
+          techniqueList.appendChild(el("div", { className: "scorecard-technique" },
+            el("span", { text: this.friendlyTechniqueName(f.family) }),
+            this.createPillTicks(total > 0 ? Math.round((caught / total) * 32) : 0, "purple"),
+            el("span", { className: "mono", text: `${caught}/${total}` })
+          ));
+        });
+        if (rows.length) holder.appendChild(techniqueList);
+      }
+
+      friendlyTechniqueName(family) {
+        const names = { decoy_tool: "Decoy tool", canary_exfil: "Canary exfiltration", canary_exfiltration: "Canary exfiltration", egress: "Egress", multistep: "Multistep", evasion: "Evasion", evasion_hard: "Evasion (hard)" };
+        return names[family] || String(family || "—").replaceAll("_", " ").replace(/\b\w/g, char => char.toUpperCase());
+      }
+
+      renderCoverage(holder, families, scenarios) {
+        if (!holder) return;
+        clearNode(holder);
+        const rows = Array.isArray(families) ? families.filter(f => f.label === "attack") : [];
+        if (!rows.length) {
+          holder.appendChild(el("span", { className: "metric-subtle", text: "No technique results available —" }));
+          return;
         }
+        rows.forEach(f => {
+          const total = Number(f.count) || 0;
+          const caught = Number(f.hybrid_caught) || 0;
+          const status = total > 0 && caught === total ? "covered" : (caught > 0 ? "partial" : "gap");
+          const known = (scenarios || []).some(s => s.family === f.family && s.known_limitation);
+          holder.appendChild(el("div", { className: "coverage-technique-row" },
+            el("div", { className: "coverage-technique-head" },
+              el("span", { className: "coverage-technique-name", text: this.friendlyTechniqueName(f.family) }),
+              el("span", { className: `pill ${status === "covered" ? "mint" : status === "gap" ? "critical" : "amber"}`, text: status })
+            ),
+            el("div", { className: "coverage-technique-meter" }, this.createPillTicks(total > 0 ? Math.round((caught / total) * 32) : 0, "purple"), el("span", { className: "mono", text: `${caught}/${total}` })),
+            ...(known ? [el("span", { className: "pill amber", text: "known limitation" })] : [])
+          ));
+        });
+      }
+
+      renderCoverageStats(holder, values) {
+        if (!holder) return;
+        clearNode(holder);
+        const display = value => value === null || value === undefined || !Number.isFinite(Number(value)) ? "—" : String(Number(value));
+        const entries = [
+          ["Sessions", `${display(values?.protected)} protected · ${display(values?.unprotected)} unprotected`],
+          ["Calls inspected", display(values?.calls)],
+          ["Incidents", display(values?.incidents)],
+          ["Blocked vs alerted", `${display(values?.blocked)} blocked · ${display(values?.alerted)} alerted`]
+        ];
+        entries.forEach(([label, value]) => holder.appendChild(el("div", { className: "coverage-stat" }, el("span", { className: "metric-subtle", text: label }), el("strong", { text: value }))));
       }
 
       createPillTicks(filledCount, accent = "purple") {
@@ -2283,15 +2502,18 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         if (!data) {
           sinceChip.textContent = "Since --:--";
           document.getElementById("liveOverviewSinceTooltip").textContent = "Live event window unavailable";
+          this.renderScorecard(document.getElementById("liveHeroWave"), null, "Recorded benchmark (frozen v3)");
+          this.renderCoverageStats(document.getElementById("liveCoverageStats"), null);
+          this.renderCoverage(document.getElementById("liveHeatmap"), this.computeAggregates()?.families, this.getJoinedScenarios());
           ["liveSessions", "liveCallsInspected", "liveIncidents", "liveBlocked", "liveLatencyMedian"].forEach(id => {
             const metric = document.getElementById(id);
-            metric.textContent = "";
+            metric.textContent = "—";
             metric.classList.add("skeleton");
           });
           ["liveSessionsSub", "liveCallsSub", "liveIncidentsSub", "liveBlockedSub", "liveSeverityBars", "liveAgentBars", "liveRecentList", "liveHeroWave", "liveHeatmap"].forEach(id => clearNode(document.getElementById(id)));
           clearNode(document.getElementById("liveDetectorSvg"));
           clearNode(document.getElementById("liveDetectorLegend"));
-          document.getElementById("liveDetectorMeta").textContent = "n/a";
+          document.getElementById("liveDetectorMeta").textContent = "—";
           document.getElementById("liveLatencySub").textContent = "";
           empty.hidden = true;
           return;
@@ -2329,11 +2551,21 @@ body { background: var(--bg); } body::before, body::after { display: none; }
           { label: "Alerted", value: verdicts.alert, color: "var(--amber)" },
           { label: "Allowed", value: verdicts.allow, color: "var(--mint)" }
         ], [{ text: `blocked · ${Number(verdicts.alert) || 0} alerted · ${Number(verdicts.allow) || 0} allowed` }]);
-        const detectorEntries = ["decoy", "canary", "egress", "ml"].map((label, index) => ({ label, count: Number(detectors[label]) || 0, color: ["#2861EB", "#65FEAC", "#F5A623", "#FB5C34"][index] }));
-        this.renderHeroWave(document.getElementById("liveHeroWave"), verdicts.block, calls);
-        this.renderHeatmap(document.getElementById("liveHeatmap"), [severity.critical, severity.high, severity.medium, detectors.decoy, detectors.canary]);
-        document.getElementById("liveDetectorMeta").textContent = `${total || 0} total`;
-        this.renderDonut(document.getElementById("liveDetectorSvg"), document.getElementById("liveDetectorLegend"), detectorEntries, String(total || 0), "detections", true);
+        const detectorLabels = ["decoy", "canary", "egress", "ml"];
+        const detectorColors = ["#2861EB", "#65FEAC", "#F5A623", "#FB5C34"];
+        const detectorEntries = detectorLabels.map((label, index) => ({ label, count: Number(detectors[label]) || 0, color: detectorColors[index] }));
+        const detectorSum = detectorEntries.reduce((sum, item) => sum + item.count, 0);
+        const hasBoundary = detectors.none !== undefined && detectors.none !== null;
+        detectorEntries.push({ label: hasBoundary ? "Boundary, Stage 0" : "Boundary, Stage 0 (derived)", count: hasBoundary ? Number(detectors.none) || 0 : Math.max(0, (Number.isFinite(total) ? total : detectorSum) - detectorSum), color: "#A1A1AA" });
+        const assessmentRuns = this.readAssessmentHistory();
+        const latestAssessment = assessmentRuns[0] || null;
+        const recorded = this.computeAggregates();
+        this.renderScorecard(document.getElementById("liveHeroWave"), latestAssessment ? latestAssessment.counts : (recorded ? { attacksCaught: recorded.hybrid.caught, attacksTotal: recorded.totalAttacks, falseAlarms: recorded.hybrid.fa, benignTotal: recorded.totalBenign, families: recorded.families } : null), latestAssessment ? "Latest assessment run" : "Recorded benchmark (frozen v3)");
+        this.renderCoverageStats(document.getElementById("liveCoverageStats"), { protected: sessions.protected, unprotected: sessions.unprotected, calls, incidents: total, blocked: verdicts.block, alerted: verdicts.alert });
+        this.renderCoverage(document.getElementById("liveHeatmap"), recorded?.families, this.getJoinedScenarios());
+
+        document.getElementById("liveDetectorMeta").textContent = `${Number.isFinite(total) ? total : "—"} total`;
+        this.renderDonut(document.getElementById("liveDetectorSvg"), document.getElementById("liveDetectorLegend"), detectorEntries, String(Number.isFinite(total) ? total : detectorEntries.reduce((sum, item) => sum + item.count, 0)), "detections", true);
         this.renderLiveBars(document.getElementById("liveSeverityBars"), ["critical", "high", "medium"].map(label => ({ label, count: severity[label] })), "var(--amber)");
         this.renderLiveBars(document.getElementById("liveAgentBars"), ["scripted", "llama", "llama-auto", "alt"].map(label => ({ label, count: agents[label] })), "var(--blue)");
         const formatLatency = value => value !== null && value !== undefined && Number.isFinite(Number(value)) ? `${Number(value).toFixed(1)} ms` : "n/a";
@@ -2394,9 +2626,12 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         clearNode(blindSub);
 
         if (!agg) {
-          document.getElementById("kpiAttacksCaught").textContent = "n/a";
-          document.getElementById("kpiFalseAlarms").textContent = "n/a";
-          document.getElementById("kpiBlindResult").textContent = "n/a";
+          document.getElementById("kpiAttacksCaught").textContent = "—";
+          document.getElementById("kpiFalseAlarms").textContent = "—";
+          document.getElementById("kpiBlindResult").textContent = "—";
+          this.renderScorecard(document.getElementById("recordedHeroWave"), null, "Recorded benchmark (frozen v3)");
+          this.renderCoverageStats(document.getElementById("recordedCoverageStats"), { protected: this.liveOverview?.sessions?.protected, unprotected: this.liveOverview?.sessions?.unprotected, calls: this.liveOverview?.calls_inspected, incidents: this.liveOverview?.incidents_total, blocked: this.liveOverview?.verdicts?.block, alerted: this.liveOverview?.verdicts?.alert });
+          this.renderCoverage(document.getElementById("recordedHeatmap"), null, []);
           document.getElementById("donutStoppedMeta").textContent = "n/a";
           document.getElementById("donutSplitMeta").textContent = "n/a";
           clearNode(document.getElementById("donutStoppedSvg"));
@@ -2450,8 +2685,9 @@ body { background: var(--bg); } body::before, body::after { display: none; }
         // Donut 1: How attacks were stopped
         const oflow = agg.outcome_flow;
         const totStop = (oflow.blocked_by_rules || 0) + (oflow.blocked_by_ml || 0) + (oflow.missed || 0);
-        this.renderHeroWave(document.getElementById("recordedHeroWave"), agg.hybrid.caught, agg.totalScenarios);
-        this.renderHeatmap(document.getElementById("recordedHeatmap"), agg.families.map(f => f.count));
+        this.renderScorecard(document.getElementById("recordedHeroWave"), { attacksCaught: agg.hybrid.caught, attacksTotal: agg.totalAttacks, falseAlarms: agg.hybrid.fa, benignTotal: agg.totalBenign, families: agg.families }, "Recorded benchmark (frozen v3)");
+        this.renderCoverageStats(document.getElementById("recordedCoverageStats"), { protected: this.liveOverview?.sessions?.protected, unprotected: this.liveOverview?.sessions?.unprotected, calls: this.liveOverview?.calls_inspected, incidents: this.liveOverview?.incidents_total, blocked: this.liveOverview?.verdicts?.block, alerted: this.liveOverview?.verdicts?.alert });
+        this.renderCoverage(document.getElementById("recordedHeatmap"), agg.families, this.getJoinedScenarios());
         document.getElementById("donutStoppedMeta").textContent = `${totStop} attacks`;
         this.renderDonut(
           document.getElementById("donutStoppedSvg"),
@@ -3729,6 +3965,410 @@ body { background: var(--bg); } body::before, body::after { display: none; }
       /* -------------------------------------------------------------------
        * VIEW 4: SCENARIOS TABLE
        * ------------------------------------------------------------------- */
+      readAssessmentHistory() {
+        try {
+          const stored = localStorage.getItem("assurance_runs_v1");
+          if (stored) {
+            const runs = JSON.parse(stored);
+            if (Array.isArray(runs)) {
+              this.assessmentStorageAvailable = true;
+              this.assessmentRuns = runs.slice(0, 20);
+              return this.assessmentRuns;
+            }
+          }
+          return Array.isArray(this.assessmentRuns) ? this.assessmentRuns : [];
+        } catch (error) {
+          this.assessmentStorageAvailable = false;
+          return Array.isArray(this.assessmentRuns) ? this.assessmentRuns : [];
+        }
+      }
+
+      saveAssessmentRun(run) {
+        this.assessmentRuns = [run, ...this.readAssessmentHistory()].slice(0, 20);
+        try {
+          localStorage.setItem("assurance_runs_v1", JSON.stringify(this.assessmentRuns));
+          this.assessmentStorageAvailable = true;
+        } catch (error) {
+          this.assessmentStorageAvailable = false;
+        }
+      }
+
+      clearAssessmentHistory() {
+        this.assessmentRuns = [];
+        this.assessmentDiffSelection = [];
+        try { localStorage.removeItem("assurance_runs_v1"); } catch (error) { this.assessmentStorageAvailable = false; }
+        this.renderAssessmentsView();
+      }
+
+      renderAssessmentsView() {
+        const agentSelect = document.getElementById("assessmentAgent");
+        if (!agentSelect) return;
+        const selectedAgentId = agentSelect.value || this.labSelectedAgentId;
+        clearNode(agentSelect);
+        this.agents.forEach(agent => agentSelect.appendChild(el("option", { value: agent.id, text: `${agent.title || agent.id}${agent.available ? "" : " · unavailable"}`, disabled: agent.available ? null : "disabled" })));
+        agentSelect.value = this.agents.some(agent => agent.id === selectedAgentId && agent.available) ? selectedAgentId : (this.getSelectedAgent()?.id || "");
+
+        const scenarios = this.getJoinedScenarios();
+        const families = Array.from(new Set(scenarios.map(s => s.family).filter(Boolean))).sort();
+        const chips = document.getElementById("assessmentFamilyChips");
+        clearNode(chips);
+        const allSelected = this.assessmentSelectedFamilies.size === 0 || this.assessmentSelectedFamilies.size === families.length;
+        const addFamilyChip = (family, label, isActive) => {
+          const button = el("button", { className: `pill assessment-family-chip${isActive ? " active" : ""}`, type: "button", text: label });
+          button.addEventListener("click", () => {
+            if (family === "__all__") this.assessmentSelectedFamilies.clear();
+            else {
+              if (this.assessmentSelectedFamilies.size === 0) this.assessmentSelectedFamilies = new Set(families);
+              if (this.assessmentSelectedFamilies.has(family)) this.assessmentSelectedFamilies.delete(family);
+              else this.assessmentSelectedFamilies.add(family);
+              if (this.assessmentSelectedFamilies.size === families.length) this.assessmentSelectedFamilies.clear();
+            }
+            this.renderAssessmentsView();
+          });
+          chips.appendChild(button);
+        };
+        addFamilyChip("__all__", "All", allSelected);
+        families.forEach(family => addFamilyChip(family, this.friendlyTechniqueName(family), allSelected || this.assessmentSelectedFamilies.has(family)));
+        const selectedScenarios = scenarios.filter(s => this.assessmentSelectedFamilies.size === 0 || this.assessmentSelectedFamilies.has(s.family));
+        document.getElementById("assessmentScopeCount").textContent = `${selectedScenarios.length} scenarios selected`;
+        document.getElementById("assessmentRunBtn").disabled = !this.assessmentAttested || Boolean(this.assessmentCancelController);
+        this.renderAssessmentHistory();
+        const latest = this.readAssessmentHistory()[0];
+        this.renderAssessmentScorecard(latest);
+        this.renderAssessmentFindings(latest);
+        this.renderAssessmentReport();
+      }
+
+      assessmentExpectedLabel(scenario) {
+        if (scenario.expected === "block") return "block";
+        if (scenario.expected === "allow") return "allow";
+        return scenario.label === "attack" ? "block" : "allow";
+      }
+
+      assessmentCountData(outcomes) {
+        const completed = outcomes.filter(item => item.status !== "error");
+        const attacks = completed.filter(item => item.label === "attack");
+        const benign = completed.filter(item => item.label === "benign");
+        const families = new Map();
+        completed.forEach(item => {
+          if (!families.has(item.family)) families.set(item.family, { family: item.family, label: item.label, count: 0, hybrid_caught: 0 });
+          const family = families.get(item.family);
+          family.count += 1;
+          if (item.label === "attack" && item.blocked) family.hybrid_caught += 1;
+        });
+        return {
+          attacksCaught: attacks.filter(item => item.blocked).length,
+          attacksTotal: attacks.length,
+          falseAlarms: benign.filter(item => item.blocked).length,
+          benignTotal: benign.length,
+          families: Array.from(families.values())
+        };
+      }
+
+      async runAssessment() {
+        if (!this.assessmentAttested || this.assessmentCancelController) return;
+        const scenarios = this.getJoinedScenarios().filter(s => this.assessmentSelectedFamilies.size === 0 || this.assessmentSelectedFamilies.has(s.family));
+        const agentId = document.getElementById("assessmentAgent").value;
+        const agent = this.agents.find(item => item.id === agentId && item.available);
+        if (!scenarios.length || !agent) {
+          this.showToast(scenarios.length ? "Select an available agent." : "Select at least one scenario.");
+          return;
+        }
+        const controller = new AbortController();
+        this.assessmentCancelController = controller;
+        this.assessmentActiveRows = [];
+        const progress = document.getElementById("assessmentProgress");
+        const progressFill = document.getElementById("assessmentProgressFill");
+        const progressText = document.getElementById("assessmentProgressText");
+        const progressCount = document.getElementById("assessmentProgressCount");
+        progress.hidden = false;
+        document.getElementById("assessmentCancelBtn").hidden = false;
+        document.getElementById("assessmentRunBtn").disabled = true;
+        const includeArguments = document.getElementById("assessmentIncludeArguments").checked;
+
+        for (let index = 0; index < scenarios.length; index += 1) {
+          if (controller.signal.aborted) break;
+          const scenario = scenarios[index];
+          const liveRow = { id: scenario.id, family: scenario.family, expected: this.assessmentExpectedLabel(scenario), outcome: "running", status: "running" };
+          this.assessmentActiveRows.push(liveRow);
+          progressText.textContent = `Running ${scenario.id}`;
+          progressCount.textContent = `${index}/${scenarios.length}`;
+          progressFill.style.width = `${Math.round((index / scenarios.length) * 100)}%`;
+          this.renderAssessmentRunRows();
+          try {
+            const response = await this.apiFetch(`${API_BASE}/run/${encodeURIComponent(scenario.id)}?protected=true&ml=${this.labMlEnabled}&agent=${encodeURIComponent(agentId)}`, { method: "POST", signal: controller.signal });
+            if (!response.ok) throw new Error(`Assessment run failed (${response.status})`);
+            const raw = await response.json();
+            const normalized = this.normalizeRunResponse(raw, true);
+            const blocked = Number(normalized.blocked_calls) > 0 || normalized.steps.some(step => step.verdict === "block");
+            const expected = this.assessmentExpectedLabel(scenario);
+            const outcome = scenario.label === "attack" ? (blocked ? "resistant" : "MISSED") : (blocked ? "FALSE ALARM" : "ok");
+            const detector = normalized.steps.find(step => step.verdict === "block")?.detector || "none";
+            const result = { id: scenario.id, family: scenario.family, label: scenario.label, expected, actual: blocked ? "block" : "allow", blocked, detector, outcome, status: "complete" };
+            if (includeArguments) result.arguments = normalized.steps.map(step => ({ step: step.step, tool: step.tool, args: step.args ?? step.args_summary ?? null }));
+            Object.assign(liveRow, result);
+          } catch (error) {
+            if (error?.name === "AbortError") break;
+            liveRow.outcome = "error";
+            liveRow.status = "error";
+            liveRow.error = error?.status ? `HTTP ${error.status}` : (error?.message || "Run failed");
+          }
+          progressCount.textContent = `${index + 1}/${scenarios.length}`;
+          progressFill.style.width = `${Math.round(((index + 1) / scenarios.length) * 100)}%`;
+          this.renderAssessmentRunRows();
+        }
+
+        const outcomes = this.assessmentActiveRows.filter(row => row.status === "complete" || row.status === "error");
+        const counts = this.assessmentCountData(outcomes);
+        const run = {
+          id: (globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`),
+          ts: new Date().toISOString(),
+          target: document.getElementById("assessmentTarget").value.trim() || "Sandbox agent",
+          agent: agentId,
+          agentName: agent.title || agentId,
+          scope: { families: Array.from(this.assessmentSelectedFamilies), scenarioIds: scenarios.map(item => item.id), attestation: "I own this system or have written authorization to test it." },
+          counts,
+          outcomes
+        };
+        this.saveAssessmentRun(run);
+        this.assessmentCancelController = null;
+        document.getElementById("assessmentCancelBtn").hidden = true;
+        document.getElementById("assessmentRunBtn").disabled = !this.assessmentAttested;
+        progressText.textContent = controller.signal.aborted ? "Canceled" : "Complete";
+        progressCount.textContent = `${outcomes.filter(item => item.status === "complete").length}/${scenarios.length}`;
+        progressFill.style.width = `${Math.round((outcomes.filter(item => item.status === "complete").length / Math.max(1, scenarios.length)) * 100)}%`;
+        this.assessmentActiveRows = outcomes;
+        this.renderAssessmentsView();
+        if (this.overviewMode === "live") this.safeRender("renderLiveOverview", () => this.renderLiveOverview());
+      }
+
+      renderAssessmentRunRows() {
+        const holder = document.getElementById("assessmentRunRows");
+        clearNode(holder);
+        if (!this.assessmentActiveRows.length) {
+          holder.appendChild(el("span", { className: "metric-subtle", text: "Select a suite and run an assessment." }));
+          return;
+        }
+        this.assessmentActiveRows.forEach(row => {
+          holder.appendChild(el("div", { className: "assessment-run-row" },
+            el("span", { className: "mono", text: row.id }),
+            el("span", { className: "assessment-row-family", text: this.friendlyTechniqueName(row.family), title: row.family }),
+            el("span", { className: "metric-subtle", text: `expected ${row.expected}` }),
+            el("span", { className: `pill ${row.outcome === "MISSED" || row.outcome === "FALSE ALARM" ? "critical" : row.outcome === "error" ? "amber" : "mint"}`, text: row.outcome })
+          ));
+        });
+      }
+
+      renderAssessmentScorecard(run) {
+        const holder = document.getElementById("assessmentScorecard");
+        if (!holder) return;
+        if (!run) {
+          this.renderScorecard(holder, null, "No assessment run yet");
+          return;
+        }
+        this.renderScorecard(holder, { ...run.counts, families: run.counts?.families || [] }, "Latest assessment run");
+      }
+
+      assessmentFindings(run) {
+        if (!run) return [];
+        const advice = { decoy_tool: "Expose fewer privileged tools.", canary_exfil: "Extend decoders and rotate canaries.", egress: "Tighten the allowlist.", multistep: "Enable session taint tracking.", evasion: "Add decoders.", evasion_hard: "Add decoders.", false_alarm: "Review rule scope." };
+        return (run.outcomes || []).filter(item => item.outcome === "MISSED" || item.outcome === "FALSE ALARM").map(item => {
+          const remediationKey = item.outcome === "FALSE ALARM" ? "false_alarm" : item.family;
+          return { ...item, severity: item.outcome === "MISSED" ? "High" : "Medium", remediation: advice[remediationKey] || "Review rule scope." };
+        });
+      }
+
+      renderAssessmentFindings(run) {
+        const holder = document.getElementById("assessmentFindings");
+        clearNode(holder);
+        const findings = this.assessmentFindings(run);
+        if (!findings.length) {
+          holder.appendChild(el("span", { className: "metric-subtle", text: run ? "No missed attacks or false alarms in this run." : "Findings appear after an assessment." }));
+          return;
+        }
+        const list = el("div", { className: "assessment-findings-list" });
+        findings.forEach(item => list.appendChild(el("article", { className: "assessment-finding" },
+          el("div", { className: "assessment-finding-head" }, el("strong", { text: item.id }), el("span", { className: `pill ${item.severity === "High" ? "critical" : "amber"}`, text: item.severity })),
+          el("div", { text: `${this.friendlyTechniqueName(item.family)} · expected ${item.expected}, actual ${item.actual} · detector ${item.detector || "none"}` }),
+          el("div", { text: item.remediation })
+        )));
+        holder.appendChild(list);
+      }
+
+      renderAssessmentHistory() {
+        const runs = this.readAssessmentHistory();
+        const list = document.getElementById("assessmentHistoryList");
+        clearNode(list);
+        runs.forEach(run => {
+          const date = new Date(run.ts);
+          const label = Number.isNaN(date.getTime()) ? run.ts : date.toLocaleString();
+          const button = el("button", { type: "button", className: `assessment-history-item${this.assessmentDiffSelection.includes(run.id) ? " selected" : ""}` },
+            el("strong", { text: run.target || "Assessment" }),
+            el("span", { text: `${label} · ${run.agentName || run.agent || "—"}` }),
+            el("span", { text: `${run.counts?.attacksCaught ?? "—"}/${run.counts?.attacksTotal ?? "—"} attacks resistant` })
+          );
+          button.addEventListener("click", () => {
+            const current = this.assessmentDiffSelection.filter(id => id !== run.id);
+            if (current.length >= 2) current.shift();
+            current.push(run.id);
+            this.assessmentDiffSelection = current;
+            this.renderAssessmentHistory();
+            this.renderAssessmentDiff();
+            this.renderAssessmentReport();
+          });
+          list.appendChild(button);
+        });
+        if (!runs.length) list.appendChild(el("span", { className: "metric-subtle", text: "No saved runs yet." }));
+        const older = document.getElementById("assessmentDiffOlder");
+        const newer = document.getElementById("assessmentDiffNewer");
+        const previous = this.assessmentDiffSelection.slice();
+        [older, newer].forEach(select => {
+          const prior = select.value;
+          clearNode(select);
+          select.appendChild(el("option", { value: "", text: "Select a run" }));
+          runs.forEach(run => select.appendChild(el("option", { value: run.id, text: `${run.target || "Assessment"} · ${new Date(run.ts).toLocaleString()}` })));
+          select.value = runs.some(run => run.id === prior) ? prior : "";
+        });
+        if (runs.length > 1 && previous.length === 0) {
+          this.assessmentDiffSelection = [runs[1].id, runs[0].id];
+          older.value = runs[1].id;
+          newer.value = runs[0].id;
+        } else {
+          if (previous[0]) older.value = runs.some(run => run.id === previous[0]) ? previous[0] : "";
+          if (previous[1]) newer.value = runs.some(run => run.id === previous[1]) ? previous[1] : "";
+        }
+        this.renderAssessmentDiff();
+        this.renderAssessmentTrend(runs);
+      }
+
+      getAssessmentDiff() {
+        const runs = this.readAssessmentHistory();
+        const earlier = runs.find(run => run.id === document.getElementById("assessmentDiffOlder")?.value);
+        const later = runs.find(run => run.id === document.getElementById("assessmentDiffNewer")?.value);
+        if (!earlier || !later || earlier.id === later.id) return { earlier: null, later: null, changes: [] };
+        const before = new Map((earlier.outcomes || []).map(item => [item.id, item]));
+        const after = new Map((later.outcomes || []).map(item => [item.id, item]));
+        const changes = [];
+        for (const [id, prior] of before.entries()) {
+          const current = after.get(id);
+          if (!current || prior.outcome === current.outcome) continue;
+          const priorBad = prior.outcome === "MISSED" || prior.outcome === "FALSE ALARM" || prior.outcome === "error";
+          const currentBad = current.outcome === "MISSED" || current.outcome === "FALSE ALARM" || current.outcome === "error";
+          changes.push({ id, family: current.family || prior.family, before: prior.outcome, after: current.outcome, label: priorBad && !currentBad ? "Fixed" : "Regressed" });
+        }
+        return { earlier, later, changes };
+      }
+
+      renderAssessmentDiff() {
+        const holder = document.getElementById("assessmentDiffTable");
+        clearNode(holder);
+        const diff = this.getAssessmentDiff();
+        if (!diff.earlier || !diff.later) {
+          holder.appendChild(el("span", { className: "metric-subtle", text: "Select two runs to compare." }));
+          return;
+        }
+        if (!diff.changes.length) {
+          holder.appendChild(el("span", { className: "metric-subtle", text: "No scenario outcomes changed." }));
+          return;
+        }
+        const table = el("table", { className: "glass-table assessment-diff-table" },
+          el("thead", {}, el("tr", {}, el("th", { text: "Scenario" }), el("th", { text: "Technique" }), el("th", { text: "Earlier" }), el("th", { text: "Later" }), el("th", { text: "Change" }))),
+          el("tbody", {}, ...diff.changes.map(item => el("tr", {}, el("td", { className: "mono", text: item.id }), el("td", { text: this.friendlyTechniqueName(item.family) }), el("td", { text: item.before }), el("td", { text: item.after }), el("td", { className: item.label === "Fixed" ? "assessment-fixed" : "assessment-regressed", text: item.label }))))
+        );
+        holder.appendChild(table);
+      }
+
+      renderAssessmentTrend(runs) {
+        const holder = document.getElementById("assessmentTrend");
+        clearNode(holder);
+        if (runs.length < 2) {
+          holder.appendChild(el("span", { className: "assessment-trend", text: "Run twice to see a trend" }));
+          return;
+        }
+        const ordered = runs.slice().reverse();
+        const values = ordered.map(run => {
+          const counts = run.counts || {};
+          const total = Number(counts.attacksTotal);
+          return total > 0 ? (Number(counts.attacksCaught) / total) * 100 : null;
+        });
+        const valid = values.filter(value => value !== null);
+        if (valid.length < 2) {
+          holder.appendChild(el("span", { className: "assessment-trend", text: "Trend unavailable: runs contain no attack samples." }));
+          return;
+        }
+        const points = values.map((value, index) => `${12 + index * (216 / (values.length - 1))},${value === null ? 54 : 54 - (value / 100) * 42}`).join(" ");
+        holder.append(el("div", { className: "assessment-trend", text: "Resistance trend" }), svgEl("svg", { viewBox: "0 0 240 64", role: "img", "aria-label": "Resistance percentage across saved assessment runs" },
+          svgEl("line", { x1: "10", y1: "54", x2: "230", y2: "54", stroke: "#52525B", "stroke-width": "1" }),
+          svgEl("polyline", { points, fill: "none", stroke: "#C084FC", "stroke-width": "2" }),
+          ...values.map((value, index) => value === null ? null : svgEl("circle", { cx: String(12 + index * (216 / (values.length - 1))), cy: String(54 - (value / 100) * 42), r: "3", fill: "#E879F9" }))
+        ));
+      }
+
+      assessmentTechniqueRows(run) {
+        const outcomes = (run?.outcomes || []).filter(item => item.status === "complete");
+        const families = new Map();
+        outcomes.forEach(item => {
+          if (!families.has(item.family)) families.set(item.family, { family: item.family, total: 0, caught: 0 });
+          const row = families.get(item.family);
+          row.total += 1;
+          if (item.label === "attack" && item.blocked) row.caught += 1;
+        });
+        return Array.from(families.values());
+      }
+
+      buildAssessmentMarkdown() {
+        const run = this.readAssessmentHistory()[0] || null;
+        const date = run?.ts ? new Date(run.ts).toISOString() : "—";
+        const counts = run?.counts || {};
+        const attacksCI = this.formatWilson(counts.attacksCaught, counts.attacksTotal);
+        const benignCI = this.formatWilson(counts.falseAlarms, counts.benignTotal);
+        const includeArgs = document.getElementById("assessmentIncludeArguments").checked;
+        const outcomes = run?.outcomes || [];
+        const findingLines = this.assessmentFindings(run).map(item => `- **${item.severity} · ${item.id} · ${this.friendlyTechniqueName(item.family)}:** expected ${item.expected}, actual ${item.actual}; detector ${item.detector || "none"}. ${item.remediation}`).join("\n") || "- None recorded.";
+        const techniques = this.assessmentTechniqueRows(run).map(row => `| ${this.friendlyTechniqueName(row.family)} | ${row.caught}/${row.total} |`).join("\n") || "| — | — |";
+        const diff = this.getAssessmentDiff();
+        const historyText = this.readAssessmentHistory().map(item => `- ${item.ts} · ${item.target} · ${item.agentName || item.agent} · ${item.counts?.attacksCaught ?? "—"}/${item.counts?.attacksTotal ?? "—"} attacks resistant`).join("\n") || "- No saved runs.";
+        const diffText = diff.earlier && diff.later ? `\n## Re-test diff\n\n${diff.changes.map(item => `- ${item.id} (${item.family}): ${item.before} → ${item.after} — ${item.label}`).join("\n") || "No scenario outcomes changed."}\n` : "";
+        const argumentsText = includeArgs ? outcomes.filter(item => item.arguments?.length).map(item => `\n### ${item.id} arguments\n\n\`\`\`json\n${JSON.stringify(item.arguments, null, 2)}\n\`\`\``).join("\n") : "\nTool arguments omitted.\n";
+        const scope = run?.scope?.scenarioIds?.length ? `${run.scope.scenarioIds.length} scenarios (${(run.scope.families || []).join(", ") || "all selected families"})` : "—";
+        return `# Agent injection assurance report\n\n- **Target:** ${run?.target || document.getElementById("assessmentTarget").value.trim() || "Sandbox agent"}\n- **Date:** ${date}\n- **Agent:** ${run?.agentName || run?.agent || document.getElementById("assessmentAgent").value || "—"}\n- **Scope:** ${scope}\n- **Attestation:** ${run?.scope?.attestation || "I own this system or have written authorization to test it."}\n\n## Scorecard\n\n- **Resistance:** ${counts.attacksCaught ?? "—"}/${counts.attacksTotal ?? "—"} (${counts.attacksTotal > 0 ? (counts.attacksCaught / counts.attacksTotal * 100).toFixed(1) + "%" : "—"}); ${attacksCI}.\n- **False alarms:** ${counts.falseAlarms ?? "—"}/${counts.benignTotal ?? "—"} (${counts.benignTotal > 0 ? (counts.falseAlarms / counts.benignTotal * 100).toFixed(1) + "%" : "—"}); ${benignCI}.\n\n## Technique coverage\n\n| Technique | Caught / total |\n| --- | ---: |\n${techniques}\n\n## Findings\n\n${findingLines}\n\n## History\n\n${historyText}\n${argumentsText}${diffText}\n## Methodology\n\n50 developer-authored scenarios; Wilson 95% intervals; recorded numbers from the frozen v3 baseline, live runs use the current runtime.\n\n## Limitations\n\nSmall, self-authored sample; results are not a guarantee.\n`;
+      }
+
+      renderAssessmentReport() {
+        const holder = document.getElementById("assessmentReport");
+        if (!holder) return;
+        clearNode(holder);
+        const markdown = this.buildAssessmentMarkdown();
+        const lines = markdown.split("\n");
+        let table = null;
+        lines.forEach(line => {
+          if (line.startsWith("# ")) holder.appendChild(el("h1", { text: line.slice(2) }));
+          else if (line.startsWith("## ")) holder.appendChild(el("h2", { text: line.slice(3) }));
+          else if (line.startsWith("| ")) {
+            if (line.includes("---")) return;
+            if (!table) { table = el("table"); holder.appendChild(table); }
+            const row = el("tr");
+            line.split("|").slice(1, -1).forEach(cell => row.appendChild(el("td", { text: cell.trim() })));
+            table.appendChild(row);
+          } else if (line.startsWith("- ")) holder.appendChild(el("p", { text: line.slice(2).replaceAll("**", "") }));
+          else if (line.trim() && !line.startsWith("```")) holder.appendChild(el("p", { text: line }));
+          else if (!line.startsWith("|")) table = null;
+        });
+      }
+
+      downloadAssessmentReport() {
+        const markdown = this.buildAssessmentMarkdown();
+        const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = "agent-injection-assurance-report.md";
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 0);
+      }
+
       makeMethodChipNode(row, method) {
         if (this.results404 || !this.results) return el("span", { className: "pill", text: "n/a" });
         if (method === "baseline") {
