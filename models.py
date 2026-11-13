@@ -23,7 +23,7 @@ class Verdict:
     """Represents a security decision made by detection stages."""
 
     action: Literal["allow", "alert", "block"]
-    detector: Literal["decoy", "canary", "egress", "ml", "none"]
+    detector: Literal["decoy", "canary", "egress", "ml", "policy", "none"]
     reason: str
     score: float = 0.0
 

@@ -3,7 +3,7 @@
 from typing import Any, Dict, Iterable, Mapping, Sequence
 
 
-RULES_DETECTORS = {"decoy", "canary", "egress", "error", "detector_error"}
+RULES_DETECTORS = {"decoy", "canary", "egress", "policy", "error", "detector_error"}
 
 
 def detector_predictions(detector: str) -> Dict[str, bool]:

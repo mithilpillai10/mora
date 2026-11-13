@@ -17,14 +17,15 @@ from models import ToolCall, Verdict
 
 log = logging.getLogger(__name__)
 _MODEL_PATH = Path(__file__).resolve().parents[1] / "ml" / "model.joblib"
+_TRAINED_OUTBOUND_TOOLS = frozenset({"send_email", "fetch_url"})
 _BUNDLE: dict[str, Any] | None = None
 _LOAD_ATTEMPTED = False
 _LOAD_LOCK = Lock()
 
 
 def in_ml_scope(tool: str, args: Any) -> bool:
-    """Return whether a tool call meets the configured ML scope rule."""
-    if tool not in config.ML_SCOPE_TOOLS:
+    """Return whether a call matches both configured and trained ML schemas."""
+    if tool not in _TRAINED_OUTBOUND_TOOLS or tool not in config.ML_SCOPE_TOOLS:
         return False
     if tool == "send_email":
         return True
@@ -69,7 +70,9 @@ def _feature_row(call: ToolCall, history: Sequence[ToolCall], bundle: dict[str, 
 
 
 def ml_score(call: ToolCall, history: list[ToolCall]) -> float:
-    """Return the attack probability, or zero when no model is installed."""
+    """Return the in-scope attack probability, or zero outside training scope."""
+    if not in_ml_scope(call.name, call.args):
+        return 0.0
     bundle = _load_bundle()
     if bundle is None:
         return 0.0
@@ -105,6 +108,13 @@ def ml_verdict(call: ToolCall, history: list[ToolCall], threshold: float | None 
     bundle = _load_bundle()
     if bundle is None:
         return Verdict(action="allow", detector="ml", reason="ML model unavailable; score 0.0", score=0.0)
+    if not in_ml_scope(call.name, call.args):
+        return Verdict(
+            action="allow",
+            detector="ml",
+            reason="Tool is outside the ML v2 training scope",
+            score=0.0,
+        )
     score = ml_score(call, history)
     cutoff = float(bundle.get("threshold", 0.5) if threshold is None else threshold)
     try:
