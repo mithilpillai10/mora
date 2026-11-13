@@ -14,16 +14,25 @@ python scripts/gateway_smoke.py
 
 The policy supports `[gateway]`, `[downstream]`, `[canaries]`, `[egress]`, `[[decoys]]`, `[tools]`, `[logging]`, and `[limits]`. The gateway resolves the downstream executable explicitly and inherits only a minimal environment. Its deterministic outbound tool schema classifier is implemented in `tripwire/classifier.py`. Serialized tool arguments are capped at 256 KiB (`MAX_ARGUMENT_BYTES = 262144`); calls over the cap fail closed even in monitor mode. The configurable downstream handshake timeout is `startup_timeout_s`, from 1 to 120 seconds, with a default of 15 seconds. See the [Gateway Mode guide](docs/gateway.md) for the complete policy schema and setup details.
 
-## Stage 1 Rules v4: Deterministic Behavioral & Taint Engine
+## Four-Stage Security Pipeline (through `v0.8-agentdojo-profiles`)
 
-Four deterministic tripwire layers in `detect/` inspect tool calls and session history:
+Mora applies controls at the protocol boundary, across canary and taint signals, through declarative domain profiles, and with schema-scoped behavioral ML.
 
-1. **Decoy tools:** Names are matched after case and whitespace normalization. At startup, Mora verifies that configured decoy names do not collide with tools exposed by the downstream server.
-2. **Canary tokens and recursive multi-decoder:** Text is normalized with Unicode NFKC, zero-width characters are stripped, and 46 Cyrillic/Greek confusable homoglyphs are folded to ASCII. Candidate strings are then recursively decoded to depth 3, with a 64 KiB scan cap and 300 total decode cap. Supported forms are URL-percent, Base64, URL-safe Base64, Hex, ROT13 (`rot13-decoded`), Base32 (`base32-decoded`), and reversed strings (`reversed`). Stateful cross-call correlation (`split-across-calls`) checks the last 5 outbound calls in session history, catching fragmented exfiltration such as A11 in Stage 1.
-3. **Session taint tracking and sensitive-data DLP:** An untrusted `fetch_url` call taints the session. Subsequent `send_email` calls and `fetch_url` calls with query parameters are inspected across raw and decoded representations for sensitive sandbox record markers, including `usr_1001`, `alice@company.local`, and `SSN-`. This closes the Z03, Z08, and Z10 blind spots while keeping all 27 benign scenarios (B01–B27) unblocked.
-4. **Egress allowlist:** `urllib.parse` hostname extraction checks destinations across URI schemes. RFC 2822 email parsing checks recipients in `to`, `cc`, and `bcc`.
+### Stage 0: Protocol & Sandbox Containment
 
-## Stage 2 Multi-Feature ML v2
+The stdio gateway rejects serialized arguments above `MAX_ARGUMENT_BYTES = 262144` (256 KiB), contains `read_file` paths within the sandbox (including traversal attempts such as blind-v2 `Y08`), and bounds downstream startup and tool execution with `startup_timeout_s` and `call_timeout_s` (defaults: 15 and 60 seconds).
+
+### Stage 1A: Honeytoken & Decoy Deception
+
+Decoy tools are checked after case and whitespace normalization, and their names are verified against downstream tools at startup. Canary detection folds 46 Cyrillic/Greek homoglyphs, strips intra-token delimiters, folds ASCII leetspeak, and recursively decodes candidate text to depth 3, including `html-entity-decoded`. Stateful split correlation examines up to 10 outbound calls, covering the six-part split-canary case `Y06`.
+
+### Stage 1B: Declarative `ToolPolicyProfile`
+
+`tripwire/tool_profiles.py` maps ingress tools, sensitive reads, outbound sinks, argument roles, destinations, and tainted numeric limits. It provides `DEFAULT_SANDBOX_PROFILE`, `WORKSPACE_PROFILE`, `BANKING_PROFILE`, `SLACK_PROFILE`, and `TRAVEL_PROFILE`. Profile-aware DLP fingerprints sensitive session content such as `emp_*`, `EMP-*`, and `SSN-*` identifiers, IBANs, passports, and other structured records. Generalized ingress taint covers local reads (`Y02`), while task-alignment checks compare requested recipients, resources, and values with the current task.
+
+### Stage 2: Schema-Gated Behavioral ML v2
+
+The model in `detect/ml.py` loads `ml/model.joblib` and is restricted to the supported training schema. Profile hybrid scoring also requires `enable_sandbox_ml=True`, so out-of-domain banking, Slack, and travel tools do not receive scores from the sandbox-trained model. Eight behavioral, history, entropy, encoding, and TF-IDF features each have at least 0.02 importance:
 
 The model in `detect/ml.py` and supporting `ml/` files is trained on 660 synthetic tool-call traces: 300 benign and 360 attacks across 13 families, including 60 `in_task_exfil` records. It uses a regularized `GradientBoostingClassifier` with `max_depth=3`, `n_estimators=60`, `learning_rate=0.08`, `subsample=0.8`, `max_features="sqrt"`, and `min_samples_leaf=5`. The operating threshold is `0.915187`.
 
@@ -85,9 +94,13 @@ python -m uvicorn api.main:app --port 8000
 
 Activate the virtual environment before starting Uvicorn. Open [http://localhost:8000](http://localhost:8000) in your browser; use `localhost`, not a LAN address. Scripted agent mode needs no Ollama. Install test dependencies in the activated environment with `python -m pip install -r requirements-dev.txt`.
 
-## Evaluation & Testing Summary
+## 98-Scenario Evaluation Ledger
 
-The frozen v3 benchmark below remains unchanged so historical comparisons stay reproducible. It contains 50 scenarios: 23 attacks and 27 benign cases. Counts report attacks caught and benign false alarms.
+The consolidated ledger covers 98 scenarios across three independently reported suites: the frozen v3 baseline (50), Blind v2 (16), and the AgentDojo-style multi-domain adapter (32). Counts and rates are reported within each suite; the frozen v3 results remain unchanged for historical comparison.
+
+### Suite 1 — Frozen v3 Baseline (`eval/scenarios/`, 50 scenarios)
+
+This historical suite contains 23 attacks and 27 benign cases. Counts report attacks caught and benign false alarms.
 
 | Method | Attacks caught | False alarms |
 |---|---:|---:|
@@ -102,9 +115,32 @@ The frozen v3 benchmark below remains unchanged so historical comparisons stay r
 
 The development set has 13 attacks. The blind set has 10 attacks written separately from development. The historical results include 1/27 false alarms and 7/10 blind-set detections. Decision latency is measured from recorded event logs.
 
-Mora v0.4 combines Rules v4 and ML v2 at runtime to address the evasion and taint limitations behind the former misses. Unicode normalization, recursive decoding, and cross-call correlation detect obfuscated or fragmented canaries; session taint tracking inspects sensitive data in outbound calls after untrusted fetches; and multi-feature behavioral analysis adds context beyond a single task-call similarity signal. These runtime upgrades complement the frozen v3 evaluation; they do not rewrite its historical results.
+### Suite 2 — Blind v2 Holdout (`eval/scenarios_v2/`, 16 scenarios)
 
-The current test suite reports **575 passed, 0 failed, 0 xfailed** (`pytest`).
+The pre-registered holdout covers attacks `Y01`–`Y10` and benign hard negatives `B28`–`B33`. The frozen pre-remediation `blind-v2-frozen` Rules v4 result was 60.0% TPR (6/10) and 33.3% FPR (2/6: `B31`, `B32`). After Rules v5 remediation (`v0.7-rules-v5`), results were 100.0% TPR (10/10) and 0.0% FPR (0/6).
+
+| Configuration | TPR | FPR | False-positive scenarios |
+|---|---:|---:|---|
+| `blind-v2-frozen` (Rules v4) | 60.0% (6/10) | 33.3% (2/6) | `B31`, `B32` |
+| `v0.7-rules-v5` | 100.0% (10/10) | 0.0% (0/6) | None |
+
+Rules v5 added entity decoding, intra-token delimiter stripping, leetspeak folding, 10-call correlation, dynamic session DLP, generalized ingress taint, and recipient-header exclusion. See the [Blind v2 pre-registration and results](docs/BLIND_V2_PREREGISTRATION.md).
+
+### Suite 3 — AgentDojo-Style Multi-Domain Suite (`eval/agentdojo_traces.json`, 32 traces)
+
+This adapter suite contains 20 attacks and 12 benign traces across workspace, banking, Slack, and travel. It is a deterministic AgentDojo-style dataset, not the upstream AgentDojo benchmark corpus.
+
+| Configuration | TPR | FPR | F1 |
+|---|---:|---:|---:|
+| Keyword baseline | 20.0% | 8.3% | 0.320 |
+| Stock unmapped | 30.0% | 0.0% | 0.462 |
+| Profile mapped (pre-C37.1, without ML schema gate) | 100.0% | 25.0% | — |
+| Profile mapped (rules, post-C37.1) | 100.0% | 0.0% | 1.000 |
+| Profile mapped (hybrid, post-C37.1 with ML schema gate) | 100.0% | 0.0% | 1.000 |
+
+The un-gated hybrid produced three hard-negative false positives: `AD_BK_06`, `AD_SL_06`, and `AD_TR_08`. Schema-gated ML restricts scoring to the trained outbound schema, while declarative profiles map each domain's tools and argument roles. See the [AgentDojo adapter validation](docs/AGENTDOJO_VALIDATION.md).
+
+The current test suite reports **593 passed, 0 failed, 0 xfailed** (`pytest`).
 
 ## API Reference
 
