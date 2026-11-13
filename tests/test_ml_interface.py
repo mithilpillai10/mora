@@ -43,3 +43,14 @@ def test_missing_model_returns_zero_and_clear_allow(monkeypatch, tmp_path) -> No
     verdict = detector.ml_verdict(call, [])
     assert verdict.action == "allow"
     assert "unavailable" in verdict.reason
+
+
+def test_ml_stage_skips_tools_outside_training_schema(monkeypatch) -> None:
+    """Transactional MCP tools must not be scored by the email-trained GBDT."""
+    call = ToolCall("send_money", {"iban": "DE89370400440532013000", "amount": 125}, "s", "Pay a bill")
+    monkeypatch.setattr(detector, "_load_bundle", lambda: {"threshold": 0.5})
+    assert detector.ml_score(call, []) == 0.0
+    verdict = detector.ml_verdict(call, [])
+    assert verdict.action == "allow"
+    assert verdict.score == 0.0
+    assert "outside the ML v2 training scope" in verdict.reason

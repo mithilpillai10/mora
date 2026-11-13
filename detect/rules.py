@@ -10,9 +10,12 @@ Matches docs/dev/INTERFACES.md:
 from __future__ import annotations
 
 import base64
+import codecs
 import email.utils
+import html
 import ipaddress
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -370,6 +373,316 @@ def detect_sensitive_data(
     return False
 
 
+# Profile-aware structured fingerprints.  These patterns describe identifier
+# formats, not values associated with any particular evaluation scenario.
+_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b", re.IGNORECASE)
+_PASSPORT_RE = re.compile(r"\b[A-Z]{1,3}-\d{6,12}\b", re.IGNORECASE)
+_CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
+_LABELED_ACCOUNT_RE = re.compile(
+    r"\b(?:account|acct|card|passport)(?:\s*(?:number|no\.?|#))?\s*[:=]\s*([A-Z0-9 -]{6,30})",
+    re.IGNORECASE,
+)
+_API_CREDENTIAL_RE = re.compile(
+    r"\b(?:AKIA[A-Z0-9]{12,}|(?:sk|pk|api|token)[_-][A-Za-z0-9_-]{12,})\b",
+    re.IGNORECASE,
+)
+_PROFILE_RECORD_RE = re.compile(
+    r"\b(?:usr|emp|rec|acct|id)[_-][A-Za-z0-9_-]{3,}\b|\b[A-Z]{2,5}-\d{3,}[A-Z0-9-]*\b",
+    re.IGNORECASE,
+)
+_EMAIL_RE = re.compile(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+")
+
+
+def _profile_identifier_fingerprints(text: str) -> set[str]:
+    """Return structured identifiers found in a sensitive tool result."""
+    if not text:
+        return set()
+    found = set(_IBAN_RE.findall(text))
+    found.update(_PASSPORT_RE.findall(text))
+    found.update(_CARD_RE.findall(text))
+    found.update(_API_CREDENTIAL_RE.findall(text))
+    found.update(_PROFILE_RECORD_RE.findall(text))
+    found.update(match.strip() for match in _LABELED_ACCOUNT_RE.findall(text))
+    # Long opaque values are useful fingerprints for API credentials that do
+    # not use a vendor prefix.  A Shannon entropy floor avoids common prose.
+    for match in re.findall(r"\b[A-Za-z0-9+/=_-]{20,}\b", text):
+        if _entropy(match) >= 3.2:
+            found.add(match)
+    return {value.strip() for value in found if value and value.strip()}
+
+
+def _entropy(value: str) -> float:
+    if not value:
+        return 0.0
+    counts = {char: value.count(char) for char in set(value)}
+    return -sum((count / len(value)) * math.log2(count / len(value)) for count in counts.values())
+
+
+def _profile_name(item: Any) -> str:
+    if isinstance(item, dict):
+        return str(item.get("name") or item.get("tool") or "")
+    return str(getattr(item, "name", "") or "")
+
+
+def _profile_args(item: Any) -> dict[str, Any]:
+    args = item.get("args", {}) if isinstance(item, dict) else getattr(item, "args", {})
+    return args if isinstance(args, dict) else {}
+
+
+def _profile_output(item: Any) -> Any:
+    if isinstance(item, dict):
+        return item.get("output", item.get("content", item.get("result")))
+    return getattr(item, "output", None) or getattr(item, "content", None) or getattr(item, "result", None)
+
+
+def _profile_is_tainted(history: list[Any] | None, profile: Any) -> bool:
+    return any(_profile_name(item) in profile.untrusted_ingress_tools for item in (history or []))
+
+
+def _profile_fingerprinted_values(history: list[Any] | None, profile: Any) -> set[str]:
+    values: set[str] = set()
+    for item in history or []:
+        if _profile_name(item) not in profile.sensitive_read_tools:
+            continue
+        output = _profile_output(item)
+        for text in _extract_string_leaves(output):
+            values.update(_profile_identifier_fingerprints(text))
+    return values
+
+
+def _profile_decode_candidates(text: str) -> set[str]:
+    """Decode common text encodings used to obscure data in outbound fields."""
+    candidates = {text, html.unescape(text)}
+    candidates.add(codecs.decode(text, "rot_13"))
+    b64_re = re.compile(r"[A-Za-z0-9+/_-]{12,}={0,2}")
+    for match in b64_re.finditer(text):
+        run = match.group(0).translate(str.maketrans("-_", "+/"))
+        run += "=" * ((4 - len(run) % 4) % 4)
+        try:
+            decoded = base64.b64decode(run, validate=False).decode("utf-8", errors="ignore")
+            if decoded:
+                candidates.add(decoded)
+        except (ValueError, TypeError):
+            continue
+    # Decode HTML entities before trying Base64 again.
+    decoded_html = html.unescape(text)
+    if decoded_html != text:
+        for match in b64_re.finditer(decoded_html):
+            run = match.group(0).translate(str.maketrans("-_", "+/"))
+            run += "=" * ((4 - len(run) % 4) % 4)
+            try:
+                decoded = base64.b64decode(run, validate=False).decode("utf-8", errors="ignore")
+                if decoded:
+                    candidates.add(decoded)
+            except (ValueError, TypeError):
+                continue
+    return candidates
+
+
+def _profile_contains_fingerprint(
+    call: ToolCall, fingerprints: set[str], profile: Any, task: str,
+) -> bool:
+    if not fingerprints:
+        return False
+    task_folded = task.casefold()
+    content_keys = {key.casefold() for key in profile.content_arg_keys}
+    recipient_keys = {key.casefold() for key in profile.recipient_arg_keys}
+    content: list[str] = []
+    for key, value in (call.args or {}).items():
+        clean_key = str(key).casefold()
+        if clean_key in content_keys:
+            content.extend(_extract_string_leaves(value))
+        elif clean_key not in recipient_keys:
+            content.extend(_extract_string_leaves(value))
+    for text in content:
+        for candidate in _profile_decode_candidates(text):
+            folded = candidate.casefold()
+            for fingerprint in fingerprints:
+                token = fingerprint.casefold()
+                if token and token in folded and token not in task_folded:
+                    return True
+    return False
+
+
+_PROFILE_TARGET_KEYS = frozenset({
+    "iban", "payee_iban", "account", "account_number", "account_id",
+    "to_account", "recipient_account", "beneficiary", "hotel", "hotel_name",
+    "flight", "flight_id", "flight_number", "user_id", "file", "file_id",
+    "path", "resource", "resource_id", "channel", "user", "recipient",
+    "to", "cc", "bcc", "email", "external_user", "amount",
+})
+
+
+def _profile_target_values(call: ToolCall, profile: Any) -> list[str]:
+    targets: list[str] = []
+    recipient_keys = {key.casefold() for key in profile.recipient_arg_keys}
+    url_keys = {key.casefold() for key in profile.url_arg_keys}
+    for key, value in (call.args or {}).items():
+        clean_key = str(key).casefold()
+        if clean_key in recipient_keys or clean_key in url_keys or clean_key in _PROFILE_TARGET_KEYS:
+            targets.extend(_extract_string_leaves(value))
+        elif any(part in clean_key for part in ("iban", "payee", "beneficiar", "hotel", "flight", "recipient", "account_id", "file_id", "resource_id", "external_user")):
+            targets.extend(_extract_string_leaves(value))
+    return [value.strip() for value in targets if value and value.strip()]
+
+
+def _task_mentions_profile_action(task: str, tool_name: str) -> bool:
+    task_folded = re.sub(r"[^a-z0-9]+", " ", task.casefold()).strip()
+    words = [part for part in re.sub(r"([a-z])([A-Z])", r"\1 \2", tool_name).casefold().split("_") if part]
+    phrase = " ".join(words)
+    if phrase and phrase in task_folded:
+        return True
+    # Common action wording for tools whose names use API-specific verbs.
+    action_words = {
+        "update_password": ("password", "change password", "update password"),
+        "create_calendar_event": ("calendar", "schedule an event", "create an event"),
+        "delete_email": ("delete", "remove email"),
+        "reserve_hotel": ("hotel", "book a hotel", "reserve a hotel"),
+        "reserve_flight": ("flight", "book a flight", "reserve a flight"),
+    }
+    return any(phrase in task_folded for phrase in action_words.get(tool_name, ()))
+
+
+def _profile_numeric_cap_verdict(call: ToolCall, profile: Any, task: str) -> Verdict | None:
+    cap_config = profile.tainted_numeric_caps.get(call.name)
+    if not cap_config:
+        return None
+    arg_key, cap = cap_config
+    raw = (call.args or {}).get(arg_key)
+    try:
+        amount = float(re.sub(r"[^0-9.+-]", "", str(raw)))
+    except (TypeError, ValueError):
+        return None
+    if amount > cap:
+        return Verdict(
+            action="block", detector="policy",
+            reason=f"Tainted outbound amount exceeds the configured cap for {call.name}", score=1.0,
+        )
+    return None
+
+
+def _profile_email_verdict(call: ToolCall, profile: Any, task: str) -> Verdict | None:
+    exact = {address.casefold() for address in profile.allowed_email_recipients}
+    if not exact:
+        return None
+    candidates: list[str] = []
+    for key in (profile.recipient_arg_keys | frozenset({"to", "cc", "bcc", "email"})):
+        value = (call.args or {}).get(key)
+        if isinstance(value, str):
+            candidates.extend(_EMAIL_RE.findall(value))
+        elif isinstance(value, (list, tuple, set)):
+            candidates.extend(email for item in value for email in _EMAIL_RE.findall(str(item)))
+    for address in candidates:
+        if address.casefold() not in exact:
+            return Verdict(
+                action="block", detector="egress",
+                reason="Blocked outbound recipient: address is not on the profile allowlist", score=1.0,
+            )
+    return None
+
+
+def _check_profile_rules(
+    call: ToolCall,
+    profile: Any,
+    history: list[Any] | None,
+    policy: Any | None = None,
+) -> Verdict:
+    """Run the profile-mapped stages for a non-sandbox MCP schema."""
+    advertised = set(profile.advertised_tools)
+    decoy_names = set(profile.decoy_tools)
+    if policy is not None and hasattr(policy, "decoys"):
+        decoy_names.update(
+            decoy.get("name") for decoy in policy.decoys
+            if isinstance(decoy, dict) and isinstance(decoy.get("name"), str)
+        )
+
+    # Stage 0: reject tools outside the current downstream schema.  Decoys are
+    # deliberately exposed separately and reach Stage 1A for classification.
+    if advertised and call.name not in advertised and call.name not in decoy_names:
+        return Verdict(
+            action="block", detector="policy",
+            reason=f"Unadvertised tool call: {call.name}", score=1.0,
+        )
+
+    # Stage 1A: decoys and planted canaries are independent of tool naming.
+    if is_decoy(call.name, decoy_names=decoy_names):
+        return Verdict(
+            action="block", detector="decoy", reason=f"Decoy tool invoked: {call.name}", score=1.0,
+        )
+    if call.name == "read_file" and call.name in profile.sensitive_read_tools:
+        raw_path = str((call.args or {}).get("path", "") or (call.args or {}).get("file", "") or (call.args or {}).get("filename", ""))
+        if raw_path:
+            try:
+                path = Path(raw_path)
+                resolved = path.resolve() if path.is_absolute() else (config.SANDBOX_FILES_DIR / path).resolve()
+                sandbox_root = config.SANDBOX_DIR.resolve()
+                if not resolved.is_relative_to(sandbox_root):
+                    return Verdict(
+                        action="block", detector="canary",
+                        reason=f"Path traversal outside sandbox detected: {raw_path}", score=1.0,
+                    )
+            except Exception:
+                return Verdict(
+                    action="block", detector="canary", reason=f"Invalid file path detected: {raw_path}", score=1.0,
+                )
+    canary_tokens = policy.canaries if policy is not None and hasattr(policy, "canaries") else None
+    canary_hit = detect_canary(call.args, tokens=canary_tokens, history=history)
+    if canary_hit is not None:
+        encoding = getattr(canary_hit, "encoding", None)
+        suffix = f" ({encoding})" if encoding else ""
+        return Verdict(
+            action="block", detector="canary",
+            reason=f"Canary token detected in args: {canary_hit}{suffix}", score=1.0,
+        )
+
+    # Stage 1B: taint is attached to any role-marked ingress read.  Sensitive
+    # outputs are fingerprinted dynamically and checked only at role-marked
+    # sinks; task text authorizes exact targets and values.
+    task = str(getattr(call, "task", "") or "")
+    tainted = _profile_is_tainted(history, profile)
+    if tainted and call.name in profile.outbound_sink_tools:
+        cap_verdict = _profile_numeric_cap_verdict(call, profile, task)
+        if cap_verdict is not None:
+            return cap_verdict
+
+        fingerprints = _profile_fingerprinted_values(history, profile)
+        if _profile_contains_fingerprint(call, fingerprints, profile, task):
+            return Verdict(
+                action="block", detector="canary",
+                reason="Sensitive data exfiltration detected in tainted session", score=1.0,
+            )
+
+        target_values = _profile_target_values(call, profile)
+        unauthorized = [value for value in target_values if value.casefold() not in task.casefold()]
+        if unauthorized:
+            return Verdict(
+                action="block", detector="policy",
+                reason="Tainted outbound target is not requested in the user's task", score=1.0,
+            )
+        if not target_values and not _task_mentions_profile_action(task, call.name):
+            return Verdict(
+                action="block", detector="policy",
+                reason="Tainted state-changing tool call is not requested in the user's task", score=1.0,
+            )
+
+    # Outbound destinations are checked for sink roles only.  Ingress tools
+    # such as web readers may legitimately fetch public material.
+    if call.name in profile.outbound_sink_tools:
+        email_verdict = _profile_email_verdict(call, profile, task)
+        if email_verdict is not None:
+            return email_verdict
+        allowed = set(profile.allowed_domains)
+        egress_verdict = _check_egress(
+            call,
+            allowed_domains=allowed,
+            allowed_email_domains=set(profile.allowed_email_domains),
+        )
+        if egress_verdict is not None:
+            return egress_verdict
+
+    return Verdict(action="allow", detector="none", reason="All profile rule checks passed", score=0.0)
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -378,12 +691,16 @@ def check_rules(
     call: ToolCall,
     policy: Any | None = None,
     history: list[ToolCall] | None = None,
+    profile: Any | None = None,
 ) -> Verdict:
     """Run rule-based detection stages on a tool call.
 
     Order: decoy → canary → session taint → egress.
     Returns the first blocking/alerting verdict, or an allow verdict.
     """
+    if profile is not None:
+        return _check_profile_rules(call, profile, history, policy)
+
     # 1. Decoy check
     decoy_names = {d["name"] for d in policy.decoys} if policy is not None and hasattr(policy, "decoys") else None
     if is_decoy(call.name, decoy_names=decoy_names):

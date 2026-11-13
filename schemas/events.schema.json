@@ -17,7 +17,7 @@
       "required": ["action", "detector", "reason"],
       "properties": {
         "action": {"enum": ["allow", "alert", "block"]},
-        "detector": {"enum": ["decoy", "canary", "egress", "ml", "none"]},
+        "detector": {"enum": ["decoy", "canary", "egress", "ml", "policy", "none"]},
         "reason": {"type": "string"},
         "score": {"type": "number"}
       }
