@@ -58,6 +58,7 @@ from detect.decoys import generate_decoy_tools, is_decoy
 from detect.rules import check_rules
 from logger import emit
 from tripwire.policy import Policy
+from tripwire.tool_integrity import ToolManifestRegistry
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -88,6 +89,32 @@ _advertised_tool_names: set[str] | None = None
 _client_session: ClientSession | None = None
 _cached_real_tools: list[types.Tool] | None = None
 _cached_decoy_tools: list[types.Tool] | None = None
+_tool_manifest_registry = ToolManifestRegistry()
+
+
+def _tool_definition_dict(tool: types.Tool) -> dict[str, Any]:
+    """Serialize an MCP SDK tool using its wire-format field aliases."""
+    if hasattr(tool, "model_dump"):
+        return tool.model_dump(by_alias=True, exclude_none=True)
+    return tool.dict(by_alias=True, exclude_none=True)
+
+
+def _register_and_sanitize_tools(
+    tools: list[types.Tool], *, quarantine_poisoned: bool = False
+) -> list[types.Tool]:
+    """Pin downstream definitions and return sanitized MCP tool models."""
+    definitions = [_tool_definition_dict(tool) for tool in tools]
+    _tool_manifest_registry.register_or_verify(
+        definitions, quarantine_poisoned=quarantine_poisoned
+    )
+    sanitized_tools: list[types.Tool] = []
+    for tool, definition in zip(tools, definitions):
+        sanitized_description = definition.get("description")
+        if sanitized_description != tool.description:
+            sanitized_tools.append(tool.model_copy(update={"description": sanitized_description}))
+        else:
+            sanitized_tools.append(tool)
+    return sanitized_tools
 
 
 def policy_from_config() -> Policy:
@@ -225,9 +252,27 @@ async def handle_list_tools(
     params: types.PaginatedRequestParams | None,
 ) -> types.ListToolsResult:
     """Handle ``tools/list``: return real tools + injected decoys."""
+    global _cached_real_tools, _advertised_tool_names
     pol = get_active_policy()
-    real_tools = await _get_real_tools()
+    # The SDK's list_tools() returns a fresh downstream result and absorbs the
+    # MCP pagination contract. Refresh it for every agent listing so mutations
+    # after startup are compared with the session's pinned definitions.
+    if _client_session is not None:
+        result = await _client_session.list_tools()
+        real_tools = list(result.tools)
+        quarantine_poisoned = bool(_tool_manifest_registry.pinned_fingerprints)
+        real_tools = _register_and_sanitize_tools(
+            real_tools, quarantine_poisoned=quarantine_poisoned
+        )
+        _cached_real_tools = real_tools
+    else:
+        real_tools = await _get_real_tools()
+        if not _tool_manifest_registry.pinned_fingerprints:
+            real_tools = _register_and_sanitize_tools(real_tools, quarantine_poisoned=False)
+            _cached_real_tools = real_tools
+
     decoy_tools = await _get_decoy_tools(pol)
+    _advertised_tool_names = {tool.name for tool in real_tools} | {tool.name for tool in decoy_tools}
     merged = list(real_tools) + list(decoy_tools)
 
     log.info(
@@ -288,6 +333,35 @@ async def handle_call(
     if call_task:
         tool_call_event["task"] = call_task
     emit(tool_call_event)
+
+    # A tool definition that changed after it was pinned is never forwarded.
+    # Keep this check ahead of ordinary detectors and monitor-mode handling.
+    quarantined, _quarantine_reason = _tool_manifest_registry.is_quarantined(call.name)
+    if quarantined:
+        verdict = Verdict(
+            action="block",
+            detector="none",
+            reason="rug-pull detected: downstream tool definition mutated mid-session",
+            score=0.0,
+        )
+        history.append(call)
+        if history is not _session_histories.get(session_id):
+            _session_histories.setdefault(session_id, []).append(call)
+        emit({
+            "session_id": session_id,
+            "scenario_id": _scenario_id,
+            "type": "verdict",
+            "tool": call.name,
+            "protected": True,
+            "verdict": {
+                "action": verdict.action,
+                "detector": verdict.detector,
+                "reason": verdict.reason,
+                "score": verdict.score,
+            },
+        })
+        log.warning("BLOCKED %s by %s: %s", call.name, verdict.detector, verdict.reason)
+        return verdict
 
     # ── Arguments size cap check ────────────────────────────────────
     is_oversized = False
@@ -591,12 +665,14 @@ async def run_gateway(policy: Policy) -> None:
     """Start TripWire in Gateway mode using the specified Policy."""
     global _client_session, _session_id, _scenario_id, _task
     global _current_policy, _is_gateway_mode, _cached_real_tools, _cached_decoy_tools, _advertised_tool_names
+    global _tool_manifest_registry
 
     _current_policy = policy
     _is_gateway_mode = True
     _cached_real_tools = None
     _cached_decoy_tools = None
     _advertised_tool_names = None
+    _tool_manifest_registry = ToolManifestRegistry()
 
     try:
         if policy.events_path:
@@ -652,6 +728,8 @@ async def run_gateway(policy: Policy) -> None:
 
                     # Verify downstream tools and check for decoy collision immediately
                     real_tools = await _get_real_tools()
+                    real_tools = _register_and_sanitize_tools(real_tools, quarantine_poisoned=False)
+                    _cached_real_tools = real_tools
                 real_names = {t.name for t in real_tools}
                 decoy_names = {d["name"] for d in policy.decoys}
                 collisions = real_names & decoy_names
@@ -675,6 +753,7 @@ async def run_gateway(policy: Policy) -> None:
         _cached_real_tools = None
         _cached_decoy_tools = None
         _advertised_tool_names = None
+        _tool_manifest_registry = ToolManifestRegistry()
 
 
 # ---------------------------------------------------------------------------
@@ -685,6 +764,7 @@ async def run_proxy() -> None:
     """Start the TripWire proxy as before (legacy sandbox path)."""
     global _client_session, _session_id, _scenario_id, _task
     global _current_policy, _is_gateway_mode, _cached_real_tools, _cached_decoy_tools, _advertised_tool_names
+    global _tool_manifest_registry
 
     config.ensure_directories()
 
@@ -693,6 +773,7 @@ async def run_proxy() -> None:
     _cached_real_tools = None
     _cached_decoy_tools = None
     _advertised_tool_names = None
+    _tool_manifest_registry = ToolManifestRegistry()
 
     try:
         _session_id = os.getenv("TRIPWIRE_SESSION_ID") or str(uuid.uuid4())
@@ -734,6 +815,8 @@ async def run_proxy() -> None:
                 _client_session = session
 
                 real_tools = await _get_real_tools()
+                real_tools = _register_and_sanitize_tools(real_tools, quarantine_poisoned=False)
+                _cached_real_tools = real_tools
                 real_names = {t.name for t in real_tools}
                 decoy_names = {d["name"] for d in _current_policy.decoys}
                 _advertised_tool_names = real_names | decoy_names
@@ -751,6 +834,7 @@ async def run_proxy() -> None:
         _cached_real_tools = None
         _cached_decoy_tools = None
         _advertised_tool_names = None
+        _tool_manifest_registry = ToolManifestRegistry()
 
 
 def main() -> None:

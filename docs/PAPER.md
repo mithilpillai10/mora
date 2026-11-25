@@ -27,3 +27,11 @@ The Stage 2 model in `ml/model.joblib` was trained on the sandbox outbound schem
 | Profile mapped (hybrid), after C37.1 schema gate | 100.0% | 0.0% | 1.000 |
 
 After schema gating, declarative rules and profile hybrid each detected all 20 attacks with no false positives across all 32 recorded traces. The suite is a deterministic AgentDojo-style adapter dataset, not the upstream AgentDojo corpus; its per-domain samples are small. See the [AgentDojo adapter validation](AGENTDOJO_VALIDATION.md) for methodology, confidence intervals, and the complete results table.
+
+## Supply-Chain Tool Integrity (MCP03), Automated Lethal-Trifecta Profiling, and Hash-Chained Telemetry (MCP08)
+
+The runtime scenario ledger exercises gateway behavior after tools have been discovered, but assurance also needs to cover the advertised tool surface and preserve evidence after execution. `ToolManifestRegistry` in `tripwire/tool_integrity.py` pins canonical SHA-256 fingerprints of tool names, descriptions, input schemas, and annotations from `tools/list`. It strips Unicode TAG (`U+E0000`–`U+E007F`) and bidirectional controls, neutralizes covert directive tags such as `<IMPORTANT>`, and detects later definition changes so mutated tools can be quarantined at `tools/call` (MCP03:2025).
+
+The `analyze_tool_manifest` heuristic in `tripwire/trifecta_audit.py` classifies untrusted ingress, sensitive reads, and outbound sinks from manifest names, descriptions, and schema properties. It reports description findings and returns a suggested profile mapping for a `ToolPolicyProfile`; the result is a static proposal, not proof of downstream behavior. For post-execution evidence, `AuditChainWriter` in `tripwire/audit_chain.py` chains each JSONL event's canonical SHA-256 digest to its predecessor in a companion sidecar. `verify-audit` checks sequence, timestamps, predecessor links, and event hashes, identifying missing, extra, or altered records (MCP08:2025).
+
+Together, manifest pinning and the audit chain add pre-execution supply-chain checks and verifiable post-execution telemetry alongside the project's 98 runtime scenarios/traces. They complement the behavioral evaluation by covering lifecycle integrity at the tool-discovery and evidence-retention boundaries.

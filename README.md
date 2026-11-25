@@ -14,13 +14,17 @@ python scripts/gateway_smoke.py
 
 The policy supports `[gateway]`, `[downstream]`, `[canaries]`, `[egress]`, `[[decoys]]`, `[tools]`, `[logging]`, and `[limits]`. The gateway resolves the downstream executable explicitly and inherits only a minimal environment. Its deterministic outbound tool schema classifier is implemented in `tripwire/classifier.py`. Serialized tool arguments are capped at 256 KiB (`MAX_ARGUMENT_BYTES = 262144`); calls over the cap fail closed even in monitor mode. The configurable downstream handshake timeout is `startup_timeout_s`, from 1 to 120 seconds, with a default of 15 seconds. See the [Gateway Mode guide](docs/gateway.md) for the complete policy schema and setup details.
 
-## Four-Stage Security Pipeline (through `v0.8-agentdojo-profiles`)
+## Security Pipeline
 
-Mora applies controls at the protocol boundary, across canary and taint signals, through declarative domain profiles, and with schema-scoped behavioral ML.
+Mora applies controls at the protocol boundary, across supply-chain integrity, canary and taint signals, declarative domain profiles, and schema-scoped behavioral ML.
 
 ### Stage 0: Protocol & Sandbox Containment
 
 The stdio gateway rejects serialized arguments above `MAX_ARGUMENT_BYTES = 262144` (256 KiB), contains `read_file` paths within the sandbox (including traversal attempts such as blind-v2 `Y08`), and bounds downstream startup and tool execution with `startup_timeout_s` and `call_timeout_s` (defaults: 15 and 60 seconds).
+
+### Stage 0A — Supply-Chain `tools/list` Integrity & Rug-Pull Pinning (`MCP03:2025`, `tripwire/tool_integrity.py`)
+
+`ToolManifestRegistry` computes canonical SHA-256 fingerprints over each tool's `name`, `description`, `inputSchema`, and `annotations` when discovered through `tools/list`. It strips Unicode TAG characters (`U+E0000`–`U+E007F`) and bidirectional controls, and neutralizes covert directive tags such as `<IMPORTANT>` along with suspicious instruction lines. Later manifest changes are detected as rug pulls; the changed tool is quarantined so it cannot proceed through `tools/call`.
 
 ### Stage 1A: Honeytoken & Decoy Deception
 
@@ -48,6 +52,22 @@ Eight distinct behavioral, history, entropy, encoding, and TF-IDF features each 
 | `base64_like_ratio` | 0.052 |
 | `longest_high_entropy_run` | 0.050 |
 | `body_shannon_entropy` | 0.037 |
+
+### Supply-Chain Audit CLI
+
+Run the static lethal-trifecta capability graph audit against a JSON manifest (a tools array or an object containing `"tools": [...]`). It classifies untrusted ingress, sensitive reads, and outbound sinks; reports MCP03 description findings; and emits a suggested profile mapping that can seed a `ToolPolicyProfile`. The analysis is heuristic and does not prove downstream tool behavior.
+
+```powershell
+python -m tripwire audit-tools path\to\tools.json
+python -m tripwire audit-tools path\to\tools.json --json
+```
+
+Verify a TripWire JSONL event log against its SHA-256 hash-chain sidecar (`<events>.chain.jsonl` by default). `--chain` selects a different sidecar path. This verifies MCP08:2025 audit-chain integrity and reports the first mismatch.
+
+```powershell
+python -m tripwire verify-audit path\to\events.jsonl
+python -m tripwire verify-audit path\to\events.jsonl --chain path\to\audit.chain.jsonl
+```
 
 ## Optional Bearer Token API Authentication & Mora Command UI
 
@@ -140,7 +160,7 @@ This adapter suite contains 20 attacks and 12 benign traces across workspace, ba
 
 The un-gated hybrid produced three hard-negative false positives: `AD_BK_06`, `AD_SL_06`, and `AD_TR_08`. Schema-gated ML restricts scoring to the trained outbound schema, while declarative profiles map each domain's tools and argument roles. See the [AgentDojo adapter validation](docs/AGENTDOJO_VALIDATION.md).
 
-The current test suite reports **593 passed, 0 failed, 0 xfailed** (`pytest`).
+The current test suite reports **607 passed, 0 failed, 0 xfailed** (`pytest`).
 
 ## API Reference
 
