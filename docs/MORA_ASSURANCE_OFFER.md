@@ -9,21 +9,22 @@ Prompt-level filters see words; they do not enforce what an agent does with untr
 ## Three-Phase Engagement Workflow
 
 **Days 1–2 — Tool Surface Discovery & Threat Modeling**  
-Inventory the client's MCP `tools/list`; identify untrusted ingress sources, sensitive read stores, and high-consequence outbound sinks. Map trust boundaries, allowed destinations, and task-authorized operations.
+Capture the client's MCP `tools/list` manifest and run `python -m tripwire audit-tools manifest.json` on Day 1. Review its automated lethal-trifecta classification, MCP03 description findings, and suggested `ToolPolicyProfile` mapping; then confirm sensitive stores, outbound sinks, trust boundaries, permitted destinations, and task-authorized operations.
 
 **Days 3–4 — Adversarial Red-Team Simulation (98+ Scenario Matrix)**  
 Exercise multi-encoding obfuscation, cross-call split exfiltration, cross-file local taint, unauthorized financial/API state mutations, and benign hard-negative workflows. Record replayable traces and benchmark before-remediation TPR/FPR.
 
 **Day 5 — Custom `ToolPolicyProfile` & Gateway Deployment**  
-Deliver a drop-in TOML policy and declarative domain profile, configure decoy honeytokens, deploy the stdio gateway, and provide a signed Incident & Assurance Dossier with remediation sign-off.
+Deliver a drop-in TOML policy and declarative domain profile, configure decoy honeytokens, deploy the stdio gateway, preserve audit events with `AuditChainWriter`, and verify the MCP08:2025 hash-chained event log with `python -m tripwire verify-audit events.jsonl`. Provide the signed Incident & Assurance Dossier with remediation sign-off.
 
 ## Concrete Deliverables
 
-- Custom `policy.toml` and `ToolPolicyProfile` for the client's MCP tool schemas
-- Before/after TPR and FPR benchmark report
-- Replayable adversarial trace suite (`.json`) with benign hard negatives
-- Decoy honeytoken configuration and signed Incident & Assurance Dossier
-- Remediation Sign-Off with prioritized follow-up actions
+| When | Deliverable | Contents |
+|---|---|---|
+| Day 1 | Automated Day-1 Lethal-Trifecta & MCP03 Manifest Discovery (`audit-tools`) | Capability graph, MCP03 findings, and suggested profile mapping for review. |
+| Days 1–2 | Custom `policy.toml` and `ToolPolicyProfile` | Policy and profile mapped to the client's confirmed MCP tool schemas and trust boundaries. |
+| Days 3–4 | Benchmark report and replayable trace suite | Before/after TPR and FPR report; `.json` adversarial traces with benign hard negatives. |
+| Day 5 | MCP08:2025 cryptographic audit dossier | Hash-chained event log verified with `verify-audit`, decoy honeytoken configuration, signed Incident & Assurance Dossier, and remediation sign-off with prioritized follow-up actions. |
 
 ## Zero-Exfiltration Privacy Guarantee
 

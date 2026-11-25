@@ -168,8 +168,35 @@ def main(argv: Sequence[str] | None = None) -> int:
       2: Usage or configuration error.
       3: Downstream process failed to start.
     """
+    argv_items = list(argv) if argv is not None else sys.argv[1:]
+    if argv_items and argv_items[0] == "audit-tools":
+        from tripwire.trifecta_audit import build_audit_tools_parser, run_trifecta_audit_cli
+
+        try:
+            audit_args = build_audit_tools_parser().parse_args(argv_items[1:])
+        except SystemExit as exc:
+            return exc.code if isinstance(exc.code, int) else 2
+        return run_trifecta_audit_cli(audit_args.manifest, output_json=audit_args.output_json)
+
+    if argv_items and argv_items[0] == "verify-audit":
+        parser = argparse.ArgumentParser(
+            prog="tripwire verify-audit",
+            description="Verify a TripWire JSONL audit log and its companion hash chain.",
+        )
+        parser.add_argument("events", type=Path, help="Path to events.jsonl")
+        parser.add_argument("--chain", type=Path, default=None, help="Optional companion chain path")
+        try:
+            verify_args = parser.parse_args(argv_items[1:])
+        except SystemExit as exc:
+            return exc.code if isinstance(exc.code, int) else 2
+        from tripwire.audit_chain import verify_audit_chain
+
+        ok, summary = verify_audit_chain(verify_args.events, verify_args.chain)
+        sys.stdout.write(json.dumps({"ok": ok, **summary}, indent=2) + "\n")
+        return 0 if ok else 1
+
     try:
-        args = parse_args(argv)
+        args = parse_args(argv_items)
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else 2
         return code
