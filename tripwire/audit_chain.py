@@ -31,7 +31,7 @@ def companion_chain_path(events_path: Path) -> Path:
 def _read_jsonl(path: Path) -> tuple[list[Any], tuple[int, str] | None]:
     values: list[Any] = []
     if not path.is_file():
-        return values, None
+        return values, (1, f"audit file missing or not a regular file: {path}")
     try:
         with path.open("r", encoding="utf-8") as stream:
             for line_no, line in enumerate(stream, 1):
@@ -42,7 +42,7 @@ def _read_jsonl(path: Path) -> tuple[list[Any], tuple[int, str] | None]:
                 except json.JSONDecodeError as exc:
                     # Sequence numbers count non-empty JSONL records.
                     return values, (len(values) + 1, f"invalid JSON on line {line_no}: {exc.msg}")
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         return values, (len(values) + 1, f"cannot read {path}: {exc}")
     return values, None
 
@@ -128,21 +128,20 @@ def verify_audit_chain(
 class AuditChainWriter:
     """Append a chain record for each already-logged audit event.
 
-    Existing event logs without a sidecar are backfilled when the writer is
-    created. An existing invalid sidecar raises ``ValueError`` so a writer
-    never extends a ledger whose current state cannot be verified.
+    Historical event logs require explicit permission to backfill a sidecar.
+    An existing invalid sidecar raises ``ValueError``.
     """
 
-    def __init__(self, audit_path: Path) -> None:
+    def __init__(self, audit_path: Path, *, allow_backfill: bool = False) -> None:
         self.audit_path = Path(audit_path)
         self.chain_path = companion_chain_path(self.audit_path)
         self._lock = threading.RLock()
         self._seq = 0
         self._head_hash = GENESIS_HASH
         self.chain_path.parent.mkdir(parents=True, exist_ok=True)
-        self._initialize_from_existing()
+        self._initialize_from_existing(allow_backfill)
 
-    def _initialize_from_existing(self) -> None:
+    def _initialize_from_existing(self, allow_backfill: bool) -> None:
         if self.chain_path.exists():
             ok, info = verify_audit_chain(self.audit_path, self.chain_path)
             if not ok:
@@ -151,9 +150,13 @@ class AuditChainWriter:
             self._head_hash = str(info["head_hash"])
             return
 
+        if not self.audit_path.exists():
+            return
         events, error = _read_jsonl(self.audit_path)
         if error:
             raise ValueError(f"cannot initialize audit chain: {error[1]}")
+        if events and not allow_backfill:
+            raise ValueError("cannot initialize audit chain for existing events without allow_backfill=True")
         previous = GENESIS_HASH
         records: list[dict[str, Any]] = []
         for seq, event in enumerate(events, 1):
@@ -162,7 +165,7 @@ class AuditChainWriter:
             current = compute_chain_hash(previous, event)
             records.append({
                 "seq": seq,
-                "ts": event.get("ts", ""),
+                "ts": event.get("ts"),
                 "prev_hash": previous,
                 "event_hash": current,
             })
@@ -181,7 +184,7 @@ class AuditChainWriter:
             event_hash = compute_chain_hash(self._head_hash, event)
             record = {
                 "seq": next_seq,
-                "ts": event.get("ts", ""),
+                "ts": event.get("ts"),
                 "prev_hash": self._head_hash,
                 "event_hash": event_hash,
             }

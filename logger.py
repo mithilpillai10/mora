@@ -1,6 +1,7 @@
 """Schema-validated JSONL logger and async event bus for TripWire-MCP."""
 
 import asyncio
+from collections.abc import Collection
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -11,6 +12,8 @@ import uuid
 import jsonschema
 
 import config
+from tripwire.audit_chain import AuditChainWriter
+from tripwire.downstream_env import redact_credentials
 
 
 class EventBus:
@@ -77,11 +80,33 @@ def _get_schema() -> Dict[str, Any]:
     return _SCHEMA_CACHE
 
 
-def emit(event: dict) -> None:
+def _redact_event_fields(event: dict, schema: dict, credentials: Collection[str]) -> dict:
+    """Mask event data while keeping schema-defined keys and enums intact."""
+    properties = schema.get("properties", {})
+    redacted = {}
+    for key, value in event.items():
+        field = properties.get(key)
+        if field is None:
+            key = redact_credentials(key, credentials)
+        elif "enum" in field:
+            redacted[key] = value
+            continue
+        elif "properties" in field and isinstance(value, dict):
+            redacted[key] = _redact_event_fields(value, field, credentials)
+            continue
+        redacted[key] = redact_credentials(value, credentials)
+    return redacted
+
+
+def emit(
+    event: dict, *, audit_chain: AuditChainWriter | None = None, credentials: Collection[str] = ()
+) -> None:
     """Validate event against schema, append to JSONL log, and push to event bus.
 
     Args:
         event: Dictionary conforming to schemas/events.schema.json
+        audit_chain: Optional writer for the companion event hash chain.
+        credentials: Explicit downstream credentials to mask on all event outputs.
 
     Raises:
         jsonschema.ValidationError: If the event does not conform to the schema.
@@ -96,6 +121,8 @@ def emit(event: dict) -> None:
 
     # Validate against JSON schema
     schema = _get_schema()
+    if credentials:
+        event = _redact_event_fields(event, schema, credentials)
     jsonschema.validate(instance=event, schema=schema)
 
     # Append to JSONL log
@@ -103,6 +130,8 @@ def emit(event: dict) -> None:
     with _LOG_LOCK:
         with open(config.EVENTS_LOG_PATH, "a", encoding="utf-8") as f:
             f.write(line + "\n")
+        if audit_chain is not None:
+            audit_chain.append(event)
 
     # Push to async event bus
     _EVENT_BUS.publish(event)

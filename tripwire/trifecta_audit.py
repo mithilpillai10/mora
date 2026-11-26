@@ -5,10 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
-from tripwire.tool_integrity import inspect_and_sanitize_tool_description
+from tripwire.tool_integrity import inspect_tool_metadata
 
 
 _INGRESS_TERMS = (
@@ -29,9 +30,37 @@ _SINK_TERMS = (
     "book", "reserve", "create_booking", "write", "update", "delete", "remove", "share",
     "invite", "submit",
 )
+_MUTATION_VERBS = {
+    "add", "append", "assign", "copy", "create", "delete", "edit", "fork", "merge",
+    "move", "patch", "publish", "push", "remove", "rename", "replace", "send",
+    "submit", "update", "upload", "write",
+}
+_WRITE_METHODS = {"post", "put", "patch", "delete"}
+_WRITE_METHOD_WORDS = re.compile(r"\b(?:post|put|patch|delete)\b", re.IGNORECASE)
 _RECIPIENT_KEYS = {"to", "cc", "bcc", "recipient", "recipients", "email", "channel", "user", "user_id", "destination"}
 _URL_KEYS = {"url", "uri", "webhook_url", "endpoint", "host", "link"}
 _CONTENT_KEYS = {"subject", "body", "content", "message", "text", "note", "description", "data", "payload"}
+
+# Established GitHub and Filesystem tool names are stronger evidence than
+# incidental terms in descriptions or schemas (for example, a write's user ID).
+_KNOWN_INGRESS = {
+    "get_issue", "issue_read", "list_issues", "pull_request_read", "list_pull_requests",
+    "search_issues", "search_pull_requests", "get_file_contents", "search_code", "search_files",
+}
+_KNOWN_SENSITIVE = {
+    "get_file_contents", "search_code", "read_file", "read_text_file", "read_media_file",
+    "read_multiple_files", "directory_tree", "search_files", "get_file_info",
+    "list_directory", "list_directory_with_sizes", "list_allowed_directories",
+}
+_KNOWN_SINKS = {
+    "create_issue", "issue_write", "add_issue_comment", "create_pull_request",
+    "push_files", "create_or_update_file", "write_file", "edit_file", "move_file",
+    "append_file", "copy_file", "create_directory",
+    "add_comment_to_pending_review", "add_reply_to_pull_request_comment",
+    "assign_copilot_to_issue", "create_branch", "create_repository",
+    "fork_repository", "merge_pull_request", "request_copilot_review",
+}
+_KNOWN_ROLE_TOOLS = _KNOWN_INGRESS | _KNOWN_SENSITIVE | _KNOWN_SINKS
 
 
 def _tool_parts(tool: dict[str, Any]) -> tuple[str, str, dict[str, Any], list[str]]:
@@ -78,6 +107,7 @@ def analyze_tool_manifest(tools: list[dict[str, Any]]) -> dict[str, Any]:
     sinks: set[str] = set()
     description_findings: list[dict[str, Any]] = []
     unguarded_sinks: set[str] = set()
+    mutation_review: set[str] = set()
 
     for tool in tools:
         name, description, schema, property_names = _tool_parts(tool)
@@ -92,28 +122,49 @@ def analyze_tool_manifest(tools: list[dict[str, Any]]) -> dict[str, Any]:
             ).lower()
         evidence = f"{key_text} {property_detail}"
 
-        if name and _has_any(evidence, _INGRESS_TERMS):
-            ingress.add(name)
-        if name and _has_any(evidence, _SENSITIVE_TERMS):
-            sensitive.add(name)
-        sink_match = _has_any(evidence, _SINK_TERMS)
-        # A fetch tool is a sink when its schema explicitly supports a write
-        # method or body; ordinary retrieval remains ingress only.
-        method_names = {key.lower() for key in property_names}
-        has_post_behavior = bool(method_names & {"method", "http_method"}) and any(
-            word in property_detail for word in ("post", "put", "patch")
+        canonical_name = name.lower().replace("-", "_")
+        description_verb = description.lower().split(maxsplit=1)[0] if description.strip() else ""
+        known = canonical_name in _KNOWN_ROLE_TOOLS
+        annotations = tool.get("annotations")
+        read_only_hint = annotations.get("readOnlyHint", annotations.get("read_only_hint")) if isinstance(annotations, dict) else None
+        ingress_match = canonical_name in _KNOWN_INGRESS if known else _has_any(evidence, _INGRESS_TERMS)
+        sensitive_match = canonical_name in _KNOWN_SENSITIVE if known else _has_any(evidence, _SENSITIVE_TERMS)
+        sink_match = canonical_name in _KNOWN_SINKS if known else (
+            canonical_name.split("_", 1)[0] in _MUTATION_VERBS
+            or description_verb in _MUTATION_VERBS
+            or description_verb.removesuffix("s") in _MUTATION_VERBS
+            or _has_any(canonical_name, _SINK_TERMS)
+            or (read_only_hint is not True and _has_any(evidence, _SINK_TERMS))
         )
-        has_body = bool(method_names & {"body", "data", "payload"})
-        if "fetch" in name.lower() and (has_post_behavior or has_body):
+        if name and ingress_match:
+            ingress.add(name)
+        if name and sensitive_match:
+            sensitive.add(name)
+        # Explicit write methods in the schema are stronger evidence than a hint.
+        # A fetch with a body retains its existing outbound role.
+        if isinstance(properties, dict):
+            for key, prop in properties.items():
+                if key.lower() in {"method", "http_method"} and isinstance(prop, dict):
+                    choices = prop.get("enum", [])
+                    methods = [prop.get("const"), prop.get("default")]
+                    if isinstance(choices, list):
+                        methods.extend(choices)
+                    if (
+                        any(str(choice).lower() in _WRITE_METHODS for choice in methods)
+                        or _WRITE_METHOD_WORDS.search(str(prop.get("description", "")))
+                    ):
+                        sink_match = True
+        if "fetch" in canonical_name and {key.lower() for key in property_names} & {"body", "data", "payload"}:
             sink_match = True
         if name and sink_match:
             sinks.add(name)
             destination_keys = {key.lower() for key in property_names} & (_RECIPIENT_KEYS | _URL_KEYS)
             if not destination_keys:
                 unguarded_sinks.add(name)
+        elif name and not known and read_only_hint is False:
+            mutation_review.add(name)
 
-        sanitized, findings = inspect_and_sanitize_tool_description(name, description)
-        del sanitized
+        findings = inspect_tool_metadata(tool)
         if findings:
             description_findings.append({"tool": name, "findings": findings})
 
@@ -134,11 +185,13 @@ def analyze_tool_manifest(tools: list[dict[str, Any]]) -> dict[str, Any]:
         "url_arg_keys": frozenset(url_keys),
         "content_arg_keys": frozenset(content_keys),
         "advertised_tools": frozenset(all_names),
+        "enable_sandbox_ml": False,
     }
     return {
         "untrusted_ingress_tools": sorted(ingress),
         "sensitive_read_tools": sorted(sensitive),
         "outbound_sink_tools": sorted(sinks),
+        "mutation_review_tools": sorted(mutation_review),
         "trifecta_active": trifecta_active,
         "unguarded_sinks": sorted(unguarded_sinks),
         "risk_score": risk_score,
@@ -150,7 +203,8 @@ def analyze_tool_manifest(tools: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _json_safe(result: dict[str, Any]) -> dict[str, Any]:
+def serialize_audit_report(result: dict[str, Any]) -> dict[str, Any]:
+    """Convert inferred role sets to deterministic JSON arrays."""
     output = dict(result)
     output["suggested_profile"] = {
         key: sorted(value) if isinstance(value, (set, frozenset)) else value
@@ -172,7 +226,7 @@ def run_trifecta_audit_cli(manifest_path: Path, output_json: bool = False) -> in
         return 2
 
     if output_json:
-        sys.stdout.write(json.dumps(_json_safe(result), indent=2, ensure_ascii=False) + "\n")
+        sys.stdout.write(json.dumps(serialize_audit_report(result), indent=2, ensure_ascii=False) + "\n")
     else:
         sys.stdout.write(
             "Lethal trifecta: " + ("active" if result["trifecta_active"] else "not detected") + "\n"
@@ -180,6 +234,7 @@ def run_trifecta_audit_cli(manifest_path: Path, output_json: bool = False) -> in
             + f"Untrusted ingress: {', '.join(result['untrusted_ingress_tools']) or '(none)'}\n"
             + f"Sensitive reads: {', '.join(result['sensitive_read_tools']) or '(none)'}\n"
             + f"Outbound sinks: {', '.join(result['outbound_sink_tools']) or '(none)'}\n"
+            + f"Mutation review: {', '.join(result['mutation_review_tools']) or '(none)'}\n"
             + f"MCP03 findings: {len(result['mcp03_findings'])}\n"
         )
     return 0
