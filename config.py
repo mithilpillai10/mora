@@ -73,6 +73,7 @@ ALLOWED_EMAIL_DOMAINS: Set[str] = {
 }
 
 # Tools Server Settings
+PASSTHROUGH_ENV_VAR = "TRIPWIRE_PASSTHROUGH_ENV"
 TOOLS_SERVER_HOST: str = os.getenv("TOOLS_SERVER_HOST", "127.0.0.1")
 TOOLS_SERVER_PORT: int = int(os.getenv("TOOLS_SERVER_PORT", "8100"))
 

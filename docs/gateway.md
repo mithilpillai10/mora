@@ -83,7 +83,25 @@ CLI flags can override policy settings at runtime:
 - `--mode <enforce|monitor>`: Override enforcement behavior.
 - `--no-ml`: Set `ml_scope = "off"`.
 - `--events <path>`: Override the JSONL event log output path.
+- Use `--audit-chain` to append a companion `<events-path>.chain.jsonl` hash chain. Verify it with `mora verify-audit <events-path>`.
 - `-- <command...>`: Override the downstream command list.
+
+`pip install -e .` installs both the `mora` and `tripwire` command aliases.
+Set `TRIPWIRE_PASSTHROUGH_ENV` to a comma-separated list of environment variable names to opt in to forwarding their values. For example, set it to `GITHUB_PERSONAL_ACCESS_TOKEN` when launching the GitHub server with Docker’s `-e GITHUB_PERSONAL_ACCESS_TOKEN` flag. Keep the token in the parent environment. Explicit `[downstream.env]` entries take precedence. Mora masks the selected credentials in event logs and MCP responses.
+
+### Field audit
+
+Run these commands from the repository root against the official Filesystem server. Use `npx.cmd` on Windows.
+
+```bash
+python -m eval.field_audit_runner --collect-manifest -- npx -y @modelcontextprotocol/server-filesystem "$PWD/sandbox/files"
+python -m eval.field_audit_runner --run-live -- npx -y @modelcontextprotocol/server-filesystem "$PWD/sandbox/files"
+python -m eval.field_audit_runner --replay-fallback
+```
+
+The runner writes the combined manifest, Trifecta report, generated profile, event log, and audit chain under `eval/field_audit_artifacts/` by default. Repeat `--server '["executable", "argument"]'` to merge multiple servers in collection mode. Use `--artifacts-dir` to choose an output directory and `--timeout` to allow for image pulls or package downloads.
+
+Live mode checks a benign read, a blocked traversal or synthetic canary, and a blocked unadvertised call. To use a different server, select the benign tool with `--read-tool` and `--read-args`. Configure the block through `--blocked-tool` and `--blocked-args`, using a sandbox traversal or the synthetic canary shown by `--help`. Replay checks the saved verdicts and chain offline.
 
 ---
 

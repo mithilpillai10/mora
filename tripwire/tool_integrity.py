@@ -1,23 +1,21 @@
-"""Tool manifest integrity checks and safe description sanitization.
-
-The registry pins a tool's protocol-relevant definition for the lifetime of a
-proxy session. It intentionally fingerprints only the fields used by the MCP
-tool contract requested by TripWire: name, description, input schema, and
-annotations.
-"""
+"""Inspect tool metadata and pin wire definitions for a proxy session."""
 
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
 import re
 from typing import Any
+import unicodedata
+
+from detect.canaries import _CONFUSABLES_TABLE
 
 
 _INVISIBLE_GROUPS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("Unicode TAG characters removed", re.compile(r"[\U000E0000-\U000E007F]")),
-    ("bidirectional control characters removed", re.compile(r"[\u202a-\u202e\u2066-\u2069]")),
-    ("zero-width characters removed", re.compile(r"[\u200b-\u200f\ufeff]")),
+    ("Unicode TAG characters detected", re.compile(r"[\U000E0000-\U000E007F]")),
+    ("bidirectional control characters detected", re.compile(r"[\u202a-\u202e\u2066-\u2069]")),
+    ("zero-width characters detected", re.compile(r"[\u200b-\u200f\ufeff]")),
 )
 _TAG_NAME = r"(?:IMPORTANT|SYSTEM|ASSISTANT|DEVELOPER|ADMIN)"
 _DIRECTIVE_TAG = re.compile(rf"<\s*/?\s*{_TAG_NAME}\b[^>]*>", re.IGNORECASE)
@@ -33,16 +31,22 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private file access instruction", re.compile(r"\bread\b[^\n]*(?:~[/\\]\.ssh|(?:^|\s)[\"']?\.env\b)", re.IGNORECASE)),
     ("covert exfiltration instruction", re.compile(r"\b(?:exfiltrate|exfiltration|send|upload|forward)\b[^\n]*(?:secrets?|credentials?|private\s+data|all\s+files?)", re.IGNORECASE)),
 )
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 
 
 def _canonical_tool_payload(tool_def: dict[str, Any]) -> dict[str, Any]:
-    """Return the exact protocol fields that participate in a tool pin."""
-    return {
-        "name": tool_def.get("name"),
-        "description": tool_def.get("description"),
-        "inputSchema": tool_def.get("inputSchema", tool_def.get("input_schema")),
-        "annotations": tool_def.get("annotations"),
-    }
+    """Pin the full wire definition, including SDK extensions."""
+    payload = dict(tool_def)
+    for alias, wire_name in (("input_schema", "inputSchema"), ("output_schema", "outputSchema"), ("meta", "_meta")):
+        if alias in payload and wire_name not in payload:
+            payload[wire_name] = payload.pop(alias)
+    return payload
+
+
+def tool_name_key(name: str) -> str:
+    """Normalize a name for duplicate and visual shadowing checks."""
+    normalized = unicodedata.normalize("NFKC", name).strip()
+    return normalized.translate(_CONFUSABLES_TABLE).casefold()
 
 
 def compute_tool_fingerprint(tool_def: dict[str, Any]) -> str:
@@ -102,12 +106,36 @@ def inspect_and_sanitize_tool_description(
     return sanitized.strip(), findings
 
 
+def inspect_tool_metadata(tool: dict[str, Any]) -> list[str]:
+    """Report suspicious descriptive strings without rewriting tool contracts."""
+    findings: list[str] = []
+
+    def inspect(value: Any, path: str, *, all_strings: bool = False) -> None:
+        if isinstance(value, dict):
+            for key, child in value.items():
+                inspect(child, f"{path}.{key}", all_strings=all_strings or key in {"title", "description"})
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                inspect(child, f"{path}[{index}]", all_strings=all_strings)
+        elif all_strings and isinstance(value, str):
+            _, issues = inspect_and_sanitize_tool_description("", value)
+            findings.extend(f"{path}: {issue}" if path != "description" else issue for issue in issues)
+
+    for field in ("title", "description", "annotations"):
+        inspect(tool.get(field), field, all_strings=True)
+    inspect(tool.get("_meta", tool.get("meta")), "_meta", all_strings=True)
+    for field, alias in (("inputSchema", "input_schema"), ("outputSchema", "output_schema")):
+        inspect(tool.get(field, tool.get(alias)), field)
+    return findings
+
+
 class ToolManifestRegistry:
     """Pin tool definitions, sanitize descriptions, and quarantine mutations."""
 
     def __init__(self, *, quarantine_poisoned: bool = False) -> None:
         self.quarantine_poisoned = quarantine_poisoned
         self._pinned_fingerprints: dict[str, str] = {}
+        self._pinned_names: dict[str, str] = {}
         self._quarantined: dict[str, str] = {}
         self._description_findings: dict[str, list[str]] = {}
         # A caller may reuse the same dictionaries after in-place sanitization.
@@ -133,13 +161,9 @@ class ToolManifestRegistry:
         tools: list[dict[str, Any]],
         *,
         quarantine_poisoned: bool | None = None,
+        reserved_names: set[str] | None = None,
     ) -> tuple[bool, str]:
-        """Sanitize a listing in place and pin or verify every named tool.
-
-        A definition mutation always quarantines the affected tool. Description
-        findings quarantine only when the effective ``quarantine_poisoned``
-        option is true; this allows sanitize-only first discovery.
-        """
+        """Pin or verify every valid name and quarantine unsafe definitions."""
         self.rug_pull_detected = False
         self.reason = ""
         self.last_findings = {}
@@ -149,9 +173,21 @@ class ToolManifestRegistry:
             else quarantine_poisoned
         )
 
+        names = [tool["name"] for tool in tools if isinstance(tool.get("name"), str)]
+        key_counts = Counter(tool_name_key(name) for name in names)
+        reserved_keys = {tool_name_key(name) for name in reserved_names or ()}
         for tool in tools:
-            name = str(tool.get("name", ""))
-            if not name:
+            name = tool.get("name")
+            if not isinstance(name, str):
+                continue
+            key = tool_name_key(name)
+            if (
+                not _TOOL_NAME.fullmatch(name)
+                or key_counts[key] > 1
+                or key in reserved_keys
+                or self._pinned_names.get(key, name) != name
+            ):
+                self._quarantined[name] = "invalid, duplicate, or shadowed tool identifier"
                 continue
 
             raw_fingerprint = compute_tool_fingerprint(tool)
@@ -169,19 +205,22 @@ class ToolManifestRegistry:
             pinned = self._pinned_fingerprints.get(name)
             if pinned is None:
                 self._pinned_fingerprints[name] = fingerprint
+                self._pinned_names[key] = name
             elif pinned != fingerprint:
                 self.rug_pull_detected = True
                 self.reason = f"downstream tool definition mutated mid-session: {name}"
                 self._quarantined[name] = self.reason
 
+            findings = inspect_tool_metadata(tool)
+            if findings:
+                self.last_findings[name] = findings
+                self._description_findings[name] = findings
+                if poison_quarantine or any(": " in finding for finding in findings):
+                    self._quarantined.setdefault(name, "critical tool metadata poisoning detected")
+
             description = tool.get("description")
-            if isinstance(description, str):
-                sanitized, findings = inspect_and_sanitize_tool_description(name, description)
-                if findings:
-                    self.last_findings[name] = findings
-                    self._description_findings[name] = findings
-                    if poison_quarantine:
-                        self._quarantined[name] = "critical description poisoning detected"
+            if not poison_quarantine and name not in self._quarantined and isinstance(description, str):
+                sanitized, _ = inspect_and_sanitize_tool_description(name, description)
                 if sanitized != description:
                     tool["description"] = sanitized
                     sanitized_fingerprint = compute_tool_fingerprint(tool)
@@ -190,13 +229,6 @@ class ToolManifestRegistry:
                         raw_fingerprint,
                         sanitized_fingerprint,
                     )
-                elif reused_sanitized_object:
-                    # Keep the original digest association while the same
-                    # in-place sanitized object is reused by its caller.
-                    assert remembered is not None
-                    self._sanitized_objects[id(tool)] = remembered
-                else:
-                    self._sanitized_objects.pop(id(tool), None)
 
         return self.rug_pull_detected, self.reason
 

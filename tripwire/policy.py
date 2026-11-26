@@ -48,6 +48,7 @@ class Policy:
     call_timeout_s: int = 60
     startup_timeout_s: int = 15
     policy_dir: Path = field(default_factory=Path.cwd)
+    audit_chain: bool = False
 
 
 def _get_default_decoys() -> list[dict[str, Any]]:

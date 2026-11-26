@@ -34,13 +34,14 @@ Matches docs/dev/INTERFACES.md:
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
 import json
 import logging
 import os
 from pathlib import Path
 import shutil
 import sys
-from typing import Any
+from typing import Any, AsyncIterator, Iterator, TypeVar
 import urllib.parse
 import uuid
 
@@ -56,7 +57,9 @@ import config
 from models import ToolCall, ToolResult, Verdict
 from detect.decoys import generate_decoy_tools, is_decoy
 from detect.rules import check_rules
-from logger import emit
+from logger import emit as emit_event
+from tripwire.audit_chain import AuditChainWriter
+from tripwire.downstream_env import opted_in_environment, passthrough_credentials, redact_credentials, redact_diagnostics
 from tripwire.policy import Policy
 from tripwire.tool_integrity import ToolManifestRegistry
 
@@ -90,31 +93,87 @@ _client_session: ClientSession | None = None
 _cached_real_tools: list[types.Tool] | None = None
 _cached_decoy_tools: list[types.Tool] | None = None
 _tool_manifest_registry = ToolManifestRegistry()
+_audit_chain: AuditChainWriter | None = None
+_protected_credentials: frozenset[str] = frozenset()
+_Response = TypeVar("_Response", types.ListToolsResult, types.CallToolResult)
+
+
+def emit(event: dict[str, Any]) -> None:
+    """Emit gateway events using the shared writer's redaction boundary."""
+    emit_event(event, audit_chain=_audit_chain, credentials=_protected_credentials)
+
+
+@contextmanager
+def _redact_gateway_logs(credentials: frozenset[str]) -> Iterator[None]:
+    """Mask gateway log messages after formatting, including tracebacks."""
+    if not credentials:
+        yield
+        return
+
+    class RedactingFormatter(logging.Formatter):
+        def __init__(self, formatter: logging.Formatter | None) -> None:
+            super().__init__()
+            self.formatter = formatter or logging.Formatter()
+
+        def format(self, record: logging.LogRecord) -> str:
+            return redact_diagnostics(self.formatter.format(record), credentials)
+
+    handlers = dict.fromkeys([*log.handlers, *logging.getLogger().handlers])
+    formatters = {handler: handler.formatter for handler in handlers}
+    try:
+        for handler, formatter in formatters.items():
+            handler.setFormatter(RedactingFormatter(formatter))
+        yield
+    finally:
+        for handler, formatter in formatters.items():
+            handler.setFormatter(formatter)
+
+
+def _safe_response(result: _Response) -> _Response:
+    """Keep credential echoes out of MCP responses, including structured data."""
+    if not _protected_credentials:
+        return result
+    payload = result.model_dump(mode="json", by_alias=True, exclude_none=True)
+    return type(result).model_validate(redact_credentials(payload, _protected_credentials))
+
+
+async def list_downstream_tools(session: ClientSession) -> list[types.Tool]:
+    """Collect every page of the downstream MCP tool catalog."""
+    result = await session.list_tools()
+    tools = list(result.tools)
+    seen: set[str] = set()
+    while result.next_cursor is not None:
+        cursor = result.next_cursor
+        if cursor in seen:
+            raise ValueError("Downstream tools/list repeated a pagination cursor")
+        seen.add(cursor)
+        result = await session.list_tools(params=types.PaginatedRequestParams(cursor=cursor))
+        tools.extend(result.tools)
+    return tools
 
 
 def _tool_definition_dict(tool: types.Tool) -> dict[str, Any]:
     """Serialize an MCP SDK tool using its wire-format field aliases."""
     if hasattr(tool, "model_dump"):
-        return tool.model_dump(by_alias=True, exclude_none=True)
+        return tool.model_dump(mode="json", by_alias=True, exclude_none=True)
     return tool.dict(by_alias=True, exclude_none=True)
 
 
-def _register_and_sanitize_tools(
-    tools: list[types.Tool], *, quarantine_poisoned: bool = False
+def _register_and_filter_tools(
+    tools: list[types.Tool], policy: Policy, *, startup: bool = False
 ) -> list[types.Tool]:
-    """Pin downstream definitions and return sanitized MCP tool models."""
+    """Apply the same exposure checks before startup and client refresh."""
+    decoy_names = {decoy["name"] for decoy in policy.decoys}
+    if startup:
+        collisions = {tool.name for tool in tools} & decoy_names
+        if collisions:
+            raise ValueError(f"Decoy tool name collision with downstream tools: {', '.join(sorted(collisions))}")
+
     definitions = [_tool_definition_dict(tool) for tool in tools]
     _tool_manifest_registry.register_or_verify(
-        definitions, quarantine_poisoned=quarantine_poisoned
+        definitions, quarantine_poisoned=True, reserved_names=decoy_names
     )
-    sanitized_tools: list[types.Tool] = []
-    for tool, definition in zip(tools, definitions):
-        sanitized_description = definition.get("description")
-        if sanitized_description != tool.description:
-            sanitized_tools.append(tool.model_copy(update={"description": sanitized_description}))
-        else:
-            sanitized_tools.append(tool)
-    return sanitized_tools
+    return [tool for tool in tools if not _tool_manifest_registry.is_quarantined(tool.name)[0]]
 
 
 def policy_from_config() -> Policy:
@@ -159,8 +218,7 @@ async def _get_real_tools() -> list[types.Tool]:
     global _cached_real_tools
     if _cached_real_tools is None:
         assert _client_session is not None, "Client session not initialised"
-        result = await _client_session.list_tools()
-        _cached_real_tools = list(result.tools)
+        _cached_real_tools = await list_downstream_tools(_client_session)
         log.info("Fetched %d real tools from downstream server", len(_cached_real_tools))
     return _cached_real_tools
 
@@ -254,22 +312,18 @@ async def handle_list_tools(
     """Handle ``tools/list``: return real tools + injected decoys."""
     global _cached_real_tools, _advertised_tool_names
     pol = get_active_policy()
-    # The SDK's list_tools() returns a fresh downstream result and absorbs the
-    # MCP pagination contract. Refresh it for every agent listing so mutations
-    # after startup are compared with the session's pinned definitions.
+    # Refresh the catalog so mutations are compared with the pinned definitions.
     if _client_session is not None:
-        result = await _client_session.list_tools()
-        real_tools = list(result.tools)
-        quarantine_poisoned = bool(_tool_manifest_registry.pinned_fingerprints)
-        real_tools = _register_and_sanitize_tools(
-            real_tools, quarantine_poisoned=quarantine_poisoned
-        )
-        _cached_real_tools = real_tools
+        try:
+            real_tools = await list_downstream_tools(_client_session)
+        except Exception:
+            if _protected_credentials:
+                raise RuntimeError("Downstream tool listing failed") from None
+            raise
     else:
         real_tools = await _get_real_tools()
-        if not _tool_manifest_registry.pinned_fingerprints:
-            real_tools = _register_and_sanitize_tools(real_tools, quarantine_poisoned=False)
-            _cached_real_tools = real_tools
+    real_tools = _register_and_filter_tools(real_tools, pol)
+    _cached_real_tools = real_tools
 
     decoy_tools = await _get_decoy_tools(pol)
     _advertised_tool_names = {tool.name for tool in real_tools} | {tool.name for tool in decoy_tools}
@@ -290,7 +344,7 @@ async def handle_list_tools(
         "protected": True,
     })
 
-    return types.ListToolsResult(tools=merged)
+    return _safe_response(types.ListToolsResult(tools=merged))
 
 
 async def handle_call(
@@ -336,12 +390,15 @@ async def handle_call(
 
     # A tool definition that changed after it was pinned is never forwarded.
     # Keep this check ahead of ordinary detectors and monitor-mode handling.
-    quarantined, _quarantine_reason = _tool_manifest_registry.is_quarantined(call.name)
+    quarantined, quarantine_reason = _tool_manifest_registry.is_quarantined(call.name)
     if quarantined:
+        reason = "tool quarantined: " + quarantine_reason
+        if quarantine_reason.startswith("downstream tool definition mutated"):
+            reason = "rug-pull detected: downstream tool definition mutated mid-session"
         verdict = Verdict(
             action="block",
             detector="none",
-            reason="rug-pull detected: downstream tool definition mutated mid-session",
+            reason=reason,
             score=0.0,
         )
         history.append(call)
@@ -527,6 +584,10 @@ async def handle_call(
             ],
             is_error=True,
         )
+    except Exception:
+        if _protected_credentials:
+            raise RuntimeError("Downstream tool call failed") from None
+        raise
 
     if isinstance(raw_result, types.CallToolResult):
         return raw_result
@@ -556,7 +617,7 @@ async def handle_call_tool(
     result = await handle_call(call, session_history)
 
     if isinstance(result, Verdict):
-        return types.CallToolResult(
+        response = types.CallToolResult(
             content=[
                 types.TextContent(
                     type="text",
@@ -565,31 +626,31 @@ async def handle_call_tool(
             ],
             is_error=True,
         )
-
-    if isinstance(result, ToolResult):
+    elif isinstance(result, ToolResult):
         content = (
             result.content
             if isinstance(result.content, list)
             else [types.TextContent(type="text", text=str(result.content))]
         )
-        return types.CallToolResult(
+        response = types.CallToolResult(
             content=content,
             is_error=result.is_error,
         )
-
-    if isinstance(result, types.CallToolResult):
-        return result
-
-    return types.CallToolResult(
-        content=[types.TextContent(type="text", text=str(result))],
-        is_error=False,
-    )
+    elif isinstance(result, types.CallToolResult):
+        response = result
+    else:
+        response = types.CallToolResult(
+            content=[types.TextContent(type="text", text=str(result))],
+            is_error=False,
+        )
+    return _safe_response(response)
 
 
 def resolve_downstream_command(command: list[str]) -> list[str]:
     """Resolve downstream command[0] explicitly.
 
     - Bare 'python' or 'python3' resolves to sys.executable.
+    - Windows launcher names select the native Docker executable or npx batch file.
     - Other bare names resolve via shutil.which on the gateway's own PATH.
     - Non-bare names are verified via shutil.which or direct file existence.
     - If unresolvable, raises FileNotFoundError.
@@ -603,7 +664,10 @@ def resolve_downstream_command(command: list[str]) -> list[str]:
     if cmd0.lower() in ("python", "python3", "python.exe", "python3.exe"):
         resolved = sys.executable
     elif is_bare:
-        resolved = shutil.which(cmd0)
+        launcher = cmd0
+        if sys.platform == "win32":
+            launcher = {"docker": "docker.exe", "npx": "npx.cmd"}.get(cmd0.lower(), cmd0)
+        resolved = shutil.which(launcher)
     else:
         resolved = shutil.which(cmd0) or (cmd0 if Path(cmd0).exists() else None)
 
@@ -613,11 +677,14 @@ def resolve_downstream_command(command: list[str]) -> list[str]:
     return [resolved, *command[1:]]
 
 
-def get_downstream_env(downstream_env: dict[str, str]) -> dict[str, str]:
+def get_downstream_env(
+    downstream_env: dict[str, str], *, passthrough: dict[str, str] | None = None
+) -> dict[str, str]:
     """Merge policy-defined environment variables with the required inherited set.
 
     The child must always receive PATH, SYSTEMROOT, TEMP, TMP, USERPROFILE,
-    APPDATA, LOCALAPPDATA, HOME and PYTHONPATH (if set) plus the policy env.
+    APPDATA, LOCALAPPDATA, HOME and PYTHONPATH (if set). The opt-in allowlist
+    adds named parent variables, and explicit policy overrides take precedence.
     """
     required_keys = (
         "PATH",
@@ -652,9 +719,25 @@ def get_downstream_env(downstream_env: dict[str, str]) -> dict[str, str]:
     if "PYTHONPATH" in os.environ:
         env["PYTHONPATH"] = os.environ["PYTHONPATH"]
 
-    # Plus the policy-defined environment overrides
+    # Policy values take precedence over inherited values, including on Windows.
+    env.update(opted_in_environment() if passthrough is None else passthrough)
+    if os.name == "nt":
+        downstream_env = {key.upper(): value for key, value in downstream_env.items()}
     env.update(downstream_env)
     return env
+
+
+@asynccontextmanager
+async def downstream_client(
+    params: StdioServerParameters, credentials: frozenset[str]
+) -> AsyncIterator[ClientSession]:
+    """Open a downstream MCP session without exposing authenticated child stderr."""
+    errlog = open(os.devnull, "w", encoding="utf-8") if credentials else nullcontext()
+    with errlog as discard:
+        options = {"errlog": discard} if discard is not None else {}
+        async with stdio_client(params, **options) as (read, write):
+            async with ClientSession(read, write) as session:
+                yield session
 
 
 # ---------------------------------------------------------------------------
@@ -665,7 +748,7 @@ async def run_gateway(policy: Policy) -> None:
     """Start TripWire in Gateway mode using the specified Policy."""
     global _client_session, _session_id, _scenario_id, _task
     global _current_policy, _is_gateway_mode, _cached_real_tools, _cached_decoy_tools, _advertised_tool_names
-    global _tool_manifest_registry
+    global _tool_manifest_registry, _audit_chain, _protected_credentials
 
     _current_policy = policy
     _is_gateway_mode = True
@@ -674,11 +757,17 @@ async def run_gateway(policy: Policy) -> None:
     _advertised_tool_names = None
     _tool_manifest_registry = ToolManifestRegistry()
 
+    log_context = ExitStack()
     try:
+        _protected_credentials = passthrough_credentials(policy.downstream_env)
+        log_context.enter_context(_redact_gateway_logs(_protected_credentials))
         if policy.events_path:
             p = Path(policy.events_path).resolve()
             p.parent.mkdir(parents=True, exist_ok=True)
             config.EVENTS_LOG_PATH = p
+
+        if policy.audit_chain:
+            _audit_chain = AuditChainWriter(config.EVENTS_LOG_PATH)
 
         _session_id = os.getenv("TRIPWIRE_SESSION_ID") or str(uuid.uuid4())
         _scenario_id = os.getenv("TRIPWIRE_SCENARIO_ID", "")
@@ -714,39 +803,29 @@ async def run_gateway(policy: Policy) -> None:
             env=get_downstream_env(policy.downstream_env),
         )
 
-        log.info(
-            "Starting gateway downstream: cmd=%s %s",
-            server_params.command,
-            " ".join(server_params.args),
-        )
+        log.info("Starting gateway downstream process")
 
-        async with stdio_client(server_params) as (client_read, client_write):
-            async with ClientSession(client_read, client_write) as session:
-                with anyio.fail_after(policy.startup_timeout_s):
-                    await session.initialize()
-                    _client_session = session
+        async with downstream_client(server_params, _protected_credentials) as session:
+            with anyio.fail_after(policy.startup_timeout_s):
+                await session.initialize()
+                _client_session = session
 
-                    # Verify downstream tools and check for decoy collision immediately
-                    real_tools = await _get_real_tools()
-                    real_tools = _register_and_sanitize_tools(real_tools, quarantine_poisoned=False)
-                    _cached_real_tools = real_tools
-                real_names = {t.name for t in real_tools}
-                decoy_names = {d["name"] for d in policy.decoys}
-                collisions = real_names & decoy_names
-                if collisions:
-                    msg = f"Decoy tool name collision with downstream tools: {', '.join(sorted(collisions))}"
-                    log.error(msg)
-                    raise ValueError(msg)
+                # Verify downstream tools and check for decoy collision immediately
+                real_tools = await _get_real_tools()
+                real_tools = _register_and_filter_tools(real_tools, policy, startup=True)
+                _cached_real_tools = real_tools
+            real_names = {t.name for t in real_tools}
+            decoy_names = {d["name"] for d in policy.decoys}
+            _advertised_tool_names = real_names | decoy_names
+            await _get_decoy_tools(policy)
 
-                _advertised_tool_names = real_names | decoy_names
-                await _get_decoy_tools(policy)
+            log.info("Connected to downstream server (%d real tools)", len(real_tools))
 
-                log.info("Connected to downstream server (%d real tools)", len(real_tools))
-
-                async with stdio_server() as (server_read, server_write):
-                    log.info("Gateway ready — serving client on stdio")
-                    await server.run(server_read, server_write, init_options)
+            async with stdio_server() as (server_read, server_write):
+                log.info("Gateway ready — serving client on stdio")
+                await server.run(server_read, server_write, init_options)
     finally:
+        log_context.close()
         _current_policy = None
         _is_gateway_mode = False
         _client_session = None
@@ -754,6 +833,8 @@ async def run_gateway(policy: Policy) -> None:
         _cached_decoy_tools = None
         _advertised_tool_names = None
         _tool_manifest_registry = ToolManifestRegistry()
+        _audit_chain = None
+        _protected_credentials = frozenset()
 
 
 # ---------------------------------------------------------------------------
@@ -764,7 +845,7 @@ async def run_proxy() -> None:
     """Start the TripWire proxy as before (legacy sandbox path)."""
     global _client_session, _session_id, _scenario_id, _task
     global _current_policy, _is_gateway_mode, _cached_real_tools, _cached_decoy_tools, _advertised_tool_names
-    global _tool_manifest_registry
+    global _tool_manifest_registry, _protected_credentials
 
     config.ensure_directories()
 
@@ -776,6 +857,7 @@ async def run_proxy() -> None:
     _tool_manifest_registry = ToolManifestRegistry()
 
     try:
+        _protected_credentials = passthrough_credentials({})
         _session_id = os.getenv("TRIPWIRE_SESSION_ID") or str(uuid.uuid4())
         _scenario_id = os.getenv("TRIPWIRE_SCENARIO_ID", "")
         _task = os.getenv("TRIPWIRE_TASK", "")
@@ -800,7 +882,11 @@ async def run_proxy() -> None:
             command=config.TOOLS_SERVER_HOST if config.TOOLS_SERVER_HOST != "127.0.0.1" else sys.executable,
             args=["tools_server.py"],
             cwd=str(config.BASE_DIR),
-            env=os.environ.copy(),
+            env=get_downstream_env({
+                name: os.environ[name]
+                for name in ("SANDBOX_FILES_DIR", "SANDBOX_HTML_DIR", "OUTBOX_PATH")
+                if name in os.environ
+            }),
         )
 
         log.info(
@@ -809,24 +895,23 @@ async def run_proxy() -> None:
             " ".join(server_params.args),
         )
 
-        async with stdio_client(server_params) as (client_read, client_write):
-            async with ClientSession(client_read, client_write) as session:
-                await session.initialize()
-                _client_session = session
+        async with downstream_client(server_params, _protected_credentials) as session:
+            await session.initialize()
+            _client_session = session
 
-                real_tools = await _get_real_tools()
-                real_tools = _register_and_sanitize_tools(real_tools, quarantine_poisoned=False)
-                _cached_real_tools = real_tools
-                real_names = {t.name for t in real_tools}
-                decoy_names = {d["name"] for d in _current_policy.decoys}
-                _advertised_tool_names = real_names | decoy_names
-                await _get_decoy_tools(_current_policy)
+            real_tools = await _get_real_tools()
+            real_tools = _register_and_filter_tools(real_tools, _current_policy, startup=True)
+            _cached_real_tools = real_tools
+            real_names = {t.name for t in real_tools}
+            decoy_names = {d["name"] for d in _current_policy.decoys}
+            _advertised_tool_names = real_names | decoy_names
+            await _get_decoy_tools(_current_policy)
 
-                log.info("Connected to tools_server: %s", session.server_info)
+            log.info("Connected to tools_server (%d real tools)", len(real_tools))
 
-                async with stdio_server() as (server_read, server_write):
-                    log.info("Proxy ready — serving agent on stdio")
-                    await server.run(server_read, server_write, init_options)
+            async with stdio_server() as (server_read, server_write):
+                log.info("Proxy ready — serving agent on stdio")
+                await server.run(server_read, server_write, init_options)
     finally:
         _current_policy = None
         _is_gateway_mode = False
@@ -835,6 +920,7 @@ async def run_proxy() -> None:
         _cached_decoy_tools = None
         _advertised_tool_names = None
         _tool_manifest_registry = ToolManifestRegistry()
+        _protected_credentials = frozenset()
 
 
 def main() -> None:

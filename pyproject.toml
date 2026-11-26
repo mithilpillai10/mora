@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tripwire-mcp"
+version = "1.0.0"
+description = "Mora security gateway and auditing tools for Model Context Protocol servers"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "ui/fonts/OFL.txt"]
+authors = [{name = "Mithil Pillai"}]
+dynamic = ["dependencies"]
+
+[project.scripts]
+tripwire = "tripwire.cli:main"
+mora = "tripwire.cli:main"
+
+[tool.setuptools]
+packages = ["agent", "api", "detect", "eval", "ml", "sandbox", "schemas", "tripwire", "ui"]
+py-modules = ["config", "logger", "models", "proxy", "tools_server"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}
+
+[tool.setuptools.package-data]
+eval = ["agentdojo_traces.json", "scenarios/*.json", "scenarios_v2/*.json"]
+ml = ["model.joblib"]
+sandbox = ["files/*", "web/*", "web/collect/*"]
+schemas = ["events.schema.json"]
+ui = ["index.html", "fonts/*"]

@@ -11,6 +11,7 @@ import sys
 import traceback
 from typing import Any
 
+from tripwire.downstream_env import passthrough_credentials, redact_credentials, redact_diagnostics
 from tripwire.policy import Policy, PolicyError, load_policy
 
 
@@ -51,6 +52,9 @@ def get_parser() -> GatewayArgumentParser:
         type=str,
         default=None,
         help="Path to write the event log JSONL file.",
+    )
+    parser.add_argument(
+        "--audit-chain", action="store_true", help="Write an audit hash chain alongside the event log."
     )
     parser.add_argument(
         "--check",
@@ -95,13 +99,14 @@ def build_policy_from_cli(args: argparse.Namespace) -> Policy:
     if args.events:
         p = Path(args.events)
         policy.events_path = str(policy.policy_dir / p) if not p.is_absolute() else str(p)
+    policy.audit_chain = args.audit_chain
 
     return policy
 
 
 def format_check_summary(policy: Policy) -> dict[str, Any]:
     """Build a safe JSON-serializable policy summary without secret disclosure."""
-    return {
+    summary = {
         "mode": policy.mode,
         "ml_scope": policy.ml_scope,
         "downstream": {
@@ -116,27 +121,23 @@ def format_check_summary(policy: Policy) -> dict[str, Any]:
         },
         "tools": policy.tool_overrides,
     }
+    return redact_credentials(summary, passthrough_credentials(policy.downstream_env))
 
 
 def mask_secrets(text: str, policy: Policy | None) -> str:
     """Mask canary tokens and downstream environment variable values in text."""
-    secrets: set[str] = set()
+    secrets = set(passthrough_credentials(policy.downstream_env if policy else {}))
     if policy:
         for token in policy.canaries:
             if token and len(token) >= 4:
                 secrets.add(token)
-        for val in policy.downstream_env.values():
-            if val and len(val) >= 4:
-                secrets.add(val)
     import config
 
     if hasattr(config, "CANARY_TOKENS"):
         for token in config.CANARY_TOKENS:
             if token and len(token) >= 4:
                 secrets.add(token)
-    for s in sorted(secrets, key=len, reverse=True):
-        text = text.replace(s, "[MASKED]")
-    return text
+    return redact_diagnostics(text, secrets)
 
 
 def format_masked_traceback(exc: BaseException, policy: Policy | None) -> str:
@@ -206,14 +207,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         policy = build_policy_from_cli(args)
     except PolicyError as exc:
-        sys.stderr.write(f"Policy error: {exc}\n")
+        sys.stderr.write(mask_secrets(f"Policy error: {exc}\n", None))
         return 2
     except Exception as exc:
         if debug_enabled:
             sys.stderr.write(format_masked_traceback(exc, None))
             sys.stderr.flush()
         else:
-            sys.stderr.write(f"Unexpected configuration error: {exc}\n")
+            sys.stderr.write(mask_secrets(f"Unexpected configuration error: {exc}\n", None))
         return 2
 
     if args.check:
@@ -227,20 +228,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         from proxy import resolve_downstream_command, run_gateway
 
         policy.downstream_command = resolve_downstream_command(policy.downstream_command)
-    except FileNotFoundError as exc:
-        if debug_enabled:
-            sys.stderr.write(format_masked_traceback(exc, policy))
-            sys.stderr.flush()
-        else:
-            sys.stderr.write(f"Downstream process failed to start: {exc}\n")
-            sys.stderr.flush()
-        return 3
     except Exception as exc:
         if debug_enabled:
             sys.stderr.write(format_masked_traceback(exc, policy))
             sys.stderr.flush()
         else:
-            sys.stderr.write(f"Downstream process failed to start: {exc}\n")
+            sys.stderr.write(mask_secrets(f"Downstream process failed to start: {exc}\n", policy))
             sys.stderr.flush()
         return 3
 
@@ -265,7 +258,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         val_err = next((e for e in leafs if isinstance(e, ValueError)), None)
         if val_err is not None:
             if not debug_enabled:
-                sys.stderr.write(f"Configuration error during startup: {val_err}\n")
+                sys.stderr.write(mask_secrets(f"Configuration error during startup: {val_err}\n", policy))
                 sys.stderr.flush()
             return 2
 
@@ -275,11 +268,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if ds_err is not None:
             if not debug_enabled:
-                sys.stderr.write(f"Downstream process failed to start: {ds_err}\n")
+                sys.stderr.write(mask_secrets(f"Downstream process failed to start: {ds_err}\n", policy))
                 sys.stderr.flush()
             return 3
 
         if not debug_enabled:
-            sys.stderr.write(f"Gateway error: {exc}\n")
+            sys.stderr.write(mask_secrets(f"Gateway error: {exc}\n", policy))
             sys.stderr.flush()
         return 3

@@ -3,7 +3,16 @@ __pycache__/
 *.pyc
 logs/
 .pytest_cache/
+*.egg-info/
+.env
+.env.*
+eval/field_audit_artifacts/
 ml/eval_real_stdout*.txt
 docs/examples/policy.local.toml
 docs/history/
 
+
+# Academic report artifacts
+PBL3_*.docx
+end-term-report.docx
+scripts/build_pbl3_report.py
