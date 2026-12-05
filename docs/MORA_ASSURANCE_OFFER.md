@@ -6,10 +6,12 @@
 
 Prompt-level filters see words; they do not enforce what an agent does with untrusted tool output. In Mora's recorded 32-trace multi-domain evaluation, the keyword baseline caught only 20% of attacks. Indirect prompt injection can be encoded, split across calls, or embedded in files, messages, and web results before it reaches an outbound tool. Mora evaluates calls at the MCP execution boundary, correlating ingress, sensitive reads, task intent, and outbound actions. A declarative `ToolPolicyProfile` maps these controls to each client's own server schemas, so the gateway can block or alert before a downstream tool executes.
 
+The v1.0.0 baseline has **641 passing automated tests**. C40.1 reanalysis of the saved 62-tool GitHub and Filesystem catalog identified **25 outbound sinks**. The release inspects nested tool metadata for `MCP03` poisoning, scopes credentials to each downstream server, and redacts effective credential values from stderr, event logs, and WebSocket replay. The case study documents the original catalog analysis and recorded enforcement run. [Field Audit Case Study](FIELD_AUDIT_CASE_STUDY.md)
+
 ## Three-Phase Engagement Workflow
 
 **Days 1–2 — Tool Surface Discovery & Threat Modeling**  
-Capture the client's MCP `tools/list` manifest and run `python -m tripwire audit-tools manifest.json` on Day 1. Review its automated lethal-trifecta classification, MCP03 description findings, and suggested `ToolPolicyProfile` mapping; then confirm sensitive stores, outbound sinks, trust boundaries, permitted destinations, and task-authorized operations.
+Capture the client's MCP `tools/list` manifest and run `python -m tripwire audit-tools manifest.json` on Day 1. Review the automated lethal-trifecta classification, nested `MCP03` metadata findings, and suggested `ToolPolicyProfile` mapping. Confirm sensitive stores, outbound sinks, trust boundaries, permitted destinations, and task-authorized operations.
 
 **Days 3–4 — Adversarial Red-Team Simulation (98+ Scenario Matrix)**  
 Exercise multi-encoding obfuscation, cross-call split exfiltration, cross-file local taint, unauthorized financial/API state mutations, and benign hard-negative workflows. Record replayable traces and benchmark before-remediation TPR/FPR.

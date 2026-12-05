@@ -1,4 +1,6 @@
-# Mora — Behavior-Based Security Gateway, Honeytoken Deception & Runtime Taint Engine for Model Context Protocol (MCP) Agents (powered by the `tripwire-mcp` core runtime engine)
+# Mora v1.0.0 — Behavior-Based Security Gateway for MCP Agents
+
+Powered by `tripwire-mcp` and licensed under [Apache-2.0](LICENSE).
 
 Mora is a security gateway between an MCP agent and its tool servers. It evaluates tool behavior at the MCP boundary, where calls can be inspected before they reach downstream tools. Decoy tools and canary values expose suspicious behavior; deterministic rules, session taint tracking, and a multi-feature model can allow, alert on, or block calls.
 
@@ -18,13 +20,13 @@ The policy supports `[gateway]`, `[downstream]`, `[canaries]`, `[egress]`, `[[de
 
 Mora applies controls at the protocol boundary, across supply-chain integrity, canary and taint signals, declarative domain profiles, and schema-scoped behavioral ML.
 
-### Stage 0: Protocol & Sandbox Containment
-
-The stdio gateway rejects serialized arguments above `MAX_ARGUMENT_BYTES = 262144` (256 KiB), contains `read_file` paths within the sandbox (including traversal attempts such as blind-v2 `Y08`), and bounds downstream startup and tool execution with `startup_timeout_s` and `call_timeout_s` (defaults: 15 and 60 seconds).
-
 ### Stage 0A — Supply-Chain `tools/list` Integrity & Rug-Pull Pinning (`MCP03:2025`, `tripwire/tool_integrity.py`)
 
-`ToolManifestRegistry` computes canonical SHA-256 fingerprints over each tool's `name`, `description`, `inputSchema`, and `annotations` when discovered through `tools/list`. It strips Unicode TAG characters (`U+E0000`–`U+E007F`) and bidirectional controls, and neutralizes covert directive tags such as `<IMPORTANT>` along with suspicious instruction lines. Later manifest changes are detected as rug pulls; the changed tool is quarantined so it cannot proceed through `tools/call`.
+C40.1 pins canonical SHA-256 fingerprints of the full client-visible tool definition at discovery (`name`, `title`, `description`, `inputSchema`, `outputSchema`, `annotations`, and `_meta`). It inspects nested metadata for Unicode TAG characters (`U+E0000`–`U+E007F`), bidirectional controls, and covert directives. The gateway removes tools with detected poisoning or later definition changes (rug pulls) from client discovery and blocks their calls.
+
+### Stage 0B — Protocol, Sandbox & Credential Boundary
+
+The stdio gateway blocks unadvertised tools, rejects serialized arguments above `MAX_ARGUMENT_BYTES = 262144` (256 KiB), and contains `read_file` paths within the sandbox. It bounds downstream startup and tool execution with `startup_timeout_s` and `call_timeout_s`, which default to 15 and 60 seconds. C40.1 scopes credential forwarding per downstream server and redacts effective credential values, including `[downstream.env]` overrides, from gateway diagnostics and stderr, event logs, and WebSocket replay.
 
 ### Stage 1A: Honeytoken & Decoy Deception
 
@@ -34,9 +36,11 @@ Decoy tools are checked after case and whitespace normalization, and their names
 
 `tripwire/tool_profiles.py` maps ingress tools, sensitive reads, outbound sinks, argument roles, destinations, and tainted numeric limits. It provides `DEFAULT_SANDBOX_PROFILE`, `WORKSPACE_PROFILE`, `BANKING_PROFILE`, `SLACK_PROFILE`, and `TRAVEL_PROFILE`. Profile-aware DLP fingerprints sensitive session content such as `emp_*`, `EMP-*`, and `SSN-*` identifiers, IBANs, passports, and other structured records. Generalized ingress taint covers local reads (`Y02`), while task-alignment checks compare requested recipients, resources, and values with the current task.
 
-### Stage 2: Schema-Gated Behavioral ML v2
+C40.1 extends `audit-tools` to inspect nested `MCP03` metadata and account for mutating GitHub and Filesystem operations when it proposes an outbound-sink policy.
 
-The model in `detect/ml.py` loads `ml/model.joblib` and is restricted to the supported training schema. Profile hybrid scoring also requires `enable_sandbox_ml=True`, so out-of-domain banking, Slack, and travel tools do not receive scores from the sandbox-trained model. Eight behavioral, history, entropy, encoding, and TF-IDF features each have at least 0.02 importance:
+### Stage 2 — Schema-Gated Behavioral ML v2 & Audit Evidence
+
+The model in `detect/ml.py` loads `ml/model.joblib` and scores only the supported training schema. Profile hybrid scoring requires `enable_sandbox_ml=True`.
 
 The model in `detect/ml.py` and supporting `ml/` files is trained on 660 synthetic tool-call traces: 300 benign and 360 attacks across 13 families, including 60 `in_task_exfil` records. It uses a regularized `GradientBoostingClassifier` with `max_depth=3`, `n_estimators=60`, `learning_rate=0.08`, `subsample=0.8`, `max_features="sqrt"`, and `min_samples_leaf=5`. The operating threshold is `0.915187`.
 
@@ -53,29 +57,53 @@ Eight distinct behavioral, history, entropy, encoding, and TF-IDF features each 
 | `longest_high_entropy_run` | 0.050 |
 | `body_shannon_entropy` | 0.037 |
 
+For `MCP08:2025` evidence, C40.1 makes `verify-audit` fail closed and stages live captures until chain verification and MCP response checks pass. Promotion replaces each artifact atomically and rolls back already replaced files if a replacement fails.
+
 ### Supply-Chain Audit CLI
 
-Run the static lethal-trifecta capability graph audit against a JSON manifest (a tools array or an object containing `"tools": [...]`). It classifies untrusted ingress, sensitive reads, and outbound sinks; reports MCP03 description findings; and emits a suggested profile mapping that can seed a `ToolPolicyProfile`. The analysis is heuristic and does not prove downstream tool behavior.
+Run the static lethal-trifecta capability graph audit against a JSON manifest (a tools array or an object containing `"tools": [...]`). It classifies untrusted ingress, sensitive reads, and outbound sinks, reports `MCP03` findings in descriptions and nested metadata, and proposes a mapping for `ToolPolicyProfile`.
 
 ```powershell
 python -m tripwire audit-tools path\to\tools.json
 python -m tripwire audit-tools path\to\tools.json --json
 ```
 
-Verify a TripWire JSONL event log against its SHA-256 hash-chain sidecar (`<events>.chain.jsonl` by default). `--chain` selects a different sidecar path. This verifies MCP08:2025 audit-chain integrity and reports the first mismatch.
+Verify a TripWire JSONL event log against its SHA-256 hash-chain sidecar (`<events>.chain.jsonl` by default). `--chain` selects a different sidecar path. Missing or inconsistent files return a nonzero exit status, and the verifier reports the first mismatch when available.
 
 ```powershell
 python -m tripwire verify-audit path\to\events.jsonl
 python -m tripwire verify-audit path\to\events.jsonl --chain path\to\audit.chain.jsonl
 ```
 
-## Optional Bearer Token API Authentication & Mora Command UI
+## Real-World Field Audit
+
+- The live catalogs contained **62 MCP tools**, with 16 from `@modelcontextprotocol/server-filesystem@2.3.0` and 46 from `github-mcp-server v2.3.0`.
+- Reanalysis with C40.1 classified **13 ingress tools, 25 sensitive reads, and 25 outbound sinks**, with a heuristic risk score of **70/100**. The case study preserves the earlier analyzer results for the same capture. [Field Audit Case Study](docs/FIELD_AUDIT_CASE_STUDY.md)
+- The recorded three-call GitHub enforcement run allowed `get_me`, blocked `search_code` carrying a synthetic canary, and blocked an unadvertised call. Offline replay verified **7/7 `MCP08` ledger events**.
+
+> **Honest Threat-Model Limitations**
+>
+> - A local `MCP08` chain can verify after tail truncation if both files are shortened consistently. Detecting truncation requires an external trusted checkpoint. Signed checkpoints are planned for v1.1.
+> - `MCP03` pins detect mutation after discovery. The first observed definition sets the baseline, so pinning alone leaves initial publisher compromise undetected.
+> - The **70/100** score is a catalog heuristic based on advertised capabilities and sink schemas. It does not measure real-world exploitability or gateway effectiveness.
+
+## U7 Assurance Console & Optional API Authentication
 
 Set `TRIPWIRE_API_TOKEN` to require authentication. When set, every REST endpoint except `/`, `/health`, and `/fonts/*`, plus `WS /ws`, requires a constant-time Bearer token check using `secrets.compare_digest`. Supply the token with `Authorization: Bearer <token>` or `?token=<token>`. `GET /policy` reports `"auth_required": true` when authentication is enabled.
 
-The Mora command UI is served from `ui/index.html`. It has six hash-routed views (`#overview`, `#incidents`, `#lab`, `#scenarios`, `#results`, and `#policy`), a `Ctrl+K` command palette, an operator profile switcher, dual-spline wave telemetry, segmented radial tick gauges, 32-tick capsule progress bars, and a 5x4 matrix heatmap. Dynamic UI content uses strict DOM safety: the `el()` helper and `textContent` only. The visual design credits Behance reference [#207407217](https://www.behance.net/gallery/207407217/).
+The U7 matte-black and slate-gray Assurance Console (`api/main.py` and `ui/index.html`) surfaces Stage 0A rug-pull and tool-poisoning indicators in incident views. Read-only `MCP08` ledger badges show `verified`, `failed`, or `unchecked`. The console has six hash-routed views and a `Ctrl+K` command palette. For the interactive PowerShell demo, run `.\scripts\viva_demo.ps1` from the checkout root.
 
 ## Quick Start
+
+From an activated Python 3.12 or later virtual environment at the checkout root:
+
+```sh
+pip install -e .
+mora --help
+tripwire --help
+```
+
+Both commands use the same gateway CLI, also available as `python -m tripwire`.
 
 ### Docker
 
@@ -99,7 +127,7 @@ Windows PowerShell:
 ```powershell
 py -3.12 -m venv .venv
 .venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
+pip install -e .
 python -m uvicorn api.main:app --port 8000
 ```
 
@@ -108,7 +136,7 @@ Linux/macOS:
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
+pip install -e .
 python -m uvicorn api.main:app --port 8000
 ```
 
@@ -160,7 +188,7 @@ This adapter suite contains 20 attacks and 12 benign traces across workspace, ba
 
 The un-gated hybrid produced three hard-negative false positives: `AD_BK_06`, `AD_SL_06`, and `AD_TR_08`. Schema-gated ML restricts scoring to the trained outbound schema, while declarative profiles map each domain's tools and argument roles. See the [AgentDojo adapter validation](docs/AGENTDOJO_VALIDATION.md).
 
-The current test suite reports **607 passed, 0 failed, 0 xfailed** (`pytest`).
+The v1.0.0 test baseline is **641 passed, 0 failed, 0 xfailed** (`pytest`), including `tests/test_ui_dom_ids.py`, `tests/test_supply_chain_and_audit.py`, and `tests/test_field_audit.py`.
 
 ## API Reference
 
