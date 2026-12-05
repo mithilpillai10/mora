@@ -35,6 +35,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 import config
 import detect.canaries as canaries_mod
 from eval.run_eval import _run_victim
+from tripwire.audit_chain import companion_chain_path, verify_audit_chain
 
 logger = logging.getLogger("tripwire.api")
 
@@ -1671,6 +1672,15 @@ def _extract_incidents_from_events(
     return incidents
 
 
+def _audit_snapshot(path: Path) -> tuple[int, int, int] | None:
+    """Identify a file revision without opening or creating it."""
+    try:
+        stat = path.stat()
+        return stat.st_ino, stat.st_mtime_ns, stat.st_size
+    except OSError:
+        return None
+
+
 def _load_all_incidents(source_filter: str = "all") -> List[Dict[str, Any]]:
     """Extract incidents from benchmark, live, or lab event sources.
 
@@ -1688,6 +1698,9 @@ def _load_all_incidents(source_filter: str = "all") -> List[Dict[str, Any]]:
     for file_path, source_type in files_to_read:
         if not file_path.is_file():
             continue
+        chain_path = companion_chain_path(file_path)
+        chain_revision = _audit_snapshot(chain_path)
+        log_revision = _audit_snapshot(file_path) if chain_revision else None
         try:
             if file_path == config.API_EVENTS_PATH:
                 lines = _read_recent_log_lines(file_path)
@@ -1715,6 +1728,16 @@ def _load_all_incidents(source_filter: str = "all") -> List[Dict[str, Any]]:
             source_filter=source_filter,
             compromised_map=compromised_map,
         )
+        chain_status = "unchecked"
+        if (
+            file_incidents and log_revision and chain_revision
+            and max(log_revision[2], chain_revision[2]) <= config.MAX_OVERVIEW_LOG_BYTES
+        ):
+            ok, _ = verify_audit_chain(file_path, chain_path)
+            if log_revision == _audit_snapshot(file_path) and chain_revision == _audit_snapshot(chain_path):
+                chain_status = "verified" if ok else "failed"
+        for incident in file_incidents:
+            incident["audit_chain_status"] = chain_status
         incidents.extend(file_incidents)
 
     return incidents
@@ -2234,6 +2257,7 @@ async def get_incidents_endpoint(
             "severity": inc["severity"],
             "title": inc["title"],
             "reason": inc["reason"],
+            "audit_chain_status": inc["audit_chain_status"],
             "score": inc["score"],
             "task": inc["task"],
             "step": inc["step"],
@@ -2329,6 +2353,7 @@ async def get_incident_detail_endpoint(incident_id: str) -> Dict[str, Any]:
         "severity": found["severity"],
         "title": found["title"],
         "reason": found["reason"],
+        "audit_chain_status": found["audit_chain_status"],
         "score": found["score"],
         "task": found["task"],
         "step": found["step"],
