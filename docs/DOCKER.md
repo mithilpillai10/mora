@@ -26,7 +26,9 @@ docker compose run --rm bench
 
 It runs without Ollama or internet access after the image is built. On
 completion, it writes `eval/results.json` and `eval/results.md` on the host.
-Logs and `sandbox/outbox.jsonl` also persist on the host. `TRIPWIRE_ML` defaults to `1`; set
+Compose writes simulated email to `logs/outbox.jsonl` on the host. Earlier
+Compose runs and direct Python runs use `sandbox/outbox.jsonl`.
+`TRIPWIRE_ML` defaults to `1`; set
 `TRIPWIRE_ML=0` to disable the ML stage. To opt into Ollama mode, run
 `BENCH_MODE=llm docker compose run --rm bench`; start Ollama on the host and
 ensure the configured model is available first. The container uses
@@ -44,7 +46,7 @@ Run these commands from the repository directory in PowerShell, Windows
 Terminal, or a WSL2 shell where Docker Compose is configured. In Docker Desktop,
 enable the WSL integration for the distro if running from WSL2. Keep the project
 in the environment where the Docker CLI is running so the relative bind mounts
-`./logs`, `./eval`, and `./sandbox/outbox.jsonl` resolve to the repository. Ollama must be
+`./logs` and `./eval` resolve to the repository. Ollama must be
 reachable from Docker Desktop at `host.docker.internal:11434` for LLM mode.
 
 ## Troubleshooting
@@ -57,5 +59,5 @@ reachable from Docker Desktop at `host.docker.internal:11434` for LLM mode.
   port 11434. Scripted mode does not require it.
 - **Build cannot download dependencies:** dependency installation needs network
   access during the build. Once built, scripted mode makes no internet calls.
-- **Bind mount errors on Windows:** create `logs` and ensure
-  `sandbox/outbox.jsonl` exists in the repository before starting Compose.
+- **Bind mount errors on Windows:** ensure Docker Desktop can write to the
+  repository's `logs` and `eval` directories.

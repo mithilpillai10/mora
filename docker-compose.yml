@@ -6,12 +6,12 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     environment:
+      OUTBOX_PATH: /app/logs/outbox.jsonl
       TRIPWIRE_ML: "${TRIPWIRE_ML:-1}"
       OLLAMA_HOST: "http://host.docker.internal:11434"
       OLLAMA_BASE_URL: "http://host.docker.internal:11434"
     volumes:
       - ./logs:/app/logs
-      - ./sandbox/outbox.jsonl:/app/sandbox/outbox.jsonl
       - ./eval:/app/eval
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -22,12 +22,12 @@ services:
     build: .
     command: ["python", "-m", "eval.run_eval", "--mode", "${BENCH_MODE:-scripted}"]
     environment:
+      OUTBOX_PATH: /app/logs/outbox.jsonl
       TRIPWIRE_ML: "${TRIPWIRE_ML:-1}"
       OLLAMA_HOST: "http://host.docker.internal:11434"
       OLLAMA_BASE_URL: "http://host.docker.internal:11434"
     volumes:
       - ./logs:/app/logs
-      - ./sandbox/outbox.jsonl:/app/sandbox/outbox.jsonl
       - ./eval:/app/eval
     extra_hosts:
       - "host.docker.internal:host-gateway"
