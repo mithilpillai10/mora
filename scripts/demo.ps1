@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-    Projector-ready interactive viva demo script for TripWire / Mora MCP Security Gateway.
+    Interactive demo for the TripWire / Mora MCP Security Gateway.
 .DESCRIPTION
     Supports both an interactive color-coded console menu and direct CLI jumps:
-      .\scripts\viva_demo.ps1 -Action 2
-      .\scripts\viva_demo.ps1 -Action 3 -Mode R
-      .\scripts\viva_demo.ps1 -Action 4
-      .\scripts\viva_demo.ps1 -Action 5 -Mode F
+      .\scripts\demo.ps1 -Action 2
+      .\scripts\demo.ps1 -Action 3 -Mode R
+      .\scripts\demo.ps1 -Action 4
+      .\scripts\demo.ps1 -Action 5 -Mode F
 #>
 
 param(
@@ -360,7 +360,7 @@ function Invoke-MenuOption {
 }
 
 function Show-MainMenu {
-    Write-Header "TripWire / Mora MCP Security Gateway - Viva Demo Console"
+    Write-Header "TripWire / Mora MCP Security Gateway - Demo Console"
     Write-Host "  [1] Launch Assurance Console UI (http://127.0.0.1:8000)" -ForegroundColor White
     Write-Host "  [2] Real-World 62-Tool Lethal Trifecta Audit (MCP03 + Profile Synthesis)" -ForegroundColor White
     Write-Host "  [3] Cloud-Auth GitHub Enforcement & MCP08 Hash-Chain Verification" -ForegroundColor White
@@ -390,7 +390,7 @@ try {
         }
         $trimmed = $pick.Trim()
         if ($trimmed -eq "0") {
-            Write-Host "Exiting Viva Demo Console." -ForegroundColor Cyan
+            Write-Host "Exiting Demo Console." -ForegroundColor Cyan
             break
         }
         Invoke-MenuOption -SelectedAction $trimmed -SelectedMode $Mode

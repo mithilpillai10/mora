@@ -1,8 +1,11 @@
 # Docker
 
-The image contains the API and scripted benchmark. The API has **no
-authentication**. Compose binds it to `127.0.0.1` only; do not change the
-binding to `0.0.0.0` or publish it through a reverse proxy or public interface.
+The image contains the API and scripted benchmark. Local Compose binds the API
+to `127.0.0.1` and leaves `TRIPWIRE_API_TOKEN` unset, so requests work without
+a token by default. To enable authentication, pass `TRIPWIRE_API_TOKEN` into
+the `api` service environment through a local Compose override and recreate the
+service. Send `Authorization: Bearer <token>` on protected requests. The
+`/ws` WebSocket also requires the token. Keep the host binding on loopback.
 
 ## Build and run
 

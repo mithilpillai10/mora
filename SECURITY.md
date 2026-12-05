@@ -10,4 +10,6 @@ Please report vulnerabilities through GitHub private vulnerability reporting for
 
 ## Scope and deployment
 
-TripWire is a research prototype that runs against sandboxed mock tools. It is not production-ready, has no authentication, and is intended for localhost use only. Canary values are fake test values. Do not connect it to production tools, credentials, or data, or expose it to a network.
+TripWire is a research prototype for localhost use with sandboxed mock tools and synthetic canary values. Keep production tools, credentials, and data outside the sandbox.
+
+API authentication is optional. The local Compose configuration leaves `TRIPWIRE_API_TOKEN` unset and binds the API to `127.0.0.1`. Set the variable in the API process environment to require a token for protected HTTP routes and the `/ws` WebSocket. Clients can send `Authorization: Bearer <token>` or use the `token` query parameter. The dashboard (`/`), health check (`/health`), and fonts (`/fonts/*`) allow public reads, and HTTP `OPTIONS` requests are exempt.

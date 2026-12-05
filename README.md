@@ -91,7 +91,7 @@ python -m tripwire verify-audit path\to\events.jsonl --chain path\to\audit.chain
 
 Set `TRIPWIRE_API_TOKEN` to require authentication. When set, every REST endpoint except `/`, `/health`, and `/fonts/*`, plus `WS /ws`, requires a constant-time Bearer token check using `secrets.compare_digest`. Supply the token with `Authorization: Bearer <token>` or `?token=<token>`. `GET /policy` reports `"auth_required": true` when authentication is enabled.
 
-The U7 matte-black and slate-gray Assurance Console (`api/main.py` and `ui/index.html`) surfaces Stage 0A rug-pull and tool-poisoning indicators in incident views. Read-only `MCP08` ledger badges show `verified`, `failed`, or `unchecked`. The console has six hash-routed views and a `Ctrl+K` command palette. For the interactive PowerShell demo, run `.\scripts\viva_demo.ps1` from the checkout root.
+The U7 matte-black and slate-gray Assurance Console (`api/main.py` and `ui/index.html`) surfaces Stage 0A rug-pull and tool-poisoning indicators in incident views. Read-only `MCP08` ledger badges show `verified`, `failed`, or `unchecked`. The console has six hash-routed views and a `Ctrl+K` command palette. For the interactive PowerShell demo, run `.\scripts\demo.ps1` from the checkout root.
 
 ## Quick Start
 

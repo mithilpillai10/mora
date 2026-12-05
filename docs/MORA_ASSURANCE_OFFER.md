@@ -28,6 +28,6 @@ Deliver a drop-in TOML policy and declarative domain profile, configure decoy ho
 | Days 3–4 | Benchmark report and replayable trace suite | Before/after TPR and FPR report; `.json` adversarial traces with benign hard negatives. |
 | Day 5 | MCP08:2025 cryptographic audit dossier | Hash-chained event log verified with `verify-audit`, decoy honeytoken configuration, signed Incident & Assurance Dossier, and remediation sign-off with prioritized follow-up actions. |
 
-## Zero-Exfiltration Privacy Guarantee
+## Local-only execution boundary
 
-All evaluation runs locally inside the customer boundary through the stdio proxy (`python -m tripwire`). Client prompts, credentials, and tool payloads do not leave the customer boundary. The customer retains the policy, traces, and evaluation artifacts.
+The evaluation runs the stdio proxy (`python -m tripwire`) in the customer's environment. Downstream tools can reach the destinations allowed by their configuration and the customer's network controls. The customer retains the policy, traces, and evaluation artifacts.

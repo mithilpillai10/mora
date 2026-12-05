@@ -16,7 +16,7 @@ Gateway Pipeline:
 
 The C40.1 release baseline records **641 passed, 0 failed, 0 xfailed** under `pytest`, 98 benchmark scenarios and traces (50 Frozen v3, 16 Blind v2, and 32 AgentDojo-style traces), and wheel and Docker smoke checks. Reanalyzing the saved 62-tool GitHub and Filesystem catalog with C40.1 yields 13 ingress tools, 25 sensitive reads, and 25 outbound sinks (70/100 heuristic risk score). The recorded GitHub run verifies 7/7 ledger events on offline replay. [Field Audit Case Study](../FIELD_AUDIT_CASE_STUDY.md)
 
-The U7 Assurance Console (`api/main.py`, `ui/index.html`) surfaces Stage 0A rug-pull and tool-poisoning indicators and read-only `MCP08` badges (`verified`, `failed`, `unchecked`). `tests/test_ui_dom_ids.py` checks DOM references and static UI safety. The interactive demo is `scripts/viva_demo.ps1`.
+The U7 Assurance Console (`api/main.py`, `ui/index.html`) surfaces Stage 0A rug-pull and tool-poisoning indicators and read-only `MCP08` badges (`verified`, `failed`, `unchecked`). `tests/test_ui_dom_ids.py` checks DOM references and static UI safety. The interactive demo is `scripts/demo.ps1`.
 
 RULES FOR YOU:
 1. Do NOT change `schemas/events.schema.json` or `docs/dev/INTERFACES.md` signatures. If a change is needed, say so and stop.
@@ -24,5 +24,4 @@ RULES FOR YOU:
 3. Only edit files you own for this task. Preserve backward compatibility with all 641 current `pytest` tests and all 98 evaluation scenarios/traces.
 4. MCP SDK APIs change across versions: read the installed package's docs/source before coding. Do not rely on memory.
 5. Type hints + docstrings. No hardcoded secrets/paths. Config in `config.py`.
-6. Deadline is hard. Simple, deterministic, and working beats clever.
-7. PYTHON: use the active Python 3.12 virtual environment interpreter (`.venv`) for Python commands and package installation.
+6. PYTHON: use the active Python 3.12 virtual environment interpreter (`.venv`) for Python commands and package installation.
