@@ -15,7 +15,7 @@ import proxy
 import config
 from logger import emit
 from models import ToolCall, Verdict
-from tripwire.audit_chain import AuditChainWriter, companion_chain_path, verify_audit_chain
+from tripwire.audit_chain import MAX_JSON_NESTING_DEPTH, AuditChainWriter, companion_chain_path, verify_audit_chain
 from tripwire.cli import main
 from tripwire.policy import Policy
 from tripwire.tool_integrity import (
@@ -381,6 +381,31 @@ def test_verifier_fails_closed_on_invalid_json_tokens(
     assert main(["verify-audit", str(events), "--chain", str(original_chain)]) == 1
     report = json.loads(capsys.readouterr().out)
     assert report["ok"] is False and report["first_tampered_seq"] == 1 and reason in report["reason"]
+
+
+def test_audit_verification_rejects_nesting_one_level_over_limit(tmp_path: Path) -> None:
+    events = tmp_path / "events.jsonl"
+    _make_audit_log(events)
+    # The event object itself contributes one level of nesting.
+    arrays = b"[" * MAX_JSON_NESTING_DEPTH + b"]" * MAX_JSON_NESTING_DEPTH
+    events.write_bytes(events.read_bytes().replace(b"{", b'{"extra":' + arrays + b",", 1))
+
+    ok, report = verify_audit_chain(events)
+    assert not ok and report["first_tampered_seq"] == 1
+    assert "nesting" in report["reason"]
+
+
+def test_audit_verification_ignores_brackets_inside_json_strings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = tmp_path / "events.jsonl"
+    monkeypatch.setattr(config, "EVENTS_LOG_PATH", events)
+    writer = AuditChainWriter(events)
+    text = 'A quote " and a backslash \\ followed by ' + "[" * 200 + "{]}" * 200 + "\\"
+    emit({"type": "task_start", "session_id": "audit", "task": text}, audit_chain=writer)
+
+    ok, report = verify_audit_chain(events, writer.chain_path)
+    assert ok and report["verified_events"] == 1
 
 
 def test_audit_verification_rejects_an_oversized_record(tmp_path: Path) -> None:

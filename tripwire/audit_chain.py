@@ -13,6 +13,7 @@ from typing import Any, BinaryIO
 
 
 GENESIS_HASH = "0" * 64
+MAX_JSON_NESTING_DEPTH = 64
 _MAX_JSONL_RECORD_BYTES = 8 * 1024 * 1024
 
 
@@ -53,12 +54,37 @@ def _check_jsonl_size(line: bytes) -> None:
         raise ValueError("JSONL record exceeds the 8 MiB limit")
 
 
+def _check_json_nesting_depth(raw: str, max_depth: int = MAX_JSON_NESTING_DEPTH) -> None:
+    """Bound container nesting before parsing, ignoring brackets inside strings."""
+    depth = 0
+    in_string = False
+    escape = False
+    for char in raw:
+        if in_string:
+            if escape:
+                escape = False
+            elif char == "\\":
+                escape = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting exceeds maximum depth of {max_depth}")
+        elif char in "]}":
+            depth -= 1
+
+
 def _strict_json_loads(line: bytes) -> Any:
     """Decode UTF-8 without accepting ambiguous or non-finite JSON values."""
     _check_jsonl_size(line)
+    raw = line.decode("utf-8")
+    _check_json_nesting_depth(raw)
     try:
         return json.loads(
-            line.decode("utf-8"), object_pairs_hook=_unique_json_object,
+            raw, object_pairs_hook=_unique_json_object,
             parse_constant=_reject_json_constant, parse_float=_finite_json_float,
         )
     except RecursionError:
