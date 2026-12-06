@@ -11,7 +11,9 @@ import sys
 import traceback
 from typing import Any
 
-from tripwire.downstream_env import passthrough_credentials, redact_credentials, redact_diagnostics
+from tripwire.downstream_env import (
+    checkpoint_credentials, passthrough_credentials, redact_credentials, redact_diagnostics,
+)
 from tripwire.policy import Policy, PolicyError, load_policy
 
 
@@ -19,7 +21,7 @@ class GatewayArgumentParser(argparse.ArgumentParser):
     """Argument parser that always exits with code 2 on usage errors."""
 
     def error(self, message: str) -> None:
-        sys.stderr.write(f"Usage error: {message}\n")
+        sys.stderr.write(redact_diagnostics(f"Usage error: {message}\n", checkpoint_credentials()))
         sys.exit(2)
 
 
@@ -28,6 +30,7 @@ def get_parser() -> GatewayArgumentParser:
     parser = GatewayArgumentParser(
         prog="tripwire",
         description="TripWire MCP security gateway proxy.",
+        epilog="Audit commands: audit-tools, verify-audit, checkpoint-keygen, checkpoint-create.",
     )
     parser.add_argument(
         "--policy",
@@ -126,7 +129,7 @@ def format_check_summary(policy: Policy) -> dict[str, Any]:
 
 def mask_secrets(text: str, policy: Policy | None) -> str:
     """Mask canary tokens and downstream environment variable values in text."""
-    secrets = set(passthrough_credentials(policy.downstream_env if policy else {}))
+    secrets = set(passthrough_credentials(policy.downstream_env if policy else {}) | checkpoint_credentials())
     if policy:
         for token in policy.canaries:
             if token and len(token) >= 4:
@@ -161,6 +164,97 @@ def unwrap_exceptions(exc: BaseException) -> list[BaseException]:
     return [exc]
 
 
+def _run_verify_audit(argv: list[str]) -> int:
+    parser = GatewayArgumentParser(
+        prog="tripwire verify-audit",
+        description="Verify a TripWire JSONL audit log and its companion hash chain.",
+    )
+    parser.add_argument("events", type=Path, help="Path to events.jsonl")
+    parser.add_argument("--chain", type=Path, help="Optional companion chain path")
+    parser.add_argument("--checkpoint-store", type=Path, help="External checkpoint JSONL store")
+    parser.add_argument("--public-key", type=Path, help="Trusted Ed25519 public key PEM")
+    parser.add_argument("--log-id", help="Select a log from a multi-log checkpoint store")
+    parser.add_argument("--require-zero-unanchored", action="store_true", help="Require an anchor at the local head")
+    try:
+        args = parser.parse_args(argv)
+        if (args.checkpoint_store is None) != (args.public_key is None):
+            parser.error("--checkpoint-store and --public-key must be supplied together")
+        if args.checkpoint_store is None and (args.log_id is not None or args.require_zero_unanchored):
+            parser.error("--log-id and --require-zero-unanchored require checkpoint verification")
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 2
+
+    if args.checkpoint_store is None:
+        from tripwire.audit_chain import verify_audit_chain
+
+        ok, summary = verify_audit_chain(args.events, args.chain)
+    else:
+        from tripwire.checkpoints import verify_audit_chain_with_checkpoints
+
+        ok, summary = verify_audit_chain_with_checkpoints(
+            args.events, args.chain, args.checkpoint_store, args.public_key,
+            log_id=args.log_id, require_zero_unanchored=args.require_zero_unanchored,
+        )
+    secrets = checkpoint_credentials()
+    for field in ("reason", "log_id"):
+        if isinstance(summary.get(field), str):
+            summary[field] = redact_credentials(summary[field], secrets)
+    sys.stdout.write(json.dumps({"ok": ok, **summary}, indent=2, allow_nan=False) + "\n")
+    return 0 if ok else 1
+
+
+def _run_checkpoint_command(command: str, argv: list[str]) -> int:
+    from tripwire.checkpoints import (
+        DEFAULT_LOG_ID, CheckpointError, CheckpointPublisher, FileCheckpointStore, WebhookCheckpointSink,
+        generate_ed25519_keypair, load_private_key,
+    )
+
+    parser = GatewayArgumentParser(prog=f"tripwire {command}")
+    parser.add_argument("--private-key", required=True, type=Path, help="Ed25519 private key PEM path")
+    if command == "checkpoint-keygen":
+        parser.add_argument("--public-key", required=True, type=Path, help="Ed25519 public key PEM output path")
+        parser.add_argument("--force", action="store_true", help="Replace existing key files")
+    else:
+        parser.add_argument("events", type=Path, help="Path to events.jsonl")
+        parser.add_argument("--store", required=True, type=Path, help="External checkpoint JSONL store")
+        parser.add_argument("--log-id", default=DEFAULT_LOG_ID, help="Stable audit log ID (default: %(default)s)")
+        parser.add_argument("--webhook", help="Optional HTTPS checkpoint delivery endpoint")
+        parser.add_argument("--webhook-token-env", metavar="ENV_VAR", help="Environment variable with the bearer token")
+        parser.add_argument("--allow-insecure-localhost", action="store_true", help="Allow loopback HTTP for testing")
+    try:
+        args = parser.parse_args(argv)
+        if command == "checkpoint-keygen":
+            summary = {"key_id": generate_ed25519_keypair(args.private_key, args.public_key, force=args.force)}
+        else:
+            if not args.webhook and (args.webhook_token_env or args.allow_insecure_localhost):
+                parser.error("webhook options require --webhook")
+            webhook = None
+            if args.webhook:
+                token = os.getenv(args.webhook_token_env) if args.webhook_token_env else None
+                if args.webhook_token_env and not token:
+                    raise CheckpointError("checkpoint webhook token environment variable is empty or missing")
+                webhook = WebhookCheckpointSink(
+                    args.webhook, bearer_token=token, allow_insecure_localhost=args.allow_insecure_localhost,
+                )
+            publisher = CheckpointPublisher(
+                FileCheckpointStore(args.store), load_private_key(args.private_key),
+                log_id=args.log_id,
+            )
+            checkpoint = publisher.publish(args.events)
+            if webhook is not None:
+                webhook.append(checkpoint)
+            summary = {"key_id": checkpoint["key_id"], "anchored_seq": checkpoint["seq"]}
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 2
+    except CheckpointError as exc:
+        secrets = checkpoint_credentials(getattr(args, "webhook_token_env", None))
+        sys.stderr.write(redact_diagnostics(f"Checkpoint error: {exc}\n", secrets))
+        return 1
+
+    sys.stdout.write(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Main CLI entry point for the TripWire gateway.
 
@@ -180,21 +274,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_trifecta_audit_cli(audit_args.manifest, output_json=audit_args.output_json)
 
     if argv_items and argv_items[0] == "verify-audit":
-        parser = argparse.ArgumentParser(
-            prog="tripwire verify-audit",
-            description="Verify a TripWire JSONL audit log and its companion hash chain.",
-        )
-        parser.add_argument("events", type=Path, help="Path to events.jsonl")
-        parser.add_argument("--chain", type=Path, default=None, help="Optional companion chain path")
-        try:
-            verify_args = parser.parse_args(argv_items[1:])
-        except SystemExit as exc:
-            return exc.code if isinstance(exc.code, int) else 2
-        from tripwire.audit_chain import verify_audit_chain
+        return _run_verify_audit(argv_items[1:])
 
-        ok, summary = verify_audit_chain(verify_args.events, verify_args.chain)
-        sys.stdout.write(json.dumps({"ok": ok, **summary}, indent=2) + "\n")
-        return 0 if ok else 1
+    if argv_items and argv_items[0] in {"checkpoint-keygen", "checkpoint-create"}:
+        return _run_checkpoint_command(argv_items[0], argv_items[1:])
 
     try:
         args = parse_args(argv_items)
