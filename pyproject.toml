@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tripwire-mcp"
-version = "1.0.0"
+version = "1.1.0"
 description = "Mora security gateway and auditing tools for Model Context Protocol servers"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -22,6 +22,7 @@ packages = ["agent", "api", "detect", "eval", "ml", "sandbox", "schemas", "tripw
 py-modules = ["config", "logger", "models", "proxy", "tools_server"]
 
 [tool.setuptools.dynamic]
+# Runtime requirements, including cryptography>=42.0 for audit checkpoints.
 dependencies = {file = ["requirements.txt"]}
 
 [tool.setuptools.package-data]

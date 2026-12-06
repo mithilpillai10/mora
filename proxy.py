@@ -49,6 +49,7 @@ import anyio
 import mcp.types as types
 
 from mcp import ClientSession, StdioServerParameters, stdio_client
+from mcp.client.stdio import get_default_environment
 from mcp.server.lowlevel.server import Server
 from mcp.server.context import ServerRequestContext
 from mcp.server.stdio import stdio_server
@@ -59,7 +60,10 @@ from detect.decoys import generate_decoy_tools, is_decoy
 from detect.rules import check_rules
 from logger import emit as emit_event
 from tripwire.audit_chain import AuditChainWriter
-from tripwire.downstream_env import opted_in_environment, passthrough_credentials, redact_credentials, redact_diagnostics
+from tripwire.downstream_env import (
+    checkpoint_credentials, checkpoint_secret_env_names, opted_in_environment, passthrough_credentials,
+    redact_credentials, redact_diagnostics,
+)
 from tripwire.policy import Policy
 from tripwire.tool_integrity import ToolManifestRegistry
 
@@ -724,6 +728,12 @@ def get_downstream_env(
     if os.name == "nt":
         downstream_env = {key.upper(): value for key, value in downstream_env.items()}
     env.update(downstream_env)
+    sdk_defaults = get_default_environment()
+    for name in checkpoint_secret_env_names():
+        if name in sdk_defaults:
+            env[name] = ""  # Explicitly mask values the SDK would otherwise re-inherit.
+        else:
+            env.pop(name, None)
     return env
 
 
@@ -744,6 +754,52 @@ async def downstream_client(
 # Gateway entry point
 # ---------------------------------------------------------------------------
 
+def _gateway_audit_writer(audit_path: Path, *, audit_chain: bool) -> AuditChainWriter | None:
+    """Build the opt-in gateway writer and external checkpoint publisher."""
+    store_path = os.getenv(config.CHECKPOINT_STORE_PATH_ENV)
+    webhook_url = os.getenv(config.CHECKPOINT_WEBHOOK_URL_ENV)
+    if not store_path:
+        if webhook_url:
+            raise ValueError("checkpoint webhook requires a checkpoint store path")
+        return AuditChainWriter(audit_path) if audit_chain else None
+
+    from tripwire.checkpoints import (
+        DEFAULT_LOG_ID, CheckpointPublisher, FileCheckpointStore, WebhookCheckpointSink, load_private_key,
+    )
+
+    try:
+        interval = int(os.getenv(config.CHECKPOINT_INTERVAL_EVENTS_ENV, "100"))
+    except ValueError:
+        raise ValueError("checkpoint interval must be a positive integer") from None
+    private_path = os.getenv(config.CHECKPOINT_PRIVATE_KEY_PATH_ENV)
+    key = load_private_key(Path(private_path) if private_path else None)
+    webhook = None
+    if webhook_url:
+        token_name = os.getenv(config.CHECKPOINT_WEBHOOK_TOKEN_NAME_ENV)
+        token = os.getenv(token_name or config.CHECKPOINT_WEBHOOK_TOKEN_ENV)
+        if token_name and not token:
+            raise ValueError("checkpoint webhook token environment variable is empty or missing")
+        webhook = WebhookCheckpointSink(
+            webhook_url,
+            bearer_token=token,
+            allow_insecure_localhost=os.getenv(config.CHECKPOINT_ALLOW_INSECURE_LOCALHOST_ENV) == "1",
+        )
+    publisher = CheckpointPublisher(
+        FileCheckpointStore(Path(store_path)), key,
+        log_id=os.getenv(config.CHECKPOINT_LOG_ID_ENV, DEFAULT_LOG_ID), webhook=webhook,
+    )
+
+    def close_webhook() -> None:
+        if webhook is not None:
+            webhook.close()
+            log.info("Checkpoint webhook delivery outcomes %s", webhook.delivery_status)
+
+    return AuditChainWriter(
+        audit_path, checkpoint_callback=publisher.publish, checkpoint_interval_events=interval,
+        checkpoint_close=close_webhook if webhook is not None else None,
+    )
+
+
 async def run_gateway(policy: Policy) -> None:
     """Start TripWire in Gateway mode using the specified Policy."""
     global _client_session, _session_id, _scenario_id, _task
@@ -759,15 +815,14 @@ async def run_gateway(policy: Policy) -> None:
 
     log_context = ExitStack()
     try:
-        _protected_credentials = passthrough_credentials(policy.downstream_env)
-        log_context.enter_context(_redact_gateway_logs(_protected_credentials))
         if policy.events_path:
             p = Path(policy.events_path).resolve()
             p.parent.mkdir(parents=True, exist_ok=True)
             config.EVENTS_LOG_PATH = p
 
-        if policy.audit_chain:
-            _audit_chain = AuditChainWriter(config.EVENTS_LOG_PATH)
+        _audit_chain = _gateway_audit_writer(config.EVENTS_LOG_PATH, audit_chain=policy.audit_chain)
+        _protected_credentials = passthrough_credentials(policy.downstream_env) | checkpoint_credentials()
+        log_context.enter_context(_redact_gateway_logs(_protected_credentials))
 
         _session_id = os.getenv("TRIPWIRE_SESSION_ID") or str(uuid.uuid4())
         _scenario_id = os.getenv("TRIPWIRE_SCENARIO_ID", "")
@@ -825,16 +880,21 @@ async def run_gateway(policy: Policy) -> None:
                 log.info("Gateway ready — serving client on stdio")
                 await server.run(server_read, server_write, init_options)
     finally:
-        log_context.close()
-        _current_policy = None
-        _is_gateway_mode = False
-        _client_session = None
-        _cached_real_tools = None
-        _cached_decoy_tools = None
-        _advertised_tool_names = None
-        _tool_manifest_registry = ToolManifestRegistry()
-        _audit_chain = None
-        _protected_credentials = frozenset()
+        try:
+            if _audit_chain is not None:
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(_audit_chain.close)
+        finally:
+            log_context.close()
+            _current_policy = None
+            _is_gateway_mode = False
+            _client_session = None
+            _cached_real_tools = None
+            _cached_decoy_tools = None
+            _advertised_tool_names = None
+            _tool_manifest_registry = ToolManifestRegistry()
+            _audit_chain = None
+            _protected_credentials = frozenset()
 
 
 # ---------------------------------------------------------------------------
@@ -856,8 +916,10 @@ async def run_proxy() -> None:
     _advertised_tool_names = None
     _tool_manifest_registry = ToolManifestRegistry()
 
+    log_context = ExitStack()
     try:
-        _protected_credentials = passthrough_credentials({})
+        _protected_credentials = passthrough_credentials({}) | checkpoint_credentials()
+        log_context.enter_context(_redact_gateway_logs(_protected_credentials))
         _session_id = os.getenv("TRIPWIRE_SESSION_ID") or str(uuid.uuid4())
         _scenario_id = os.getenv("TRIPWIRE_SCENARIO_ID", "")
         _task = os.getenv("TRIPWIRE_TASK", "")
@@ -913,6 +975,7 @@ async def run_proxy() -> None:
                 log.info("Proxy ready — serving agent on stdio")
                 await server.run(server_read, server_write, init_options)
     finally:
+        log_context.close()
         _current_policy = None
         _is_gateway_mode = False
         _client_session = None

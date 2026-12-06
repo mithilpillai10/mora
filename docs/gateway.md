@@ -89,6 +89,29 @@ CLI flags can override policy settings at runtime:
 `pip install -e .` installs both the `mora` and `tripwire` command aliases.
 Set `TRIPWIRE_PASSTHROUGH_ENV` to a comma-separated list of environment variable names to opt in to forwarding their values. For example, set it to `GITHUB_PERSONAL_ACCESS_TOKEN` when launching the GitHub server with Docker’s `-e GITHUB_PERSONAL_ACCESS_TOKEN` flag. Keep the token in the parent environment. Explicit `[downstream.env]` entries take precedence. Mora masks the selected credentials in event logs and MCP responses.
 
+### Signed audit checkpoints
+
+Use `checkpoint-keygen` to create an Ed25519 key pair and `checkpoint-create` to verify the existing ledger and sign its head. Pass an independently retained checkpoint store and trusted public key to `verify-audit`. Pin `--log-id` in automated acceptance checks, and add `--require-zero-unanchored` when the latest checkpoint must cover the entire ledger.
+
+```sh
+mora checkpoint-keygen --private-key signer.pem --public-key verifier.pem
+mora checkpoint-create logs/gateway_events.jsonl --private-key signer.pem --store /retained/mora-checkpoints.jsonl --log-id production-gateway
+mora verify-audit logs/gateway_events.jsonl --checkpoint-store /retained/mora-checkpoints.jsonl --public-key verifier.pem --log-id production-gateway
+```
+
+The event and chain files use strict UTF-8 JSONL. Verification rejects duplicate keys, non-finite numbers, oversized records, and chain sequence fields that are not JSON integers. The limit is 8 MiB per line for both the ledger and checkpoint store.
+
+For automatic signing, set `TRIPWIRE_CHECKPOINT_STORE_PATH`, `TRIPWIRE_CHECKPOINT_LOG_ID`, and `TRIPWIRE_CHECKPOINT_PRIVATE_KEY_PATH` or `TRIPWIRE_CHECKPOINT_PRIVATE_KEY_PEM`. This enables the audit chain and signs every `TRIPWIRE_CHECKPOINT_INTERVAL_EVENTS` events (100 by default) and at clean shutdown when new events remain. On POSIX, the signer must own its private-key file and give group and other users no access. `checkpoint-keygen` creates the private key with mode `0600` on POSIX.
+
+Set `TRIPWIRE_CHECKPOINT_WEBHOOK_URL` to send a copy of each locally retained checkpoint to an HTTPS receiver. An optional bearer token comes from `TRIPWIRE_CHECKPOINT_WEBHOOK_TOKEN` or the variable named by `TRIPWIRE_CHECKPOINT_WEBHOOK_TOKEN_ENV`. The gateway queues up to 64 pending deliveries and drops the newest when full. Each delivery has a five-second total deadline and up to three attempts for transient failures. Gateway shutdown allows a one-second drain and reports delivery counts and the latest error. Redirects are rejected. Python callers can set `WebhookCheckpointSink(..., trust_env_proxies=False)` to disable ambient proxies.
+
+> With the expected log ID and a trusted Ed25519 public key, verification confirms that the signer attested to the computed event-chain prefix through `anchored_seq`.
+> An independently retained, current checkpoint detects changes to that prefix and truncation below it. Events after `anchored_seq` remain unanchored.
+> A compromised signing key can authorize false future checkpoints. Previously retained checkpoints remain available for comparison.
+> A local-only checkpoint store can be rolled back with the ledger, allowing an older valid history to pass verification.
+
+Untrusted downstream servers require signer isolation under a separate OS identity on Windows and POSIX.
+
 ### Field audit
 
 Run these commands from the repository root against the official Filesystem server. Use `npx.cmd` on Windows.

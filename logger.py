@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Collection
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import threading
 from typing import Any, Dict, List, Optional, Set
@@ -12,8 +13,8 @@ import uuid
 import jsonschema
 
 import config
-from tripwire.audit_chain import AuditChainWriter
-from tripwire.downstream_env import redact_credentials
+from tripwire.audit_chain import AuditChainWriter, _check_jsonl_size
+from tripwire.downstream_env import checkpoint_credentials, redact_credentials
 
 
 class EventBus:
@@ -121,15 +122,20 @@ def emit(
 
     # Validate against JSON schema
     schema = _get_schema()
+    if checkpoint_secrets := checkpoint_credentials():
+        credentials = checkpoint_secrets.union(credentials)
     if credentials:
         event = _redact_event_fields(event, schema, credentials)
     jsonschema.validate(instance=event, schema=schema)
 
     # Append to JSONL log
-    line = json.dumps(event, ensure_ascii=False)
+    line = (json.dumps(event, ensure_ascii=False, allow_nan=False) + os.linesep).encode("utf-8")
+    _check_jsonl_size(line)
     with _LOG_LOCK:
-        with open(config.EVENTS_LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        with config.EVENTS_LOG_PATH.open("ab") as stream:
+            stream.write(line)
+            stream.flush()
+            os.fsync(stream.fileno())
         if audit_chain is not None:
             audit_chain.append(event)
 

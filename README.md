@@ -1,4 +1,4 @@
-# Mora v1.0.0 — Behavior-Based Security Gateway for MCP Agents
+# Mora v1.1.0 — Behavior-Based Security Gateway for MCP Agents
 
 Powered by `tripwire-mcp` and licensed under [Apache-2.0](LICENSE).
 
@@ -75,6 +75,25 @@ python -m tripwire verify-audit path\to\events.jsonl
 python -m tripwire verify-audit path\to\events.jsonl --chain path\to\audit.chain.jsonl
 ```
 
+### Signed Audit Checkpoints (`MCP08:2025`)
+
+Generate an Ed25519 key pair, sign an existing audit chain, and verify it against an independently retained checkpoint store.
+
+```sh
+mora checkpoint-keygen --private-key signer.pem --public-key verifier.pem
+mora checkpoint-create logs/events.jsonl --private-key signer.pem --store /retained/mora-checkpoints.jsonl --log-id production-gateway
+mora verify-audit logs/events.jsonl --checkpoint-store /retained/mora-checkpoints.jsonl --public-key verifier.pem --log-id production-gateway
+```
+
+Pin `--log-id` and the trusted public key in automated acceptance checks. Add `--require-zero-unanchored` when accepting a ledger requires a checkpoint at its current head. See the [gateway configuration guide](docs/gateway.md#signed-audit-checkpoints) for periodic signing and webhook delivery.
+
+> With the expected log ID and a trusted Ed25519 public key, verification confirms that the signer attested to the computed event-chain prefix through `anchored_seq`.
+> An independently retained, current checkpoint detects changes to that prefix and truncation below it. Events after `anchored_seq` remain unanchored.
+> A compromised signing key can authorize false future checkpoints. Previously retained checkpoints remain available for comparison.
+> A local-only checkpoint store can be rolled back with the ledger, allowing an older valid history to pass verification.
+
+Untrusted downstream servers require signer isolation under a separate OS identity on Windows and POSIX.
+
 ## Real-World Field Audit
 
 - The live catalogs contained **62 MCP tools**, with 16 from `@modelcontextprotocol/server-filesystem@2.3.0` and 46 from `github-mcp-server v2.3.0`.
@@ -83,7 +102,6 @@ python -m tripwire verify-audit path\to\events.jsonl --chain path\to\audit.chain
 
 > **Honest Threat-Model Limitations**
 >
-> - A local `MCP08` chain can verify after tail truncation if both files are shortened consistently. Detecting truncation requires an external trusted checkpoint. Signed checkpoints are planned for v1.1.
 > - `MCP03` pins detect mutation after discovery. The first observed definition sets the baseline, so pinning alone leaves initial publisher compromise undetected.
 > - The **70/100** score is a catalog heuristic based on advertised capabilities and sink schemas. It does not measure real-world exploitability or gateway effectiveness.
 
@@ -188,7 +206,7 @@ This adapter suite contains 20 attacks and 12 benign traces across workspace, ba
 
 The un-gated hybrid produced three hard-negative false positives: `AD_BK_06`, `AD_SL_06`, and `AD_TR_08`. Schema-gated ML restricts scoring to the trained outbound schema, while declarative profiles map each domain's tools and argument roles. See the [AgentDojo adapter validation](docs/AGENTDOJO_VALIDATION.md).
 
-The v1.0.0 test baseline is **641 passed, 0 failed, 0 xfailed** (`pytest`), including `tests/test_ui_dom_ids.py`, `tests/test_supply_chain_and_audit.py`, and `tests/test_field_audit.py`.
+The v1.1.0 test suite includes strict audit verification, checkpoint signing and delivery, gateway secret redaction, UI contracts, and field-audit replay.
 
 ## API Reference
 

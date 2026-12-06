@@ -13,6 +13,7 @@ import mcp.types as mcp_types
 
 import proxy
 import config
+from logger import emit
 from models import ToolCall, Verdict
 from tripwire.audit_chain import AuditChainWriter, companion_chain_path, verify_audit_chain
 from tripwire.cli import main
@@ -358,6 +359,50 @@ def test_audit_chain_reports_exact_first_tampered_sequence(tmp_path: Path, tampe
     ok, summary = verify_audit_chain(events_path)
     assert ok is False
     assert summary["first_tampered_seq"] == (1 if tamper == "reordered" else 2)
+
+
+@pytest.mark.parametrize("target,token,reason", [
+    ("events", "NaN", "non-finite"), ("events", "Infinity", "non-finite"),
+    ("events", "-Infinity", "non-finite"), ("events", "1e999", "non-finite"),
+    ("events", "[" * 1500 + "]" * 1500, "nesting"), ("events", "9" * 5000, "limit"),
+    ("chain", "true", "expected integer"), ("chain", "1.0", "expected integer"),
+    ("chain", "NaN", "non-finite"), ("chain", "Infinity", "non-finite"),
+])
+def test_verifier_fails_closed_on_invalid_json_tokens(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], target: str, token: str, reason: str,
+) -> None:
+    events = tmp_path / "events.jsonl"
+    _make_audit_log(events)
+    original_chain = companion_chain_path(events)
+    if target == "events":
+        events.write_bytes(events.read_bytes().replace(b"{", f'{{"extra":{token},'.encode(), 1))
+    else:
+        original_chain.write_bytes(original_chain.read_bytes().replace(b'"seq":1', f'"seq":{token}'.encode(), 1))
+    assert main(["verify-audit", str(events), "--chain", str(original_chain)]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is False and report["first_tampered_seq"] == 1 and reason in report["reason"]
+
+
+def test_audit_verification_rejects_an_oversized_record(tmp_path: Path) -> None:
+    events = tmp_path / "events.jsonl"
+    _make_audit_log(events)
+    events.write_bytes(b'"' + b"x" * (8 * 1024 * 1024) + b'"\n')
+    ok, report = verify_audit_chain(events)
+    assert not ok and report["first_tampered_seq"] == 1 and "8 MiB limit" in report["reason"]
+
+
+def test_audit_writers_reject_nonfinite_numbers_before_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = tmp_path / "events.jsonl"
+    monkeypatch.setattr(config, "EVENTS_LOG_PATH", events)
+    writer = AuditChainWriter(events)
+    event = {"type": "tool_call", "session_id": "audit", "tool": "example", "args": {"value": float("nan")}}
+    with pytest.raises(ValueError, match="Out of range float"):
+        emit(event, audit_chain=writer)
+    with pytest.raises(ValueError, match="Out of range float"):
+        writer.append(event)
+    assert not events.exists() and not writer.chain_path.exists()
 
 
 def test_audit_cli_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
