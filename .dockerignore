@@ -34,3 +34,8 @@ scripts/build_pbl3_report.py
 **/FLASH_*
 **/CLAUDE_PASS*
 **/GEMINI_PASS*
+.agents/
+.codex/
+.impeccable/
+DESIGN.md
+PRODUCT.md

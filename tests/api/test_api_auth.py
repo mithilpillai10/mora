@@ -53,6 +53,25 @@ def test_health_root_and_font_are_public_when_auth_enabled(client: TestClient, m
         assert client.get(path).status_code == 200, path
 
 
+def test_split_dashboard_assets_are_public_reads(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Serve real split assets without credentials while keeping other requests protected."""
+    _enable_auth(monkeypatch)
+    static = next(route.app for route in api_main.app.routes if route.name == "ui")
+    monkeypatch.setattr(static, "all_directories", [str(tmp_path)])
+    (tmp_path / "js").mkdir()
+    for path, content in (("/styles.css", "body {}"), ("/js/workbench.js", "export {};")):
+        (tmp_path / path.lstrip("/")).write_text(content, encoding="utf-8")
+        assert client.get(path).text == content
+        response = client.head(path)
+        assert response.status_code == 200 and response.content == b""
+        assert client.post(path).status_code == 401
+
+    assert client.get("/js-private/workbench.js").status_code == 401
+    assert client.get("/js/%2e%2e/index.html").status_code == 401
+
+
 @pytest.mark.parametrize("authorization", [None, "Bearer wrong-token", "Basic dXNlcjpwYXNz", "Bearer"])
 @pytest.mark.parametrize("method,path,json_body", [
     ("GET", "/policy", None),
@@ -65,6 +84,8 @@ def test_health_root_and_font_are_public_when_auth_enabled(client: TestClient, m
     ("POST", "/policy/mode", {"mode": "monitor"}),
     ("POST", "/run/A01?protected=true", None),
     ("POST", "/lab/run", {"task": "auth test", "page_html": "<p>test</p>"}),
+    ("POST", "/audit/manifest", {"tools": []}),
+    ("GET", "/audit/ledger", None),
 ])
 def test_protected_rest_endpoints_reject_missing_wrong_and_malformed_tokens(
     client: TestClient,
@@ -82,6 +103,15 @@ def test_protected_rest_endpoints_reject_missing_wrong_and_malformed_tokens(
     assert response.status_code == 401
     assert response.json() == {"detail": "Unauthorized"}
     assert response.headers.get("www-authenticate") == "Bearer"
+
+
+def test_audit_routes_accept_bearer_headers(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    _enable_auth(monkeypatch)
+    for method, path, body in (("POST", "/audit/manifest", []), ("GET", "/audit/ledger", None)):
+        assert client.request(method, path, json=body, params={"token": TOKEN}).status_code == 401
+        response = client.request(method, path, headers={"Authorization": f"Bearer {TOKEN}"}, json=body)
+        assert response.status_code == 200
+        assert TOKEN not in response.text
 
 
 def test_valid_bearer_token_authorizes_policy_without_leaking_secret(

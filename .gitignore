@@ -18,6 +18,11 @@ events.jsonl
 ml/eval_real_stdout*.txt
 docs/examples/policy.local.toml
 docs/history/
+.agents/
+.codex/
+.impeccable/
+DESIGN.md
+PRODUCT.md
 
 # Academic report artifacts
 PBL3_*

@@ -26,8 +26,11 @@ py-modules = ["config", "logger", "models", "proxy", "tools_server"]
 dependencies = {file = ["requirements.txt"]}
 
 [tool.setuptools.package-data]
-eval = ["agentdojo_traces.json", "scenarios/*.json", "scenarios_v2/*.json"]
+eval = [
+    "agentdojo_traces.json", "scenarios/*.json", "scenarios_v2/*.json",
+    "events_hybrid_final.jsonl", "results_rules_v3_40.json", "results_hybrid_v3_40.json",
+]
 ml = ["model.joblib"]
 sandbox = ["files/*", "web/*", "web/collect/*"]
 schemas = ["events.schema.json"]
-ui = ["index.html", "fonts/*"]
+ui = ["index.html", "styles.css", "js/*.js", "fonts/*"]
