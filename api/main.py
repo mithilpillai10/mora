@@ -30,12 +30,17 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, 
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator, model_validator
 
 import config
 import detect.canaries as canaries_mod
+from detect.ml import _load_bundle
 from eval.run_eval import _run_victim
-from tripwire.audit_chain import companion_chain_path, verify_audit_chain
+from tripwire.audit_chain import (
+    AuditReadLimitError, _strict_json_loads, _verify_audit_chain, companion_chain_path, verify_audit_chain,
+)
+from tripwire.checkpoints import DEFAULT_LOG_ID, verify_audit_checkpoints
+from tripwire.trifecta_audit import analyze_tool_manifest, serialize_audit_report
 
 logger = logging.getLogger("tripwire.api")
 
@@ -150,7 +155,8 @@ class PolicyModeRequest(BaseModel):
     mode: Literal["enforce", "monitor"]
 
 
-_PUBLIC_EXACT_PATHS: Set[str] = {"/", "/health"}
+_PUBLIC_EXACT_PATHS: Set[str] = {"/", "/health", "/styles.css"}
+_AUDIT_PATHS = {"/audit/manifest", "/audit/ledger"}
 
 
 def _get_configured_token() -> str:
@@ -187,7 +193,9 @@ def _is_public_http_request(request: Request) -> bool:
     if request.method not in ("GET", "HEAD"):
         return False
     path = request.url.path
-    return path in _PUBLIC_EXACT_PATHS or path.startswith("/fonts/")
+    return path in _PUBLIC_EXACT_PATHS or (
+        path.startswith(("/fonts/", "/js/")) and "\\" not in path and ".." not in path.split("/")
+    )
 
 
 def _verify_policy_origin(request: Request) -> None:
@@ -203,7 +211,8 @@ async def enforce_bearer_auth(request: Request, call_next: Any) -> Response:
     """Enforce optional Bearer / ?token= authentication across protected HTTP endpoints."""
     configured_token = _get_configured_token()
     if configured_token and not _is_public_http_request(request):
-        if not _is_token_authorized(request.headers, request.query_params, configured_token):
+        query_params = {} if request.url.path in _AUDIT_PATHS else request.query_params
+        if not _is_token_authorized(request.headers, query_params, configured_token):
             return JSONResponse(
                 status_code=401,
                 content={"detail": "Unauthorized"},
@@ -535,6 +544,7 @@ async def get_policy_endpoint() -> Dict[str, Any]:
         },
     ]
 
+    model_bundle = _load_bundle()
     tokens = sorted(list(config.CANARY_TOKENS))
     masked_examples = [f"{t[:4]}..." for t in tokens if t]
 
@@ -566,6 +576,7 @@ async def get_policy_endpoint() -> Dict[str, Any]:
             "enabled": bool(config.ML_ENABLED),
             "scope_tools": list(config.ML_SCOPE_TOOLS),
             "threshold": float(config.ML_THRESHOLD) if getattr(config, "ML_THRESHOLD", None) is not None else None,
+            "calibrated_threshold": float(model_bundle.get("threshold", 0.5)) if model_bundle is not None else None,
             "note": "statistical signal; can be wrong",
         },
         "limits": limits,
@@ -1681,6 +1692,204 @@ def _audit_snapshot(path: Path) -> tuple[int, int, int] | None:
         return None
 
 
+_MAX_MANIFEST_BYTES = 512 * 1024
+
+
+class _AuditManifestTool(BaseModel):
+    """Validate fields used by the analyzer while allowing MCP extensions."""
+
+    model_config = ConfigDict(strict=True, extra="allow")
+    name: str = Field(pattern=r"\S")
+    title: str | None = None
+    description: str | None = None
+    inputSchema: dict[str, Any] = Field(default_factory=dict)
+    input_schema: dict[str, Any] = Field(default_factory=dict)
+    outputSchema: dict[str, Any] | None = None
+    output_schema: dict[str, Any] | None = None
+    annotations: dict[str, Any] | None = None
+    metadata: dict[str, Any] | None = Field(default=None, alias="_meta")
+    meta: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def validate_aliases(self) -> _AuditManifestTool:
+        """Reject ambiguous definitions that supply both spellings of a metadata field."""
+        for wire, alias in (("inputSchema", "input_schema"), ("outputSchema", "output_schema"), ("metadata", "meta")):
+            if wire in self.model_fields_set and alias in self.model_fields_set:
+                raise ValueError("duplicate tool field aliases")
+        return self
+
+
+class _AuditManifest(BaseModel):
+    """Validate a tools/list result with an optional server label."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+    tools: list[_AuditManifestTool]
+    server_name: str = ""
+    nextCursor: str | None = None
+    metadata: dict[str, Any] | None = Field(default=None, alias="_meta")
+    resultType: str | None = None
+
+
+def _audit_manifest_body(body: bytearray, server_name: str | None) -> dict[str, Any]:
+    """Validate and inspect submitted metadata entirely in memory."""
+    try:
+        payload = _strict_json_loads(body)
+        if isinstance(payload, list):
+            payload = {"tools": payload}
+        manifest = _AuditManifest.model_validate(payload)
+        # Reject lone surrogate escapes even inside opaque metadata and schema objects.
+        json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if server_name is not None and "server_name" in payload and server_name != manifest.server_name:
+            raise ValueError("conflicting server names")
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid tool manifest") from None
+
+    tools = payload["tools"]
+    result = serialize_audit_report(analyze_tool_manifest(tools))
+    profile = result["suggested_profile"]
+    # These profile values are string arrays and booleans, with shared JSON/TOML syntax.
+    toml = "".join(
+        f"{key} = {json.dumps(value, ensure_ascii=False)}\n" for key, value in profile.items()
+    ).replace("\x7f", r"\u007f")
+    return {
+        "server_name": payload.get("server_name", server_name),
+        "tool_count": len(tools),
+        "risk_score": result["risk_score"],
+        "trifecta_complete": result["trifecta_active"],
+        "ingress_tools": result["untrusted_ingress_tools"],
+        "sensitive_read_tools": result["sensitive_read_tools"],
+        "outbound_sink_tools": result["outbound_sink_tools"],
+        "mcp03_findings": result["mcp03_findings"],
+        "suggested_profile": {"json": profile, "toml": toml},
+    }
+
+
+@app.post("/audit/manifest")
+async def audit_manifest(request: Request, server_name: str | None = None) -> dict[str, Any]:
+    """Audit a tools/list result or raw array, with a 512 KiB streaming body cap."""
+    too_large = HTTPException(status_code=413, detail="Tool manifest exceeds 512 KiB")
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        if not re.fullmatch(r"[0-9]+", declared):
+            raise HTTPException(status_code=422, detail="Invalid Content-Length")
+        size = declared.lstrip("0") or "0"
+        if len(size) > len(str(_MAX_MANIFEST_BYTES)) or int(size) > _MAX_MANIFEST_BYTES:
+            raise too_large
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > _MAX_MANIFEST_BYTES:
+            raise too_large
+        body.extend(chunk)
+    return await asyncio.to_thread(_audit_manifest_body, body, server_name)
+
+
+def _public_checkpoint_log_id(log_id: str) -> str | None:
+    """Display the configured label only if it is an identifier and contains no bearer secret."""
+    webhook_token_env = os.getenv(config.CHECKPOINT_WEBHOOK_TOKEN_NAME_ENV) or config.CHECKPOINT_WEBHOOK_TOKEN_ENV
+    tokens = (_get_configured_token(), os.getenv(config.CHECKPOINT_WEBHOOK_TOKEN_ENV), os.getenv(webhook_token_env))
+    if re.fullmatch(r"[\w.-]+", log_id) and not any(token and token in log_id for token in tokens):
+        return log_id
+    return None
+
+
+def _public_checkpoint_reason(reason: str) -> str:
+    """Describe verification failures without exposing lower-level diagnostics."""
+    if reason.startswith(("tail truncation / rollback", "checkpoint store sequence rollback")):
+        return "Audit history rollback detected"
+    if reason.startswith(("history replacement / fork", "checkpoint store equivocation")):
+        return "Audit history fork detected"
+    if reason == "no checkpoints match the requested audit log":
+        return "No matching checkpoints"
+    return "Checkpoint verification failed"
+
+
+@app.get("/audit/ledger")
+def audit_ledger() -> dict[str, Any]:
+    """Verify the configured ledger and optional checkpoints against a stable file revision."""
+    events = config.API_EVENTS_PATH
+    chain = companion_chain_path(events)
+    store_setting = os.getenv(config.CHECKPOINT_STORE_PATH_ENV)
+    key_setting = os.getenv(config.CHECKPOINT_PUBLIC_KEY_PATH_ENV)
+    store = Path(store_setting) if store_setting else None
+    key = Path(key_setting) if key_setting else None
+    configured = store is not None or key is not None
+    log_id = os.getenv(config.CHECKPOINT_LOG_ID_ENV, DEFAULT_LOG_ID)
+    checkpoint: dict[str, Any] = {
+        "configured": configured,
+        "verified": None,
+        "log_id": _public_checkpoint_log_id(log_id) if configured else None,
+        "key_id": None,
+        "anchored_seq": None,
+        "unanchored_tail_events": None,
+        "checkpoint_count": 0,
+        "reason": None,
+    }
+    report: dict[str, Any] = {
+        "chain_status": "unchecked",
+        "verified_events": 0,
+        "head_hash": None,
+        "genesis_hash": None,
+        "first_tampered_seq": None,
+        "reason": None,
+        "checkpoint": checkpoint,
+    }
+    paths = [path for path in (events, chain, store, key) if path is not None]
+    revisions = {path: _audit_snapshot(path) for path in paths}
+    limit = config.MAX_OVERVIEW_LOG_BYTES
+    limit_reason = "Audit input exceeds the verification byte limit"
+    if any(revision is not None and revision[2] > limit for revision in revisions.values()):
+        report["reason"] = limit_reason
+        return report
+    if revisions[events] is None or revisions[chain] is None:
+        report["reason"] = "Audit event log or companion chain is unavailable"
+        if configured or revisions[chain] is not None:
+            report["chain_status"] = "failed"
+            if configured:
+                checkpoint.update(verified=False, reason="Local audit chain is unavailable")
+        return report
+
+    hashes: list[str] = []
+    checkpoint_result = None
+    try:
+        chain_ok, chain_result = _verify_audit_chain(events, chain, hashes=hashes, max_bytes=limit)
+        if configured and chain_ok and store and key and store.is_file() and key.is_file():
+            checkpoint_result = verify_audit_checkpoints(hashes, store, key, log_id=log_id, max_bytes=limit)
+    except AuditReadLimitError:
+        report["reason"] = limit_reason
+        return report
+    except OSError:
+        report.update(chain_status="failed", reason="Audit input is unreadable")
+        if configured:
+            checkpoint.update(verified=False, reason="Checkpoint verification failed")
+        return report
+    if any(revisions[path] != _audit_snapshot(path) for path in revisions):
+        report["reason"] = "Audit input changed during verification"
+        return report
+
+    report.update(
+        chain_status="verified" if chain_ok else "failed",
+        verified_events=chain_result["verified_events"],
+        head_hash=chain_result["head_hash"],
+        genesis_hash=hashes[0] if hashes else None,
+        first_tampered_seq=chain_result["first_tampered_seq"],
+        reason=None if chain_ok else "Local audit chain verification failed",
+    )
+    if configured:
+        if checkpoint_result is None:
+            reason = "Checkpoint store and public key are required" if chain_ok else report["reason"]
+            checkpoint.update(verified=False, reason=reason)
+        else:
+            verified, result = checkpoint_result
+            checkpoint.update(
+                verified=verified, key_id=result["key_id"], anchored_seq=result["anchored_seq"],
+                unanchored_tail_events=result["unanchored_tail_events"], checkpoint_count=result["checkpoint_count"],
+                reason=None if verified else _public_checkpoint_reason(result["reason"]),
+            )
+        if not checkpoint["verified"]:
+            report.update(chain_status="failed", reason=checkpoint["reason"])
+    return report
+
+
 def _load_all_incidents(source_filter: str = "all") -> List[Dict[str, Any]]:
     """Extract incidents from benchmark, live, or lab event sources.
 
@@ -2039,6 +2248,7 @@ async def lab_run_endpoint(
             "verdict": verdict_action,
             "detector": detector,
             "reason": reason,
+            "is_error": v_step.get("is_error") is True or v_step.get("status") == "error",
         })
 
         if tool_name == "send_email":

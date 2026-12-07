@@ -17,6 +17,10 @@ MAX_JSON_NESTING_DEPTH = 64
 _MAX_JSONL_RECORD_BYTES = 8 * 1024 * 1024
 
 
+class AuditReadLimitError(ValueError):
+    """An audit input exceeded the caller's byte limit."""
+
+
 def _canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
@@ -41,9 +45,21 @@ def _finite_json_float(token: str) -> float:
     return value
 
 
-def _bounded_jsonl_lines(stream: BinaryIO) -> Iterator[tuple[int, bytes]]:
+def _bounded_jsonl_lines(stream: BinaryIO, *, max_bytes: int | None = None) -> Iterator[tuple[int, bytes]]:
     """Yield nonblank lines, reading at most one byte beyond the record limit."""
-    lines = iter(lambda: stream.readline(_MAX_JSONL_RECORD_BYTES + 1), b"")
+    remaining = max_bytes
+
+    def read_line() -> bytes:
+        nonlocal remaining
+        if remaining is None:
+            return stream.readline(_MAX_JSONL_RECORD_BYTES + 1)
+        line = stream.readline(min(_MAX_JSONL_RECORD_BYTES, remaining) + 1)
+        remaining -= len(line)
+        if remaining < 0:
+            raise AuditReadLimitError("audit input exceeds the verification byte limit")
+        return line
+
+    lines = iter(read_line, b"")
     for line_no, line in enumerate(lines, 1):
         if len(line) > _MAX_JSONL_RECORD_BYTES or line.strip():
             yield line_no, line
@@ -103,13 +119,13 @@ def companion_chain_path(events_path: Path) -> Path:
     return Path(f"{path}.chain.jsonl")
 
 
-def _read_jsonl(path: Path) -> tuple[list[Any], tuple[int, str] | None]:
+def _read_jsonl(path: Path, *, max_bytes: int | None = None) -> tuple[list[Any], tuple[int, str] | None]:
     values: list[Any] = []
     try:
         if not path.is_file():
             return values, (1, f"audit file missing or not a regular file: {path}")
         with path.open("rb") as stream:
-            for line_no, line in _bounded_jsonl_lines(stream):
+            for line_no, line in _bounded_jsonl_lines(stream, max_bytes=max_bytes):
                 try:
                     values.append(_strict_json_loads(line))
                 except ValueError as exc:
@@ -128,13 +144,13 @@ def verify_audit_chain(
 
 
 def _verify_audit_chain(
-    events_path: Path, chain_path: Path | None, *, hashes: list[str] | None = None
+    events_path: Path, chain_path: Path | None, *, hashes: list[str] | None = None, max_bytes: int | None = None
 ) -> tuple[bool, dict[str, Any]]:
     """Optionally collect the digests from the same verified snapshot."""
     events_path = Path(events_path)
     chain_path = Path(chain_path) if chain_path is not None else companion_chain_path(events_path)
-    events, event_error = _read_jsonl(events_path)
-    records, chain_error = _read_jsonl(chain_path)
+    events, event_error = _read_jsonl(events_path, max_bytes=max_bytes)
+    records, chain_error = _read_jsonl(chain_path, max_bytes=max_bytes)
     previous = GENESIS_HASH
     verified = 0
     result: dict[str, Any] = {

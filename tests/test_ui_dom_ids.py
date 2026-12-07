@@ -1,41 +1,81 @@
-﻿"""Static checks for ui/index.html.
+"""Zero-build workbench contracts across the shipped shell and native modules."""
 
-A missing element id makes render code throw, which aborts the whole render
-pass (empty lists, stale chips). These tests catch that without a browser.
-"""
-import re
+from html.parser import HTMLParser
 from pathlib import Path
+import re
 
-HTML = Path(__file__).resolve().parents[1] / "ui" / "index.html"
+
+UI = Path(__file__).resolve().parents[1] / "ui"
+HTML = (UI / "index.html").read_text(encoding="utf-8")
+CSS = (UI / "styles.css").read_text(encoding="utf-8")
+MODULES = {p.name: p.read_text(encoding="utf-8") for p in (UI / "js").glob("*.js")}
+FRAMES = {
+    "route-in", "route-out", "card-settle", "fade-slide-in", "highlight-new-row",
+    "shimmer", "live-pulse", "progress-shimmer", "connector-nudge", "aurora-drift",
+    "flow-stream", "bento-in", "spectrum-sweep", "packet-flow", "brand-dot-hold",
+    "wave-draw", "tick-in", "matrix-rise", "pulse-line",
+}
 
 
-def _html() -> str:
-    return HTML.read_text(encoding="utf-8")
+class Shell(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.ids = []
+        self.scripts = []
+        self.styles = []
+        self.routes = []
+
+    def handle_starttag(self, tag, attrs):
+        data = dict(attrs)
+        if "id" in data:
+            self.ids.append(data["id"])
+        if tag == "script":
+            self.scripts.append((data.get("type"), data.get("src")))
+        if tag == "link" and data.get("rel") == "stylesheet":
+            self.styles.append(data.get("href"))
+        if tag == "a" and data.get("href", "").startswith("#"):
+            self.routes.append(data["href"][1:])
 
 
 def test_every_referenced_dom_id_exists():
-    html = _html()
-    used = set(re.findall(r'getElementById\(\s*"([^"]+)"\s*\)', html))
-    declared = set(re.findall(r'\bid="([^"]+)"', html)) | set(re.findall(r'\bid:\s*"([^"]+)"', html))
-    missing = sorted(used - declared)
-    assert not missing, f"ids referenced in JS but absent from the markup: {missing}"
+    shell = Shell()
+    shell.feed(HTML)
+    assert len(shell.ids) == len(set(shell.ids))
+    assert shell.scripts == [("module", "/js/app.js")]
+    assert shell.styles == ["/styles.css"]
+    assert set(shell.routes) == {"stream", "lab", "trifecta", "ledger"} <= set(shell.ids)
+    assert set(MODULES) == {"app.js", "dom.js", "stream.js", "lab.js", "trifecta.js", "ledger.js"}
+    for name, code in MODULES.items():
+        used = re.findall(r"""getElementById\(\s*["']([^"']+)["']\s*\)""", code)
+        assert not set(used) - set(shell.ids), name
 
 
 def test_no_dangerous_dom_apis():
-    html = _html()
-    for pattern in (r"\.innerHTML", r"\.outerHTML", r"insertAdjacentHTML", r"document\.write", r"\beval\(", r"new Function"):
-        assert not re.search(pattern, html), f"forbidden API in ui/index.html: {pattern}"
+    forbidden = [
+        rb"\.innerHTML\b", rb"\.outerHTML\b", rb"insertAdjacentHTML", rb"document\s*\.\s*write",
+        rb"\beval\s*\(", rb"\bnew\s+Function\b", rb"\bsetAttribute\s*\([^,]+,\s*false\s*\)",
+    ]
+    for path in UI.rglob("*"):
+        if path.is_file():
+            data = path.read_bytes()
+            for pattern in forbidden:
+                assert not re.search(pattern, data, re.I), (path, pattern)
 
 
 def test_no_external_urls():
-    html = _html()
-    urls = set(re.findall(r'https?://[^\s"\'<>)]+', html))
-    allowed = ("http://www.w3.org/", "http://localhost", "http://127.0.0.1", "http://sandbox.local", "http://evil.example")
-    bad = sorted(u for u in urls if not u.startswith(allowed))
-    assert not bad, f"unexpected external URLs: {bad}"
+    for path in UI.rglob("*"):
+        if not path.is_file() or path.suffix == ".ttf":
+            continue
+        allowed = {"http://www.w3.org/2000/svg"}
+        if path == UI / "fonts" / "OFL.txt":
+            allowed.update({"https://github.com/itfoundry/Poppins", "https://openfontlicense.org"})
+        urls = re.findall(r"""(?:https?:)?//[a-z0-9.-]+(?::\d+)?[^\s'"><)]*""",
+                          path.read_text(encoding="utf-8"), re.I)
+        assert set(urls) <= allowed, (path, set(urls) - allowed)
 
 
-def test_hidden_attribute_is_enforced_by_css():
-    html = _html()
-    pattern = r"\[hidden\]\s*\{[^}]*display\s*:\s*none\s*!important"
-    assert re.search(pattern, html), "add [hidden] { display: none !important; } to the stylesheet"
+def test_hidden_attribute_is_first_rule_and_u7_animations_survive():
+    assert CSS.startswith("[hidden] { display: none !important; }")
+    names = re.findall(r"@keyframes\s+([\w-]+)", CSS)
+    assert len(names) == 19
+    assert set(names) == FRAMES

@@ -30,7 +30,8 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from tripwire.audit_chain import (
-    _bounded_jsonl_lines, _check_jsonl_size, _strict_json_loads, _verify_audit_chain, companion_chain_path,
+    AuditReadLimitError, _bounded_jsonl_lines, _check_jsonl_size, _strict_json_loads, _verify_audit_chain,
+    companion_chain_path,
 )
 from tripwire.downstream_env import register_checkpoint_pem
 
@@ -159,10 +160,16 @@ def load_private_key(
     return key
 
 
-def load_public_key(path: Path) -> Ed25519PublicKey:
+def load_public_key(path: Path, *, max_bytes: int | None = None) -> Ed25519PublicKey:
     """Load an Ed25519 PEM public key."""
     try:
-        key = serialization.load_pem_public_key(Path(path).read_bytes())
+        with Path(path).open("rb") as stream:
+            pem = stream.read(max_bytes + 1 if max_bytes is not None else -1)
+        if max_bytes is not None and len(pem) > max_bytes:
+            raise AuditReadLimitError("audit input exceeds the verification byte limit")
+        key = serialization.load_pem_public_key(pem)
+    except AuditReadLimitError:
+        raise
     except (OSError, ValueError, UnsupportedAlgorithm):
         raise CheckpointError("cannot load checkpoint public key as PEM") from None
     if not isinstance(key, Ed25519PublicKey):
@@ -260,10 +267,10 @@ def _store_lock(stream: BinaryIO, *, exclusive: bool) -> Iterator[None]:
             fcntl.flock(stream, fcntl.LOCK_UN)
 
 
-def _read_store(stream: BinaryIO) -> list[dict[str, Any]]:
+def _read_store(stream: BinaryIO, *, max_bytes: int | None = None) -> list[dict[str, Any]]:
     stream.seek(0)
     checkpoints = []
-    for line_no, line in _bounded_jsonl_lines(stream):
+    for line_no, line in _bounded_jsonl_lines(stream, max_bytes=max_bytes):
         try:
             record = _strict_json_loads(line)
             _validate_envelope(record)
@@ -286,11 +293,11 @@ class FileCheckpointStore:
     def __init__(self, store_path: Path) -> None:
         self.path = Path(store_path)
 
-    def load_all(self) -> list[dict[str, Any]]:
+    def load_all(self, *, max_bytes: int | None = None) -> list[dict[str, Any]]:
         """Load all records or raise CheckpointStoreError on the first invalid line."""
         try:
             with self.path.open("rb") as stream, _store_lock(stream, exclusive=False):
-                return _read_store(stream)
+                return _read_store(stream, max_bytes=max_bytes)
         except OSError:
             raise CheckpointStoreError("cannot read checkpoint store") from None
 
@@ -556,20 +563,44 @@ def verify_audit_chain_with_checkpoints(
     """Verify the local chain and compare its history to an external checkpoint store."""
     hashes: list[str] = []
     ok, report = _verify_audit_chain(events_path, chain_path, hashes=hashes)
-    report.update(
+    if not ok:
+        report.update(_empty_checkpoint_report(log_id))
+        return False, report
+    checkpoint_ok, checkpoint_report = verify_audit_checkpoints(
+        hashes, checkpoint_store_path, public_key_path, log_id=log_id,
+        require_zero_unanchored=require_zero_unanchored,
+    )
+    report.update(checkpoint_report)
+    return checkpoint_ok, report
+
+
+def _empty_checkpoint_report(log_id: str | None) -> dict[str, Any]:
+    return dict(
         checkpoint_verified=False, log_id=log_id, key_id=None, anchored_seq=None,
         anchored_head_hash=None, unanchored_tail_events=None, checkpoint_count=0,
     )
-    if not ok:
-        return False, report
+
+
+def verify_audit_checkpoints(
+    hashes: list[str],
+    checkpoint_store_path: Path | None,
+    public_key_path: Path | None,
+    *,
+    log_id: str | None = None,
+    require_zero_unanchored: bool = False,
+    max_bytes: int | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Compare verified local event digests to the independently retained checkpoints."""
+    report = _empty_checkpoint_report(log_id)
     if not hashes:
         report["reason"] = "local audit chain has no verified events"
         return False, report
     try:
         if checkpoint_store_path is None or public_key_path is None:
             raise CheckpointError("checkpoint store and public key are both required")
-        key = load_public_key(public_key_path)
-        records = _select_checkpoints(FileCheckpointStore(checkpoint_store_path).load_all(), key, log_id)
+        key = load_public_key(public_key_path, max_bytes=max_bytes)
+        store = FileCheckpointStore(checkpoint_store_path)
+        records = _select_checkpoints(store.load_all(max_bytes=max_bytes), key, log_id)
         if not records:
             raise CheckpointError("no checkpoints match the requested audit log")
         latest = records[-1]
