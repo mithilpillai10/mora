@@ -128,6 +128,9 @@ label { display: grid; min-width: 0; gap: 4px; color: var(--body); }
 .switch { display: inline-flex; align-items: center; gap: 5px; accent-color: var(--body); }
 @supports (appearance: base-select) {
   #agent, #agent::picker(select) { appearance: base-select; }
+  #agent > button { display:contents; }
+  #agent selectedcontent { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #agent::picker-icon { flex-shrink:0; }
   #agent::picker(select) { background: var(--surface-2); color: var(--body); border: 1px solid var(--border); border-radius: 6px; padding: 3px; margin-top: 3px; }
   #agent option { padding: 6px 9px; border-radius: 4px; }
   #agent option:checked, #agent option:enabled:hover { background: var(--surface-3); }
@@ -248,8 +251,15 @@ h1,.heading h1,h2 { font-size:13px; letter-spacing:-.015em; font-weight:600; }.h
 .lab-toolbar { padding:6px 10px; white-space:nowrap; }
 .lab-toolbar > * { flex-shrink:0; }
 .lab-toolbar .actions { flex-wrap:nowrap; }
+.lab-toolbar > #lab-input { flex:0 1 224px; min-width:150px; }
+.lab-toolbar > .actions:has(#agent) { flex-shrink:1; min-width:240px; }
 .lab-toolbar label { display:flex; align-items:center; gap:5px; }
-#lab-input select, #agent { max-width:190px; }
+.lab-toolbar select {
+  flex:0 1 auto; width:190px; min-width:0; max-width:190px; padding-inline-end:24px;
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+.lab-toolbar #agent { width:260px; max-width:260px; }
+.lab-toolbar .switch, .lab-toolbar .actions > button, .lab-toolbar .segments > button { flex-shrink:0; }
 .lab-composer { flex:0 1 auto; max-height:50%; overflow:auto; padding:8px 12px; border-bottom:1px solid var(--border); }
 .lab-composer > .stack { max-width:760px; }
 .run-progress { display:flex; align-items:center; gap:8px; color:var(--text); }
@@ -259,6 +269,8 @@ h1,.heading h1,h2 { font-size:13px; letter-spacing:-.015em; font-weight:600; }.h
 #trifecta .heading {height:38px; padding:8px 12px;}#trifecta>.card {height:100%;border-right:1px solid var(--border);}#catalog {flex:1;resize:none;min-height:0;font:12px/1.6 var(--mono);}
 #manifest-result {height:100%;overflow:auto;gap:0;background:var(--surface-2);}#manifest-result>.card {background:transparent;border-bottom:1px solid var(--border);}
 #ledger {overflow:auto;}#ledger>.heading {position:sticky;top:0;z-index:2;}#ledger>.card,#ledger>.panes {flex:none;border-bottom:1px solid var(--border);}
+.detector-chips { gap:6px; }
+.detector-chips .chip { padding:1px 6px; border-radius:4px; }
 @media(max-width:850px){
  body {grid-template-columns:56px minmax(0,1fr);}
  .chrome {padding:8px 5px;align-items:center;}
@@ -266,7 +278,7 @@ h1,.heading h1,h2 { font-size:13px; letter-spacing:-.015em; font-weight:600; }.h
  .chrome nav a {justify-content:center;}.chrome>.actions {flex-direction:column;}
  .chrome .segments {flex-direction:column;padding:0;}.chrome .segments::before {display:none;}.chrome .segments button {font-size:11px;padding:4px 2px;}.chrome .segments [aria-pressed=true]{background:var(--surface-3);}
  .grid.panes {grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);}
- .statusbar {gap:8px;}#lab-input {flex-basis:150px;}
+ .statusbar {gap:8px;}
 }
 @media(min-width:601px) and (max-width:850px) {
  .grid.panes {grid-template:minmax(0,.9fr) minmax(0,1.1fr) / minmax(0,1fr);}

@@ -6,6 +6,7 @@ const composer = document.getElementById("lab-composer");
 const task = document.getElementById("lab-task");
 const page = document.getElementById("lab-page");
 const captured = document.getElementById("lab-captured");
+const captureDetails = captured.closest("details");
 const run = document.getElementById("run-lab");
 const frozen = document.getElementById("lab-recorded");
 const agent = document.getElementById("agent");
@@ -18,6 +19,8 @@ let library = [], templates = [], records = [];
 let source = sources[0], selectedId, loading, busy = false;
 const scenario = () => library.find(item => item.id === selectedId);
 const isCustom = () => source === sources[2];
+const canRunLive = () => !isCustom() && scenario()?.label === "benign";
+const hasCapturedResults = () => captureDetails.open && Boolean(captured.value.trim());
 
 function resetCanvas() {
   rememberRaw("lab", undefined);
@@ -25,15 +28,16 @@ function resetCanvas() {
   state.textContent = "";
 }
 function controls() {
-  const live = !isCustom() && scenario()?.label === "benign";
+  const live = canRunLive();
   state.setAttribute("aria-busy", String(busy));
   agent.disabled = busy;
-  frozen.hidden = !live;
-  frozen.disabled = busy;
+  frozen.hidden = isCustom();
+  frozen.disabled = busy || !selectedId;
   ml.disabled = busy || isCustom();
-  run.disabled = busy || (!isCustom() && !scenario()) || (live && !agent.value);
-  run.textContent = isCustom() ? (captured.value.trim() ? "Inspect captured results" : "Preview payload")
-    : live ? "Run live comparison" : "Load recorded comparison";
+  run.hidden = !isCustom() && !live;
+  run.disabled = busy || run.hidden || (live && !agent.value);
+  run.textContent = isCustom() ? (hasCapturedResults() ? "Inspect captured results" : "Preview payload")
+    : "Run live comparison";
   Array.from(tabs.children).forEach(button => { button.disabled = busy; });
   input.querySelectorAll("select").forEach(field => { field.disabled = busy; });
   for (const field of [task, page, captured]) field.disabled = busy;
@@ -45,6 +49,7 @@ function renderInput() {
   resetCanvas();
   composer.hidden = !isCustom();
   input.hidden = isCustom();
+  if (composer.hidden) captureDetails.open = false;
   if (!isCustom()) {
     const choices = source === sources[0] ? templates : library;
     if (!choices.some(item => item.id === selectedId)) {
@@ -60,6 +65,7 @@ function renderInput() {
   controls();
 }
 for (const field of [task, page, captured]) field.oninput = () => { resetCanvas(); controls(); };
+captureDetails.ontoggle = controls;
 
 function stepOutcome(step) {
   if (step.verdict === "block" || step.status === "blocked") return "block";
@@ -92,14 +98,14 @@ function showResult(side, result) {
     el("button", {click: () => drawer(result)}, "Inspect JSON"));
 }
 async function compare(recordedOnly = false) {
-  if (busy) return;
+  if (recordedOnly ? frozen.hidden || frozen.disabled : run.disabled) return;
   resetCanvas();
   busy = true;
   controls();
   let activePanel;
   try {
     if (isCustom()) {
-      if (!captured.value.trim()) {
+      if (!hasCapturedResults()) {
         drawer({task: task.value, page_html: page.value});
         state.textContent = "Local payload preview";
         return;
@@ -114,7 +120,7 @@ async function compare(recordedOnly = false) {
       showResult(left, pair.unprotected);
       showResult(right, pair.protected);
       state.textContent = "Local payload inspected";
-    } else if (!recordedOnly && scenario().label === "benign") {
+    } else if (!recordedOnly && canRunLive()) {
       const settings = {agent: agent.value, ml: String(ml.checked)};
       // The API serializes runs. Finish the first side before starting the second.
       for (const [protectedSide, panel] of [[false, left], [true, right]]) {
@@ -160,8 +166,9 @@ export function loadLab() {
     .then(([scenarios, catalog, agents]) => {
       library = scenarios;
       templates = catalog.templates;
-      clearNode(agent, ...agents.agents.map(item => el("option", {value: item.id, disabled: !item.available},
-        item.title + (item.available ? " · Available" : " · Unavailable"))));
+      clearNode(agent, el("button", {type: "button"}, el("selectedcontent")),
+        ...agents.agents.map(item => el("option", {value: item.id, disabled: !item.available},
+          item.title + (item.available ? " · Available" : " · Unavailable"))));
       agent.value = agents.agents.find(item => item.id === agents.default && item.available)?.id || agents.agents.find(item => item.available)?.id || "";
       renderInput();
     }).catch(error => { loading = undefined; state.textContent = error.message; throw error; });
@@ -175,6 +182,6 @@ export async function launchScenario(id) {
     source = sources[1];
     selectedId = id;
     renderInput();
-    await compare();
+    await compare(!canRunLive());
   } catch (error) { toast(error.message); }
 }

@@ -34,7 +34,7 @@ function renderPolicy(data) {
   clearNode(policy, el("div", {class: "split"},
     facts([["Mode", data.mode], ["Real tools", list(data.tools.real)], ["Decoys", list(data.tools.decoys)],
       ["Web allowlist", list(data.egress.allowed_domains)], ["Email allowlist", list(data.egress.allowed_email_domains)],
-      ["Detectors", el("div", {class: "chips"}, chip("0A · MCP03"), chip("0B · boundary"),
+      ["Detectors", el("div", {class: "chips detector-chips"}, chip("0A · MCP03"), chip("0B · boundary"),
         ...data.detectors.map(d => chip(d.id + " · " + d.action)))]]),
     facts([["Canaries", data.canaries.count], ["Decoders", "URL, Base64 / URL-safe, Hex, ROT13, Base32, HTML entities, reversal"],
       ["Scan bytes", data.limits.canary_scan_bytes], ["Decode depth", data.limits.canary_decode_depth],
