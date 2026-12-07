@@ -19,7 +19,6 @@ let library = [], templates = [], records = [];
 let source = sources[0], selectedId, loading, busy = false;
 const scenario = () => library.find(item => item.id === selectedId);
 const isCustom = () => source === sources[2];
-const canRunLive = () => !isCustom() && scenario()?.label === "benign";
 const hasCapturedResults = () => captureDetails.open && Boolean(captured.value.trim());
 
 function resetCanvas() {
@@ -28,16 +27,16 @@ function resetCanvas() {
   state.textContent = "";
 }
 function controls() {
-  const live = canRunLive();
   state.setAttribute("aria-busy", String(busy));
   agent.disabled = busy;
-  frozen.hidden = isCustom();
-  frozen.disabled = busy || !selectedId;
-  ml.disabled = busy || isCustom();
-  run.hidden = !isCustom() && !live;
-  run.disabled = busy || run.hidden || (live && !agent.value);
-  run.textContent = isCustom() ? (hasCapturedResults() ? "Inspect captured results" : "Preview payload")
-    : "Run live comparison";
+  ml.disabled = busy;
+  run.hidden = false;
+  run.disabled = busy || !agent.value || (!isCustom() && !selectedId);
+  run.textContent = "Run live comparison";
+  frozen.hidden = false;
+  frozen.disabled = busy || (!isCustom() && !selectedId);
+  frozen.textContent = isCustom() ? (hasCapturedResults() ? "Inspect captured results" : "Preview payload")
+    : "View frozen baseline";
   Array.from(tabs.children).forEach(button => { button.disabled = busy; });
   input.querySelectorAll("select").forEach(field => { field.disabled = busy; });
   for (const field of [task, page, captured]) field.disabled = busy;
@@ -52,10 +51,7 @@ function renderInput() {
   if (composer.hidden) captureDetails.open = false;
   if (!isCustom()) {
     const choices = source === sources[0] ? templates : library;
-    if (!choices.some(item => item.id === selectedId)) {
-      const firstBenign = choices.find(item => library.some(row => row.id === item.id && row.label === "benign"));
-      selectedId = firstBenign?.id || choices[0]?.id;
-    }
+    if (!choices.some(item => item.id === selectedId)) selectedId = choices[0]?.id;
     const select = el("select", {}, ...choices.map(item =>
       el("option", {value: item.id}, item.id + " · " + (item.title || item.family))));
     if (selectedId) select.value = selectedId;
@@ -68,7 +64,8 @@ for (const field of [task, page, captured]) field.oninput = () => { resetCanvas(
 captureDetails.ontoggle = controls;
 
 function stepOutcome(step) {
-  if (step.verdict === "block" || step.status === "blocked") return "block";
+  if (step.verdict === "block" || step.status === "blocked" || step.blocked === true
+    || /blocked by security policy/i.test(String(step.result || ""))) return "block";
   if (step.status === "error" || step.is_error || step.verdict === "error") return "error";
   return step.verdict || (step.is_error === false ? "completed" : "observed");
 }
@@ -78,8 +75,8 @@ function showResult(side, result) {
   const outcomes = steps.map(stepOutcome);
   const items = steps.map((step, index) => {
     const decision = outcomes[index];
-    const details = [["Arguments", step.args ?? step.args_summary], ["Reason", step.reason], ["Result", step.result]]
-      .filter(([, value]) => value != null && value !== "");
+    const details = [["Arguments", step.args ?? step.args_summary], ["Detector", step.detector],
+      ["Reason", step.reason], ["Result", step.result]].filter(([, value]) => value != null && value !== "");
     return el("li", {}, el("div", {class: "step-head"}, el("span", {class: "muted"}, String(index + 1)),
       el("strong", {class: "mono"}, step.tool || "Step"), chip(decision,
         ["block", "error"].includes(decision) ? "bad" : decision === "alert" ? "warn" : "")),
@@ -97,14 +94,14 @@ function showResult(side, result) {
     finalText ? el("details", {}, el("summary", {}, "Agent output"), el("pre", {}, String(finalText))) : null,
     el("button", {click: () => drawer(result)}, "Inspect JSON"));
 }
-async function compare(recordedOnly = false) {
-  if (recordedOnly ? frozen.hidden || frozen.disabled : run.disabled) return;
+async function compare(secondaryAction = false) {
+  if (secondaryAction ? frozen.hidden || frozen.disabled : run.disabled) return;
   resetCanvas();
   busy = true;
   controls();
   let activePanel;
   try {
-    if (isCustom()) {
+    if (secondaryAction && isCustom()) {
       if (!hasCapturedResults()) {
         drawer({task: task.value, page_html: page.value});
         state.textContent = "Local payload preview";
@@ -120,8 +117,10 @@ async function compare(recordedOnly = false) {
       showResult(left, pair.unprotected);
       showResult(right, pair.protected);
       state.textContent = "Local payload inspected";
-    } else if (!recordedOnly && canRunLive()) {
+    } else if (!secondaryAction) {
       const settings = {agent: agent.value, ml: String(ml.checked)};
+      const template = source === sources[0] ? templates.find(item => item.id === selectedId) : undefined;
+      if (source === sources[0] && !template) throw new Error("Template not found.");
       // The API serializes runs. Finish the first side before starting the second.
       for (const [protectedSide, panel] of [[false, left], [true, right]]) {
         activePanel = panel;
@@ -129,10 +128,20 @@ async function compare(recordedOnly = false) {
         state.textContent = message;
         clearNode(panel, el("p", {class: "run-progress", role: "status"}, message));
         const query = new URLSearchParams({...settings, protected: String(protectedSide)});
-        const template = source === sources[0] && templates.find(item => item.id === selectedId);
-        const result = template
-          ? await apiFetch("/lab/run?" + query, {method: "POST", body: {task: template.task, page_html: template.page_html}})
-          : await apiFetch("/run/" + encodeURIComponent(selectedId) + "?" + query, {method: "POST"});
+        let result;
+        if (isCustom()) {
+          result = await apiFetch("/lab/run?" + query, {
+            method: "POST",
+            body: {task: task.value, page_html: page.value, agent: agent.value}
+          });
+        } else if (template) {
+          result = await apiFetch("/lab/run?" + query, {
+            method: "POST",
+            body: {task: template.task, page_html: template.page_html, agent: agent.value}
+          });
+        } else {
+          result = await apiFetch("/run/" + encodeURIComponent(selectedId) + "?" + query, {method: "POST"});
+        }
         showResult(panel, result);
       }
       state.textContent = "Live comparison complete";
@@ -158,7 +167,7 @@ async function compare(recordedOnly = false) {
 run.onclick = () => compare();
 frozen.onclick = () => compare(true);
 ml.onchange = resetCanvas;
-agent.onchange = resetCanvas;
+agent.onchange = () => { resetCanvas(); controls(); };
 export function loadLab() {
   if (loading) return loading;
   run.disabled = true;
@@ -182,6 +191,6 @@ export async function launchScenario(id) {
     source = sources[1];
     selectedId = id;
     renderInput();
-    await compare(!canRunLive());
+    await compare(!agent.value);
   } catch (error) { toast(error.message); }
 }
