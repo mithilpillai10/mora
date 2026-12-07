@@ -256,12 +256,13 @@ def load_policy(path: str | Path) -> Policy:
 
     # 7. Logging section
     events_path: str | None = None
+    audit_chain: bool = False
     if "logging" in data:
         logging_sec = data["logging"]
         if not isinstance(logging_sec, dict):
             raise PolicyError("[logging] section must be a table")
         for k in logging_sec:
-            if k not in ("events_path",):
+            if k not in ("events_path", "audit_chain"):
                 raise PolicyError(f"Unknown key in [logging]: '{k}'")
         if "events_path" in logging_sec:
             raw_path = logging_sec["events_path"]
@@ -269,6 +270,11 @@ def load_policy(path: str | Path) -> Policy:
                 raise PolicyError("logging.events_path must be a non-empty string")
             p = Path(raw_path)
             events_path = str(policy_dir / p) if not p.is_absolute() else str(p)
+        if "audit_chain" in logging_sec:
+            raw_audit_chain = logging_sec["audit_chain"]
+            if type(raw_audit_chain) is not bool:
+                raise PolicyError("logging.audit_chain must be a boolean")
+            audit_chain = raw_audit_chain
 
     # 8. Limits section
     call_timeout_s = 60
@@ -306,4 +312,5 @@ def load_policy(path: str | Path) -> Policy:
         call_timeout_s=call_timeout_s,
         startup_timeout_s=startup_timeout_s,
         policy_dir=policy_dir,
+        audit_chain=audit_chain,
     )
