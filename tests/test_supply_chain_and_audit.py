@@ -454,3 +454,17 @@ def test_audit_cli_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
     assert main(["verify-audit", str(events_path)]) == 1
     assert json.loads(capsys.readouterr().out)["first_tampered_seq"] == 1
 
+
+def test_logger_emit_rejects_mismatched_events_path_and_writer(tmp_path: Path) -> None:
+    events_a = tmp_path / "a.jsonl"
+    events_b = tmp_path / "b.jsonl"
+    writer = AuditChainWriter(events_a)
+    with pytest.raises(ValueError, match="does not match"):
+        emit(
+            {"type": "task_start", "session_id": "mismatch"},
+            audit_chain=writer,
+            events_path=events_b,
+        )
+    assert not events_a.exists()
+    assert not events_b.exists()
+

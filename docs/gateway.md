@@ -150,6 +150,7 @@ Every setting in the policy file is strictly validated against the gateway schem
 | `tools.<name>.outbound` | boolean | None | Explicitly designate whether a tool is considered outbound (`true`) or internal (`false`) when `ml_scope = "outbound"`. |
 | **`[logging]`** | table | | Telemetry and auditing |
 | `logging.events_path` | string | None | Path to write the JSONL event log. If relative, resolved relative to the directory containing the policy file. |
+| `logging.audit_chain` | boolean | `false` | Enable companion `.chain.jsonl` SHA-256 hash chain logging by default. |
 | **`[limits]`** | table | | Resource and execution boundaries |
 | `limits.call_timeout_s` | integer | `60` | Maximum time in seconds allowed for a downstream tool execution (1 to 600 seconds). Calls exceeding this limit return an error without blocking the gateway. |
 | **`[[decoys]]`** | array of tables | Built-in 4 | Custom honeypot decoy tools to inject into `tools/list`. If omitted, defaults to the four built-in decoy tools. |
@@ -234,3 +235,26 @@ Below is a typical client configuration snippet (e.g. for Claude Desktop, Cursor
 - **Subprocess Isolation:** The downstream server is launched with `shell=False`. Its environment is constructed by merging the policy's `downstream.env` with a strictly controlled minimal set of safe host variables (`PATH`, `SYSTEMROOT`, `TEMP`, etc.), preventing accidental leakage of operator secrets.
 - **Secret Masking:** Canary tokens and environment variable values are treated as sensitive material. They are never written to standard output, included in CLI `--check` summaries, or exposed in error messages.
 - **Decoy Name Collision Prevention:** At startup, TripWire verifies that no decoy tool name matches any real downstream tool name. If a collision is detected, startup aborts immediately with an informative error on standard error.
+
+---
+
+## Streamable HTTP / SSE Reverse Proxy (`mora proxy-http`)
+
+Mora supports Streamable HTTP / SSE MCP servers via `mora proxy-http` (`tripwire proxy-http`), delegating to the same 5-stage `SessionEngine` (`tripwire/engine.py`) as the stdio gateway:
+
+```bash
+mora proxy-http --upstream-url https://mcp.example/mcp --policy policy.toml --audit-chain
+```
+
+Key flags:
+- `--upstream-url <URL>` (required): Downstream Streamable HTTP MCP endpoint (`https://` required for non-loopback hosts unless `--allow-insecure-upstream` is set).
+- `--host` / `--port`: Bind interface and port (default `127.0.0.1:8765`).
+- `--allowed-origin <origin>`: Repeatable additional `Origin` allowlist entries (loopback origins allowed by default; non-allowlisted `Origin` headers receive HTTP `403`).
+- `--auth-token-env <ENV_VAR>`: Require constant-time Bearer token authentication (or set `TRIPWIRE_PROXY_TOKEN`).
+- `--upstream-header-env <Header:ENV_VAR>`: Forward an operator-configured secret header upstream without exposing it in logs, events, or errors.
+- `--max-sessions` / `--session-ttl`: Bound concurrent isolated sessions (default `256`) and idle eviction TTL (default `1800`s).
+- `--audit-chain` / `--no-audit-chain` and optional `--checkpoint-*` flags for `MCP08` hash-chain and Ed25519 checkpoint publishing.
+
+> `/mcp` validates supplied `Origin` headers and requires a shared bearer token when configured. Session IDs isolate protocol state per session, not individual end users.
+> Catalog and result enforcement require fresh session state and strict request-ID correlation; multi-call tool batches are serialized or rejected to prevent taint races.
+> The operator controls upstream trust and downstream-facing TLS termination.

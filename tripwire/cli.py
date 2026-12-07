@@ -7,13 +7,16 @@ from collections.abc import Sequence
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import traceback
 from typing import Any
 
+import config
 from tripwire.downstream_env import (
     checkpoint_credentials, passthrough_credentials, redact_credentials, redact_diagnostics,
 )
+from tripwire.engine import policy_from_config
 from tripwire.policy import Policy, PolicyError, load_policy
 
 
@@ -30,7 +33,7 @@ def get_parser() -> GatewayArgumentParser:
     parser = GatewayArgumentParser(
         prog="tripwire",
         description="TripWire MCP security gateway proxy.",
-        epilog="Audit commands: audit-tools, verify-audit, checkpoint-keygen, checkpoint-create.",
+        epilog="Subcommands: proxy-http, audit-tools, verify-audit, checkpoint-keygen, checkpoint-create.",
     )
     parser.add_argument(
         "--policy",
@@ -57,7 +60,16 @@ def get_parser() -> GatewayArgumentParser:
         help="Path to write the event log JSONL file.",
     )
     parser.add_argument(
-        "--audit-chain", action="store_true", help="Write an audit hash chain alongside the event log."
+        "--audit-chain",
+        action="store_true",
+        default=None,
+        help="Write an audit hash chain alongside the event log.",
+    )
+    parser.add_argument(
+        "--no-audit-chain",
+        dest="audit_chain",
+        action="store_false",
+        help="Disable audit hash chain writing even if enabled in policy.",
     )
     parser.add_argument(
         "--check",
@@ -102,7 +114,8 @@ def build_policy_from_cli(args: argparse.Namespace) -> Policy:
     if args.events:
         p = Path(args.events)
         policy.events_path = str(policy.policy_dir / p) if not p.is_absolute() else str(p)
-    policy.audit_chain = args.audit_chain
+    if args.audit_chain is not None:
+        policy.audit_chain = bool(args.audit_chain)
 
     return policy
 
@@ -255,6 +268,389 @@ def _run_checkpoint_command(command: str, argv: list[str]) -> int:
     return 0
 
 
+def build_proxy_http_parser() -> GatewayArgumentParser:
+    """Build the argument parser for the ``proxy-http`` subcommand."""
+    parser = GatewayArgumentParser(
+        prog="tripwire proxy-http",
+        description="Run Mora as a Streamable HTTP / SSE MCP reverse proxy.",
+    )
+    parser.add_argument(
+        "--upstream-url",
+        required=True,
+        type=str,
+        help="Upstream MCP Streamable HTTP endpoint URL.",
+    )
+    parser.add_argument(
+        "--host",
+        type=str,
+        default="127.0.0.1",
+        help="Host interface to bind (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="TCP port to bind (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--policy",
+        type=str,
+        default=None,
+        help="Optional path to the TOML policy file.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["enforce", "monitor"],
+        default=None,
+        help="Operating mode override: 'enforce' or 'monitor'.",
+    )
+    parser.add_argument(
+        "--no-ml",
+        action="store_true",
+        default=False,
+        help="Disable the machine learning detection stage (ml_scope = 'off').",
+    )
+    parser.add_argument(
+        "--events-path",
+        "--events",
+        dest="events_path",
+        type=str,
+        default=None,
+        help="Path to write the event log JSONL file.",
+    )
+    parser.add_argument(
+        "--allowed-origin",
+        action="append",
+        default=[],
+        help="Additional allowed Origin header (repeatable).",
+    )
+    parser.add_argument(
+        "--upstream-header-env",
+        action="append",
+        default=[],
+        metavar="Header:ENV_VAR",
+        help="Forward an upstream HTTP header from an environment variable (repeatable, redacted).",
+    )
+    parser.add_argument(
+        "--auth-token-env",
+        type=str,
+        default=None,
+        metavar="ENV_VAR",
+        help="Environment variable containing the Bearer token required by the proxy.",
+    )
+    parser.add_argument(
+        "--allow-insecure-upstream",
+        action="store_true",
+        default=False,
+        help="Allow plaintext http:// upstream URLs on non-loopback hosts.",
+    )
+    parser.add_argument(
+        "--max-sessions",
+        type=int,
+        default=256,
+        help="Maximum concurrent isolated sessions (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--session-ttl",
+        type=float,
+        default=1800.0,
+        help="Idle session TTL in seconds (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--audit-chain",
+        action="store_true",
+        default=None,
+        help="Write an audit hash chain alongside the event log.",
+    )
+    parser.add_argument(
+        "--no-audit-chain",
+        dest="audit_chain",
+        action="store_false",
+        help="Disable audit hash chain writing even if enabled in policy.",
+    )
+    parser.add_argument(
+        "--checkpoint-store",
+        type=Path,
+        default=None,
+        help="Optional external checkpoint JSONL store path.",
+    )
+    parser.add_argument(
+        "--checkpoint-private-key",
+        type=Path,
+        default=None,
+        help="Optional Ed25519 private key PEM path for checkpoints.",
+    )
+    parser.add_argument(
+        "--checkpoint-interval",
+        type=int,
+        default=None,
+        help="Checkpoint publication interval in events.",
+    )
+    parser.add_argument(
+        "--checkpoint-log-id",
+        type=str,
+        default=None,
+        help="Stable audit log ID for checkpoints.",
+    )
+    parser.add_argument(
+        "--checkpoint-webhook",
+        type=str,
+        default=None,
+        help="Optional HTTPS checkpoint delivery endpoint.",
+    )
+    parser.add_argument(
+        "--checkpoint-webhook-token-env",
+        type=str,
+        default=None,
+        metavar="ENV_VAR",
+        help="Environment variable containing the checkpoint webhook bearer token.",
+    )
+    parser.add_argument(
+        "--checkpoint-allow-insecure-localhost",
+        action="store_true",
+        default=False,
+        help="Allow loopback HTTP checkpoint webhooks for testing.",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        default=False,
+        help="Validate configuration without starting the HTTP proxy server.",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        default=False,
+        help="Enable debug mode with detailed diagnostics.",
+    )
+    return parser
+
+
+def _resolve_http_audit_writer(
+    args: argparse.Namespace, events_path: Path, *, audit_chain: bool
+) -> Any:
+    """Build an AuditChainWriter for HTTP proxy using CLI flags or checkpoint env vars."""
+    from tripwire.audit_chain import AuditChainWriter
+
+    store_path = str(args.checkpoint_store) if args.checkpoint_store else os.getenv(config.CHECKPOINT_STORE_PATH_ENV)
+    webhook_url = args.checkpoint_webhook or os.getenv(config.CHECKPOINT_WEBHOOK_URL_ENV)
+    if not store_path:
+        if webhook_url:
+            raise ValueError("checkpoint webhook requires a checkpoint store path")
+        return AuditChainWriter(events_path) if audit_chain else None
+
+    from tripwire.checkpoints import (
+        DEFAULT_LOG_ID,
+        CheckpointPublisher,
+        FileCheckpointStore,
+        WebhookCheckpointSink,
+        load_private_key,
+    )
+
+    if args.checkpoint_interval is not None:
+        interval = args.checkpoint_interval
+        if type(interval) is not int or interval < 1:
+            raise ValueError("checkpoint interval must be a positive integer")
+    else:
+        try:
+            interval = int(os.getenv(config.CHECKPOINT_INTERVAL_EVENTS_ENV, "100"))
+        except ValueError:
+            raise ValueError("checkpoint interval must be a positive integer") from None
+
+    private_path = args.checkpoint_private_key or (
+        Path(p) if (p := os.getenv(config.CHECKPOINT_PRIVATE_KEY_PATH_ENV)) else None
+    )
+    key = load_private_key(private_path)
+
+    webhook = None
+    if webhook_url:
+        token_name = args.checkpoint_webhook_token_env or os.getenv(config.CHECKPOINT_WEBHOOK_TOKEN_NAME_ENV)
+        token = os.getenv(token_name or config.CHECKPOINT_WEBHOOK_TOKEN_ENV)
+        if token_name and not token:
+            raise ValueError("checkpoint webhook token environment variable is empty or missing")
+        allow_local = bool(
+            args.checkpoint_allow_insecure_localhost
+            or os.getenv(config.CHECKPOINT_ALLOW_INSECURE_LOCALHOST_ENV) == "1"
+        )
+        webhook = WebhookCheckpointSink(
+            webhook_url,
+            bearer_token=token,
+            allow_insecure_localhost=allow_local,
+        )
+
+    log_id = args.checkpoint_log_id or os.getenv(config.CHECKPOINT_LOG_ID_ENV, DEFAULT_LOG_ID)
+    publisher = CheckpointPublisher(
+        FileCheckpointStore(Path(store_path)),
+        key,
+        log_id=log_id,
+        webhook=webhook,
+    )
+
+    def close_webhook() -> None:
+        if webhook is not None:
+            webhook.close()
+
+    return AuditChainWriter(
+        events_path,
+        checkpoint_callback=publisher.publish,
+        checkpoint_interval_events=interval,
+        checkpoint_close=close_webhook if webhook is not None else None,
+    )
+
+
+def build_http_proxy_config_from_cli(args: argparse.Namespace) -> tuple[Any, frozenset[str]]:
+    """Build and validate an ``HttpProxyConfig`` from parsed ``proxy-http`` CLI arguments."""
+    from tripwire.http_proxy import HttpProxyConfig, HttpProxyConfigError
+
+    if not (1 <= int(args.port) <= 65535):
+        raise HttpProxyConfigError("port must be between 1 and 65535")
+
+    policy = load_policy(args.policy) if args.policy else policy_from_config()
+    if args.mode:
+        policy.mode = args.mode
+    if args.no_ml:
+        policy.ml_scope = "off"
+    effective_audit_chain = bool(policy.audit_chain if args.audit_chain is None else args.audit_chain)
+    policy.audit_chain = effective_audit_chain
+
+    if args.events_path:
+        ep = Path(args.events_path)
+        resolved_events = (policy.policy_dir / ep) if (args.policy and not ep.is_absolute()) else ep
+    elif policy.events_path:
+        resolved_events = Path(policy.events_path)
+    else:
+        resolved_events = config.EVENTS_LOG_PATH
+
+    upstream_headers: dict[str, str] = {}
+    extra_secrets: set[str] = set()
+    for spec in args.upstream_header_env or []:
+        if ":" not in spec:
+            raise HttpProxyConfigError("--upstream-header-env must use Header:ENV_VAR format")
+        header_name, env_var = spec.split(":", 1)
+        header_name = header_name.strip()
+        env_var = env_var.strip()
+        if not header_name or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", env_var):
+            raise HttpProxyConfigError("Invalid --upstream-header-env specification")
+        value = os.getenv(env_var)
+        if not value:
+            raise HttpProxyConfigError(f"Upstream header environment variable '{env_var}' is empty or missing")
+        upstream_headers[header_name] = value
+        extra_secrets.add(value)
+
+    proxy_token: str | None = None
+    if args.auth_token_env:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.auth_token_env):
+            raise HttpProxyConfigError("Invalid --auth-token-env variable name")
+        tok = os.getenv(args.auth_token_env)
+        if not tok or not tok.strip():
+            raise HttpProxyConfigError(f"Proxy auth token environment variable '{args.auth_token_env}' is empty or missing")
+        proxy_token = tok.strip()
+        extra_secrets.add(proxy_token)
+    else:
+        env_tok = os.getenv("TRIPWIRE_PROXY_TOKEN", "").strip()
+        if env_tok:
+            proxy_token = env_tok
+            extra_secrets.add(proxy_token)
+
+    cfg = HttpProxyConfig(
+        upstream_url=args.upstream_url,
+        host=args.host,
+        port=args.port,
+        policy=policy,
+        events_path=resolved_events,
+        audit_chain=effective_audit_chain,
+        allowed_origins=tuple(args.allowed_origin or ()),
+        upstream_headers=upstream_headers,
+        proxy_token=proxy_token or "",
+        allow_insecure_upstream=bool(args.allow_insecure_upstream),
+        max_sessions=args.max_sessions,
+        session_ttl_s=args.session_ttl,
+    )
+    all_secrets = cfg.protected_credentials() | frozenset(extra_secrets)
+    return cfg, all_secrets
+
+
+def _run_proxy_http(argv: list[str]) -> int:
+    parser = build_proxy_http_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 2
+
+    debug_enabled = bool(args.debug or os.environ.get("TRIPWIRE_DEBUG") == "1")
+    secrets: frozenset[str] = checkpoint_credentials()
+    policy: Policy | None = None
+
+    try:
+        cfg, secrets = build_http_proxy_config_from_cli(args)
+        policy = cfg.policy
+        if not args.check:
+            assert cfg.events_path is not None
+            cfg.audit_writer = _resolve_http_audit_writer(
+                args, cfg.events_path, audit_chain=cfg.audit_chain
+            )
+    except (PolicyError, ValueError) as exc:
+        msg = redact_diagnostics(mask_secrets(f"Configuration error: {exc}\n", policy), secrets)
+        sys.stderr.write(msg)
+        return 2
+    except Exception as exc:
+        if debug_enabled:
+            sys.stderr.write(redact_diagnostics(format_masked_traceback(exc, policy), secrets))
+        else:
+            sys.stderr.write(redact_diagnostics(mask_secrets(f"Configuration error: {exc}\n", policy), secrets))
+        return 2
+
+    if args.check:
+        summary = {
+            "transport": "http-sse",
+            "host": cfg.host,
+            "port": cfg.port,
+            "upstream_url": cfg.upstream_url,
+            "allow_insecure_upstream": cfg.allow_insecure_upstream,
+            "auth_required": bool(cfg.proxy_token),
+            "upstream_header_keys": sorted(cfg.upstream_headers.keys()),
+            "allowed_origins": list(cfg.allowed_origins),
+            "max_sessions": cfg.max_sessions,
+            "session_ttl_s": cfg.session_ttl_s,
+            "mode": cfg.policy.mode,
+            "ml_scope": cfg.policy.ml_scope,
+            "events_path": str(cfg.events_path) if cfg.events_path else None,
+            "audit_chain": cfg.audit_chain,
+        }
+        sys.stdout.write(json.dumps(redact_credentials(summary, secrets), indent=2) + "\n")
+        sys.stdout.flush()
+        return 0
+
+    from proxy import _redact_gateway_logs
+    from tripwire.http_proxy import create_http_proxy_app
+    import uvicorn
+
+    app = create_http_proxy_app(cfg)
+    try:
+        with _redact_gateway_logs(secrets):
+            uvicorn.run(
+                app,
+                host=cfg.host,
+                port=cfg.port,
+                log_level="info" if debug_enabled else "warning",
+            )
+        return 0
+    except BaseException as exc:
+        if debug_enabled:
+            sys.stderr.write(redact_diagnostics(format_masked_traceback(exc, policy), secrets))
+        else:
+            sys.stderr.write(redact_diagnostics(mask_secrets(f"HTTP proxy error: {exc}\n", policy), secrets))
+        return 3
+    finally:
+        if cfg.audit_writer is not None:
+            try:
+                cfg.audit_writer.close()
+            except Exception as exc:
+                sys.stderr.write(
+                    redact_diagnostics(mask_secrets(f"Audit writer close error: {exc}\n", policy), secrets)
+                )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Main CLI entry point for the TripWire gateway.
 
@@ -264,6 +660,8 @@ def main(argv: Sequence[str] | None = None) -> int:
       3: Downstream process failed to start.
     """
     argv_items = list(argv) if argv is not None else sys.argv[1:]
+    if argv_items and argv_items[0] == "proxy-http":
+        return _run_proxy_http(argv_items[1:])
     if argv_items and argv_items[0] == "audit-tools":
         from tripwire.trifecta_audit import build_audit_tools_parser, run_trifecta_audit_cli
 

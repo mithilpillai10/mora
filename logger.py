@@ -100,7 +100,11 @@ def _redact_event_fields(event: dict, schema: dict, credentials: Collection[str]
 
 
 def emit(
-    event: dict, *, audit_chain: AuditChainWriter | None = None, credentials: Collection[str] = ()
+    event: dict,
+    *,
+    audit_chain: AuditChainWriter | None = None,
+    credentials: Collection[str] = (),
+    events_path: Path | None = None,
 ) -> None:
     """Validate event against schema, append to JSONL log, and push to event bus.
 
@@ -108,11 +112,23 @@ def emit(
         event: Dictionary conforming to schemas/events.schema.json
         audit_chain: Optional writer for the companion event hash chain.
         credentials: Explicit downstream credentials to mask on all event outputs.
+        events_path: Optional explicit JSONL path overriding config.EVENTS_LOG_PATH.
 
     Raises:
         jsonschema.ValidationError: If the event does not conform to the schema.
     """
     config.ensure_directories()
+    if audit_chain is not None:
+        writer_path = Path(audit_chain.audit_path)
+        if events_path is not None:
+            if Path(events_path).resolve() != writer_path.resolve():
+                raise ValueError("events_path does not match audit_chain.audit_path")
+            target_path = Path(events_path)
+        else:
+            target_path = writer_path
+    else:
+        target_path = Path(events_path) if events_path is not None else config.EVENTS_LOG_PATH
+    target_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Populate defaults if missing
     if "id" not in event:
@@ -132,7 +148,7 @@ def emit(
     line = (json.dumps(event, ensure_ascii=False, allow_nan=False) + os.linesep).encode("utf-8")
     _check_jsonl_size(line)
     with _LOG_LOCK:
-        with config.EVENTS_LOG_PATH.open("ab") as stream:
+        with target_path.open("ab") as stream:
             stream.write(line)
             stream.flush()
             os.fsync(stream.fileno())

@@ -1,4 +1,4 @@
-# Mora v1.1.0 — Behavior-Based Security Gateway for MCP Agents
+# Mora v1.2.0 — Behavior-Based Security Gateway for MCP Agents
 
 Powered by `tripwire-mcp` and licensed under [Apache-2.0](LICENSE).
 
@@ -15,6 +15,19 @@ python scripts/gateway_smoke.py
 ```
 
 The policy supports `[gateway]`, `[downstream]`, `[canaries]`, `[egress]`, `[[decoys]]`, `[tools]`, `[logging]`, and `[limits]`. The gateway resolves the downstream executable explicitly and inherits only a minimal environment. Its deterministic outbound tool schema classifier is implemented in `tripwire/classifier.py`. Serialized tool arguments are capped at 256 KiB (`MAX_ARGUMENT_BYTES = 262144`); calls over the cap fail closed even in monitor mode. The configurable downstream handshake timeout is `startup_timeout_s`, from 1 to 120 seconds, with a default of 15 seconds. See the [Gateway Mode guide](docs/gateway.md) for the complete policy schema and setup details.
+
+## Streamable HTTP / SSE Reverse Proxy (`mora proxy-http`)
+
+Mora also runs as a Streamable HTTP / SSE reverse proxy sharing the same 5-stage security engine (`tripwire/engine.py`, `tripwire/http_proxy.py`):
+
+```powershell
+mora proxy-http --upstream-url https://mcp.example/mcp --policy docs/examples/policy.toml
+mora proxy-http --upstream-url http://127.0.0.1:9000/mcp --auth-token-env TRIPWIRE_PROXY_TOKEN --audit-chain
+```
+
+> `/mcp` validates supplied `Origin` headers and requires a shared bearer token when configured. Session IDs isolate protocol state per session, not individual end users.
+> Catalog and result enforcement require fresh session state and strict request-ID correlation; multi-call tool batches are serialized or rejected to prevent taint races.
+> The operator controls upstream trust and downstream-facing TLS termination.
 
 ## Security Pipeline
 
@@ -252,7 +265,7 @@ The v1.1.0 test suite includes strict audit verification, checkpoint signing and
 | `docker-compose.yml` | API and benchmark services. |
 | `proxy.py` | MCP proxy and enforcement boundary. |
 | `requirements.txt` | Python runtime dependencies. |
-| `tripwire/` | `python -m tripwire` stdio gateway runtime. |
+| `tripwire/` | `python -m tripwire` stdio and Streamable HTTP/SSE (`proxy-http`) gateway runtime. |
 
 ## Credits
 
