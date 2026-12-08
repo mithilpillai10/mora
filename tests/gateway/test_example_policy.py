@@ -30,13 +30,18 @@ EXPECTED_TOOLS = EXPECTED_REAL_TOOLS | EXPECTED_DECOY_TOOLS
 
 
 @asynccontextmanager
-async def example_gateway_session() -> AsyncIterator[ClientSession]:
+async def example_gateway_session(events_path: Path) -> AsyncIterator[ClientSession]:
     """Launch the gateway with docs/examples/policy.toml over stdio."""
     parameters = StdioServerParameters(
         command=sys.executable,
-        args=["-m", "tripwire", "--policy", POLICY_PATH],
+        args=["-m", "tripwire", "--policy", POLICY_PATH, "--events", str(events_path)],
         cwd=REPO_ROOT,
-        env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+        env={
+            **os.environ,
+            "PYTHONPATH": str(REPO_ROOT),
+            "EVENTS_LOG_PATH": str(events_path),
+            "API_EVENTS_PATH": str(events_path),
+        },
     )
     async with stdio_client(parameters) as streams:
         async with ClientSession(*streams) as session:
@@ -46,9 +51,10 @@ async def example_gateway_session() -> AsyncIterator[ClientSession]:
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(90)
-async def test_example_policy_e2e() -> None:
+async def test_example_policy_e2e(tmp_path: Path) -> None:
     """Verify docs/examples/policy.toml behavior end-to-end through MCP stdio."""
-    async with example_gateway_session() as session:
+    events_path = tmp_path / "example-policy-events.jsonl"
+    async with example_gateway_session(events_path) as session:
         # 1. Assert: 7 tools (3 real + 4 decoys)
         tools_result = await session.list_tools()
         tools_by_name = {tool.name: tool for tool in tools_result.tools}

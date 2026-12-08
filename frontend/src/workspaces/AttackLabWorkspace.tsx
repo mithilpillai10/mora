@@ -13,6 +13,7 @@ declare module "react" {
 }
 import { apiFetch } from "../api/client";
 import { Chip, Facts } from "../components/Primitives";
+import { SplitPane } from "../components/SplitPane";
 import type {
   AgentInfo,
   AgentsResponse,
@@ -720,20 +721,30 @@ export function AttackLabWorkspace({
         </div>
       </details>
 
-      <div className="split panes">
-        <section className="card stack">
-          <h2>Unprotected Agent</h2>
-          <div className="stack" id="unprotected">
-            <SidePanelView panel={leftPanel} onOpenDrawer={onOpenDrawer} />
-          </div>
-        </section>
-        <section className="card stack">
-          <h2>Mora Protected</h2>
-          <div className="stack" id="protected">
-            <SidePanelView panel={rightPanel} onOpenDrawer={onOpenDrawer} />
-          </div>
-        </section>
-      </div>
+      <SplitPane
+        className="split panes"
+        storageKey="mora.split.lab"
+        defaultRatio={0.5}
+        minLeftPx={260}
+        minRightPx={260}
+        ariaLabel="Resize Unprotected Agent and Mora Protected panels"
+        left={
+          <section className="card stack">
+            <h2>Unprotected Agent</h2>
+            <div className="stack" id="unprotected">
+              <SidePanelView panel={leftPanel} onOpenDrawer={onOpenDrawer} />
+            </div>
+          </section>
+        }
+        right={
+          <section className="card stack">
+            <h2>Mora Protected</h2>
+            <div className="stack" id="protected">
+              <SidePanelView panel={rightPanel} onOpenDrawer={onOpenDrawer} />
+            </div>
+          </section>
+        }
+      />
     </section>
   );
 }
