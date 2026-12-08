@@ -2,7 +2,7 @@
 
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set
 
 # Base directory of the repository
 BASE_DIR: Path = Path(__file__).resolve().parent
@@ -15,6 +15,22 @@ EVENTS_LOG_PATH: Path = Path(os.getenv("EVENTS_LOG_PATH", str(LOGS_DIR / "events
 API_EVENTS_PATH: Path = Path(os.getenv("API_EVENTS_PATH", str(EVENTS_LOG_PATH)))
 MAX_OVERVIEW_LOG_BYTES: int = int(os.getenv("MAX_OVERVIEW_LOG_BYTES", str(20 * 1024 * 1024)))
 MAX_OVERVIEW_LOG_LINES: int = int(os.getenv("MAX_OVERVIEW_LOG_LINES", "50000"))
+
+# Companion SHA-256 audit hash-chain toggle (tri-state via TRIPWIRE_AUDIT_CHAIN)
+AUDIT_CHAIN_ENV = "TRIPWIRE_AUDIT_CHAIN"
+
+
+def get_audit_chain_env() -> Optional[bool]:
+    """Parse TRIPWIRE_AUDIT_CHAIN as True, False, or None if unset or unrecognized."""
+    raw = os.getenv(AUDIT_CHAIN_ENV)
+    if raw is None:
+        return None
+    normalized = raw.strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return True
+    if normalized in ("0", "false", "no", "off"):
+        return False
+    return None
 
 # External MCP08 checkpoints. Setting the store path enables gateway checkpointing.
 CHECKPOINT_STORE_PATH_ENV = "TRIPWIRE_CHECKPOINT_STORE_PATH"
