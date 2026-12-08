@@ -540,6 +540,37 @@ async def downstream_client(
 # Gateway entry point
 # ---------------------------------------------------------------------------
 
+def _resolve_audit_chain_enabled(policy: Policy) -> bool:
+    """Return whether companion SHA-256 audit chaining should be enabled."""
+    cli_override = getattr(policy, "_cli_audit_chain", None)
+    if cli_override is False:
+        return False
+    env_override = config.get_audit_chain_env()
+    if env_override is False:
+        return False
+    if cli_override is True:
+        return True
+    return bool(policy.audit_chain or env_override is True)
+
+
+def _build_proxy_audit_writer(audit_path: Path, policy: Policy) -> AuditChainWriter | None:
+    """Create the proxy AuditChainWriter, tolerating pre-existing unchained local logs when opt-in is implicit."""
+    audit_chain_enabled = _resolve_audit_chain_enabled(policy)
+    try:
+        return _gateway_audit_writer(audit_path, audit_chain=audit_chain_enabled)
+    except ValueError as exc:
+        explicit_policy_or_cli = bool(policy.audit_chain or getattr(policy, "_cli_audit_chain", None) is True)
+        checkpoint_configured = bool(os.getenv(config.CHECKPOINT_STORE_PATH_ENV))
+        if not explicit_policy_or_cli and not checkpoint_configured:
+            log.warning(
+                "Disabling companion audit chaining for existing unchained/incompatible event log (%s): %s",
+                audit_path,
+                exc,
+            )
+            return None
+        raise
+
+
 def _gateway_audit_writer(audit_path: Path, *, audit_chain: bool) -> AuditChainWriter | None:
     """Build the opt-in gateway writer and external checkpoint publisher."""
     store_path = os.getenv(config.CHECKPOINT_STORE_PATH_ENV)
@@ -606,7 +637,7 @@ async def run_gateway(policy: Policy) -> None:
             p.parent.mkdir(parents=True, exist_ok=True)
             config.EVENTS_LOG_PATH = p
 
-        _audit_chain = _gateway_audit_writer(config.EVENTS_LOG_PATH, audit_chain=policy.audit_chain)
+        _audit_chain = _build_proxy_audit_writer(config.EVENTS_LOG_PATH, policy)
         _protected_credentials = passthrough_credentials(policy.downstream_env) | checkpoint_credentials()
         log_context.enter_context(_redact_gateway_logs(_protected_credentials))
 
@@ -691,7 +722,7 @@ async def run_proxy() -> None:
     """Start the TripWire proxy as before (legacy sandbox path)."""
     global _client_session, _session_id, _scenario_id, _task
     global _current_policy, _is_gateway_mode, _cached_real_tools, _cached_decoy_tools, _advertised_tool_names
-    global _tool_manifest_registry, _protected_credentials
+    global _tool_manifest_registry, _audit_chain, _protected_credentials
 
     config.ensure_directories()
 
@@ -704,6 +735,7 @@ async def run_proxy() -> None:
 
     log_context = ExitStack()
     try:
+        _audit_chain = _build_proxy_audit_writer(config.EVENTS_LOG_PATH, _current_policy)
         _protected_credentials = passthrough_credentials({}) | checkpoint_credentials()
         log_context.enter_context(_redact_gateway_logs(_protected_credentials))
         _session_id = os.getenv("TRIPWIRE_SESSION_ID") or str(uuid.uuid4())
@@ -761,15 +793,21 @@ async def run_proxy() -> None:
                 log.info("Proxy ready — serving agent on stdio")
                 await server.run(server_read, server_write, init_options)
     finally:
-        log_context.close()
-        _current_policy = None
-        _is_gateway_mode = False
-        _client_session = None
-        _cached_real_tools = None
-        _cached_decoy_tools = None
-        _advertised_tool_names = None
-        _tool_manifest_registry = ToolManifestRegistry()
-        _protected_credentials = frozenset()
+        try:
+            if _audit_chain is not None:
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(_audit_chain.close)
+        finally:
+            log_context.close()
+            _current_policy = None
+            _is_gateway_mode = False
+            _client_session = None
+            _cached_real_tools = None
+            _cached_decoy_tools = None
+            _advertised_tool_names = None
+            _tool_manifest_registry = ToolManifestRegistry()
+            _audit_chain = None
+            _protected_credentials = frozenset()
 
 
 def main() -> None:

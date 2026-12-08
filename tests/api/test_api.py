@@ -101,10 +101,12 @@ def client(temp_events_file: Path) -> Generator[TestClient, None, None]:
 
 
 def test_health(client: TestClient) -> None:
-    """Test GET /health returns 200 OK."""
+    """Test GET /health returns 200 OK with app version."""
     response = client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    data = response.json()
+    assert data["status"] == "ok"
+    assert data["version"] == app.version
 
 
 def test_scenarios(client: TestClient) -> None:
@@ -250,11 +252,21 @@ def test_metrics_success(
 
 
 def test_static_index(client: TestClient) -> None:
-    """Test GET / serves ui/index.html."""
+    """Test GET / serves ui/dist/index.html."""
     response = client.get("/")
     assert response.status_code == 200
     assert "TripWire" in response.text
     assert "<!DOCTYPE html>" in response.text
+
+
+def test_static_index_returns_503_when_dist_missing(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Test GET / returns clear 503 build instructions when ui/dist/index.html is absent."""
+    monkeypatch.setattr(config, "UI_DIR", tmp_path)
+    response = client.get("/")
+    assert response.status_code == 503
+    assert "npm --prefix frontend run build" in response.text
 
 
 def test_ws_replay(client: TestClient, temp_events_file: Path) -> None:

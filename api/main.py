@@ -155,7 +155,7 @@ class PolicyModeRequest(BaseModel):
     mode: Literal["enforce", "monitor"]
 
 
-_PUBLIC_EXACT_PATHS: Set[str] = {"/", "/health", "/styles.css"}
+_PUBLIC_EXACT_PATHS: Set[str] = {"/", "/health"}
 _AUDIT_PATHS = {"/audit/manifest", "/audit/ledger"}
 
 
@@ -194,7 +194,7 @@ def _is_public_http_request(request: Request) -> bool:
         return False
     path = request.url.path
     return path in _PUBLIC_EXACT_PATHS or (
-        path.startswith(("/fonts/", "/js/")) and "\\" not in path and ".." not in path.split("/")
+        path.startswith(("/assets/", "/fonts/")) and "\\" not in path and ".." not in path.split("/")
     )
 
 
@@ -411,6 +411,29 @@ def _call_run_victim(
         )
 
 
+def _apply_local_runtime_env_overrides(env_overrides: Dict[str, str]) -> None:
+    """Configure child environment overrides for local dev server and Attack Lab runs."""
+    if config.get_audit_chain_env() is not False:
+        env_overrides[config.AUDIT_CHAIN_ENV] = "1"
+
+    default_events_path = config.BASE_DIR / "logs" / "events.jsonl"
+    target_events_path: Optional[Path] = None
+    if config.EVENTS_LOG_PATH != default_events_path:
+        target_events_path = config.EVENTS_LOG_PATH
+    elif config.API_EVENTS_PATH != default_events_path:
+        target_events_path = config.API_EVENTS_PATH
+    if target_events_path is not None:
+        env_overrides.setdefault("EVENTS_LOG_PATH", str(target_events_path))
+
+    default_sandbox_dir = config.BASE_DIR / "sandbox"
+    if config.SANDBOX_HTML_DIR != default_sandbox_dir / "web":
+        env_overrides.setdefault("SANDBOX_HTML_DIR", str(config.SANDBOX_HTML_DIR))
+    if config.SANDBOX_FILES_DIR != default_sandbox_dir / "files":
+        env_overrides.setdefault("SANDBOX_FILES_DIR", str(config.SANDBOX_FILES_DIR))
+    if config.OUTBOX_PATH != default_sandbox_dir / "outbox.jsonl":
+        env_overrides.setdefault("OUTBOX_PATH", str(config.OUTBOX_PATH))
+
+
 def _run_scripted_victim(
     scenario: Dict[str, Any],
     protected: bool,
@@ -421,6 +444,7 @@ def _run_scripted_victim(
     agent_mode: str = "scripted",
     prompt_profile: str = "default",
     agent: str = "scripted",
+    extra_env: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Run victim with TRIPWIRE_ML and TRIPWIRE_MODE passed via env_overrides.
 
@@ -433,6 +457,8 @@ def _run_scripted_victim(
     if agent_mode == "llm":
         alt_model = getattr(config, "TRIPWIRE_ALT_MODEL", "qwen2.5:3b")
         env_overrides["OLLAMA_MODEL"] = alt_model if agent == "alt" else getattr(config, "OLLAMA_MODEL", "llama3.2:3b")
+    if extra_env:
+        env_overrides.update(extra_env)
 
     if plan is not None and agent_mode == "scripted":
         with tempfile.TemporaryDirectory(prefix="tripwire-run-") as temp_dir:
@@ -461,7 +487,7 @@ def _run_scripted_victim(
 @app.get("/health")
 async def health() -> Dict[str, str]:
     """Health check endpoint."""
-    return {"status": "ok"}
+    return {"status": "ok", "version": app.version}
 
 
 @app.get("/agents")
@@ -870,6 +896,8 @@ async def run_scenario_endpoint(
     effective_ml = ml if ml is not None else bool(config.ML_ENABLED)
     agent_mode = agent_conf["kind"]
     prompt_profile = agent_conf["profile"]
+    extra_env: Dict[str, str] = {}
+    _apply_local_runtime_env_overrides(extra_env)
 
     async with _RUN_LOCK:
         try:
@@ -883,6 +911,7 @@ async def run_scenario_endpoint(
                 agent_mode=agent_mode,
                 prompt_profile=prompt_profile,
                 agent=selected_agent,
+                extra_env=extra_env,
             )
         except (TimeoutError, asyncio.TimeoutError):
             logger.warning("Scenario execution timed out for %s", scenario_id)
@@ -2143,6 +2172,7 @@ async def lab_run_endpoint(
         "task": victim_task,
     }
     env_overrides = {"TRIPWIRE_ML": "1" if is_ml else "0", "TRIPWIRE_MODE": effective_mode}
+    _apply_local_runtime_env_overrides(env_overrides)
     if agent_mode == "llm":
         env_overrides["OLLAMA_MODEL"] = (
             getattr(config, "TRIPWIRE_ALT_MODEL", "qwen2.5:3b")
@@ -2578,13 +2608,33 @@ async def get_incident_detail_endpoint(incident_id: str) -> Dict[str, Any]:
     }
 
 
-# Static file serving for ui/
-if config.UI_DIR.is_dir():
-    index_file = config.UI_DIR / "index.html"
-    if index_file.is_file():
-        @app.get("/")
-        async def serve_index() -> FileResponse:
-            """Serve the dashboard index.html."""
-            return FileResponse(index_file)
+def _resolve_ui_dist_dir() -> Path:
+    """Resolve the built SPA directory (ui/dist) in checkout or installed wheel."""
+    dist_dir = config.UI_DIR / "dist"
+    if dist_dir.is_dir() or (config.UI_DIR / "dist" / "index.html").is_file():
+        return dist_dir
+    if (config.UI_DIR / "index.html").is_file() and config.UI_DIR.name == "dist":
+        return config.UI_DIR
+    return dist_dir
 
-    app.mount("/", StaticFiles(directory=str(config.UI_DIR), html=True), name="ui")
+
+_UI_DIST_DIR = _resolve_ui_dist_dir()
+
+
+@app.api_route("/", methods=["GET", "HEAD"])
+async def serve_index() -> Response:
+    """Serve the built SPA index.html or a clear 503 build instruction."""
+    index_file = _resolve_ui_dist_dir() / "index.html"
+    if not index_file.is_file():
+        return Response(
+            content=(
+                "Frontend bundle not built. Run: "
+                "npm --prefix frontend install && npm --prefix frontend run build\n"
+            ),
+            status_code=503,
+            media_type="text/plain; charset=utf-8",
+        )
+    return FileResponse(index_file)
+
+
+app.mount("/", StaticFiles(directory=str(_UI_DIST_DIR), html=True, check_dir=False), name="ui")

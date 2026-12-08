@@ -9,6 +9,8 @@ __pycache__
 **/.pytest_cache
 **/build
 **/dist
+frontend/node_modules/
+ui/dist/
 .env
 .env.*
 **/.env

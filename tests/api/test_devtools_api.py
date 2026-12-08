@@ -228,3 +228,43 @@ def test_ledger_discards_verification_when_a_file_changes(client: TestClient, mo
     assert audit["chain_status"] == "unchecked"
     assert audit["verified_events"] == 0 and audit["head_hash"] is None
     assert "changed during verification" in audit["reason"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, None),
+        ("1", True),
+        ("true", True),
+        ("YES", True),
+        ("on", True),
+        ("0", False),
+        ("false", False),
+        ("No", False),
+        ("off", False),
+        ("invalid", None),
+    ],
+)
+def test_tripwire_audit_chain_env_parsing_and_proxy_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: bool | None,
+) -> None:
+    """TRIPWIRE_AUDIT_CHAIN parses tri-state values and respects --no-audit-chain / Policy defaults."""
+    import proxy
+    from tripwire.cli import build_policy_from_cli, parse_args
+    from tripwire.policy import Policy
+
+    if raw is None:
+        monkeypatch.delenv(config.AUDIT_CHAIN_ENV, raising=False)
+    else:
+        monkeypatch.setenv(config.AUDIT_CHAIN_ENV, raw)
+    assert config.get_audit_chain_env() is expected
+
+    # Policy default remains False and env truthiness enables proxy chaining unless disabled.
+    default_policy = Policy()
+    assert default_policy.audit_chain is False
+    assert proxy._resolve_audit_chain_enabled(default_policy) is (expected is True)
+
+    policy_file = tmp_path / "policy.toml"
+    policy_file.write_text('[downstream]\ncommand = ["python", "server.py"]\n', encoding="utf-8")
+    no_chain_policy = build_policy_from_cli(parse_args(["--policy", str(policy_file), "--no-audit-chain"]))
+    assert proxy._resolve_audit_chain_enabled(no_chain_policy) is False

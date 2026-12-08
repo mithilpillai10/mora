@@ -6,6 +6,8 @@ logs/
 *.egg-info/
 build/
 dist/
+frontend/node_modules/
+ui/dist/
 .env
 .env.*
 *.env

@@ -9,7 +9,7 @@ description = "Mora security gateway and auditing tools for Model Context Protoc
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
-license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "ui/fonts/OFL.txt"]
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "frontend/public/fonts/OFL.txt"]
 authors = [{name = "Mithil Pillai"}]
 dynamic = ["dependencies"]
 
@@ -33,4 +33,4 @@ eval = [
 ml = ["model.joblib"]
 sandbox = ["files/*", "web/*", "web/collect/*"]
 schemas = ["events.schema.json"]
-ui = ["index.html", "styles.css", "js/*.js", "fonts/*"]
+ui = ["dist/index.html", "dist/assets/*", "dist/fonts/*"]

@@ -1,3 +1,11 @@
+FROM node:22-alpine AS frontend-builder
+
+WORKDIR /src/frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npm run build
+
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -18,6 +26,7 @@ RUN python -m pip install --no-cache-dir --upgrade pip==25.1.1 \
     && python -m pip install --no-cache-dir -r requirements.txt
 
 COPY . .
+COPY --from=frontend-builder /src/ui/dist ./ui/dist
 
 RUN mkdir -p /app/logs /app/sandbox \
     && touch /app/sandbox/outbox.jsonl \

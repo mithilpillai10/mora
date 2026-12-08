@@ -116,6 +116,7 @@ def build_policy_from_cli(args: argparse.Namespace) -> Policy:
         policy.events_path = str(policy.policy_dir / p) if not p.is_absolute() else str(p)
     if args.audit_chain is not None:
         policy.audit_chain = bool(args.audit_chain)
+        setattr(policy, "_cli_audit_chain", bool(args.audit_chain))
 
     return policy
 
@@ -510,7 +511,13 @@ def build_http_proxy_config_from_cli(args: argparse.Namespace) -> tuple[Any, fro
         policy.mode = args.mode
     if args.no_ml:
         policy.ml_scope = "off"
-    effective_audit_chain = bool(policy.audit_chain if args.audit_chain is None else args.audit_chain)
+    env_audit_chain = config.get_audit_chain_env()
+    if args.audit_chain is False or env_audit_chain is False:
+        effective_audit_chain = False
+    elif args.audit_chain is True:
+        effective_audit_chain = True
+    else:
+        effective_audit_chain = bool(policy.audit_chain or env_audit_chain is True)
     policy.audit_chain = effective_audit_chain
 
     if args.events_path:
