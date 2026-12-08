@@ -155,7 +155,7 @@ class PolicyModeRequest(BaseModel):
     mode: Literal["enforce", "monitor"]
 
 
-_PUBLIC_EXACT_PATHS: Set[str] = {"/", "/health", "/styles.css"}
+_PUBLIC_EXACT_PATHS: Set[str] = {"/", "/health"}
 _AUDIT_PATHS = {"/audit/manifest", "/audit/ledger"}
 
 
@@ -194,7 +194,7 @@ def _is_public_http_request(request: Request) -> bool:
         return False
     path = request.url.path
     return path in _PUBLIC_EXACT_PATHS or (
-        path.startswith(("/fonts/", "/js/")) and "\\" not in path and ".." not in path.split("/")
+        path.startswith(("/assets/", "/fonts/")) and "\\" not in path and ".." not in path.split("/")
     )
 
 
@@ -461,7 +461,7 @@ def _run_scripted_victim(
 @app.get("/health")
 async def health() -> Dict[str, str]:
     """Health check endpoint."""
-    return {"status": "ok"}
+    return {"status": "ok", "version": app.version}
 
 
 @app.get("/agents")
@@ -2578,13 +2578,33 @@ async def get_incident_detail_endpoint(incident_id: str) -> Dict[str, Any]:
     }
 
 
-# Static file serving for ui/
-if config.UI_DIR.is_dir():
-    index_file = config.UI_DIR / "index.html"
-    if index_file.is_file():
-        @app.get("/")
-        async def serve_index() -> FileResponse:
-            """Serve the dashboard index.html."""
-            return FileResponse(index_file)
+def _resolve_ui_dist_dir() -> Path:
+    """Resolve the built SPA directory (ui/dist) in checkout or installed wheel."""
+    dist_dir = config.UI_DIR / "dist"
+    if dist_dir.is_dir() or (config.UI_DIR / "dist" / "index.html").is_file():
+        return dist_dir
+    if (config.UI_DIR / "index.html").is_file() and config.UI_DIR.name == "dist":
+        return config.UI_DIR
+    return dist_dir
 
-    app.mount("/", StaticFiles(directory=str(config.UI_DIR), html=True), name="ui")
+
+_UI_DIST_DIR = _resolve_ui_dist_dir()
+
+
+@app.api_route("/", methods=["GET", "HEAD"])
+async def serve_index() -> Response:
+    """Serve the built SPA index.html or a clear 503 build instruction."""
+    index_file = _resolve_ui_dist_dir() / "index.html"
+    if not index_file.is_file():
+        return Response(
+            content=(
+                "Frontend bundle not built. Run: "
+                "npm --prefix frontend install && npm --prefix frontend run build\n"
+            ),
+            status_code=503,
+            media_type="text/plain; charset=utf-8",
+        )
+    return FileResponse(index_file)
+
+
+app.mount("/", StaticFiles(directory=str(_UI_DIST_DIR), html=True, check_dir=False), name="ui")

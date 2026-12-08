@@ -54,22 +54,30 @@ def test_health_root_and_font_are_public_when_auth_enabled(client: TestClient, m
 
 
 def test_split_dashboard_assets_are_public_reads(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Serve real split assets without credentials while keeping other requests protected."""
+    """Serve built SPA assets without credentials while keeping other requests protected."""
     _enable_auth(monkeypatch)
-    static = next(route.app for route in api_main.app.routes if route.name == "ui")
-    monkeypatch.setattr(static, "all_directories", [str(tmp_path)])
-    (tmp_path / "js").mkdir()
-    for path, content in (("/styles.css", "body {}"), ("/js/workbench.js", "export {};")):
-        (tmp_path / path.lstrip("/")).write_text(content, encoding="utf-8")
-        assert client.get(path).text == content
-        response = client.head(path)
-        assert response.status_code == 200 and response.content == b""
-        assert client.post(path).status_code == 401
+    dist_assets = config.UI_DIR / "dist" / "assets"
+    built_files = sorted(dist_assets.glob("*"))
+    assert any(p.suffix == ".js" for p in built_files), "Expected built JS asset in ui/dist/assets"
+    assert any(p.suffix == ".css" for p in built_files), "Expected built CSS asset in ui/dist/assets"
 
-    assert client.get("/js-private/workbench.js").status_code == 401
-    assert client.get("/js/%2e%2e/index.html").status_code == 401
+    for asset in built_files:
+        path = f"/assets/{asset.name}"
+        get_resp = client.get(path)
+        assert get_resp.status_code == 200 and len(get_resp.content) > 0, path
+        head_resp = client.head(path)
+        assert head_resp.status_code == 200 and head_resp.content == b"", path
+        assert client.post(path).status_code == 401, path
+
+    font_head = client.head("/fonts/Poppins-Regular.ttf")
+    assert font_head.status_code == 200 and font_head.content == b""
+    assert client.post("/fonts/Poppins-Regular.ttf").status_code == 401
+
+    assert client.get("/assets-private/index.js").status_code == 401
+    assert client.get("/assets/%2e%2e/index.html").status_code == 401
+    assert client.get("/fonts/%2e%2e/index.html").status_code == 401
 
 
 @pytest.mark.parametrize("authorization", [None, "Bearer wrong-token", "Basic dXNlcjpwYXNz", "Bearer"])
