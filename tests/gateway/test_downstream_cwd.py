@@ -47,13 +47,20 @@ def _normalize_path(path: str | Path) -> str:
 async def gateway_session(
     policy_path: Path,
     launch_cwd: Path,
+    events_path: Path | None = None,
 ) -> AsyncIterator[ClientSession]:
     """Launch the gateway subprocess with a specific working directory."""
+    isolated_events = events_path or (policy_path.parent / "gateway-events.jsonl")
     parameters = StdioServerParameters(
         command=sys.executable,
-        args=["-m", "tripwire", "--policy", str(policy_path)],
+        args=["-m", "tripwire", "--policy", str(policy_path), "--events", str(isolated_events)],
         cwd=str(launch_cwd),
-        env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
+        env={
+            **os.environ,
+            "PYTHONPATH": str(REPO_ROOT),
+            "EVENTS_LOG_PATH": str(isolated_events),
+            "API_EVENTS_PATH": str(isolated_events),
+        },
     )
     async with stdio_client(parameters) as streams:
         async with ClientSession(*streams) as session:

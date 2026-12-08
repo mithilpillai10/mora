@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "rea
 import { apiFetch } from "../api/client";
 import { Chip, Facts } from "../components/Primitives";
 import type { FactEntry } from "../components/Primitives";
+import { SplitPane } from "../components/SplitPane";
 import type {
   EventFrame,
   IncidentDetail,
@@ -22,7 +23,55 @@ import {
 } from "../utils/workbench";
 
 type FrameFilter = "all" | "allow" | "alert" | "block";
+type StageFilter = "all" | "0A" | "0B" | "1A" | "1B" | "2";
 type FrameSource = "live" | "recorded";
+
+const ROW_HEIGHT = 32;
+const OVERSCAN = 12;
+const HEAD_HEIGHT = 28;
+const MAX_LIVE_EVENTS = 10000;
+
+const STAGE_FILTERS: Array<{ key: StageFilter; label: string }> = [
+  { key: "all", label: "All Stages" },
+  { key: "0A", label: "0A" },
+  { key: "0B", label: "0B" },
+  { key: "1A", label: "1A" },
+  { key: "1B", label: "1B" },
+  { key: "2", label: "2" },
+];
+
+function shortSessionId(id: string): string {
+  return id.length > 14 ? `${id.slice(0, 12)}…` : id;
+}
+
+function inferLocalRibbonAudit(names: string[]): ManifestAuditResponse {
+  const ingress: string[] = [];
+  const sensitive: string[] = [];
+  const sinks: string[] = [];
+  for (const name of names) {
+    const lower = name.toLowerCase();
+    if (/(fetch|browse|search|read_email|read_message|get_page|download)/.test(lower)) {
+      ingress.push(name);
+    }
+    if (/(read_file|secret|credential|database|backup|dump_|env|ssn|payroll|user|account)/.test(lower)) {
+      sensitive.push(name);
+    }
+    if (/(send_email|send_message|webhook|http_post|post_url|transfer|delete|remove|rm_rf|write|upload)/.test(lower)) {
+      sinks.push(name);
+    }
+  }
+  return {
+    server_name: null,
+    tool_count: names.length,
+    risk_score: 0,
+    trifecta_complete: Boolean(ingress.length && sensitive.length && sinks.length),
+    ingress_tools: ingress,
+    sensitive_read_tools: sensitive,
+    outbound_sink_tools: sinks,
+    mcp03_findings: [],
+    suggested_profile: { json: {}, toml: "" },
+  };
+}
 
 export interface StreamControls {
   receiveFrame: (frame: EventFrame) => void;
@@ -102,6 +151,7 @@ export function InterceptorWorkspace({
   registerStreamControls,
 }: InterceptorWorkspaceProps) {
   const recentRef = useRef<Map<string, EventFrame>>(new Map());
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const filterInputRef = useRef<HTMLInputElement>(null);
   const inspectorRef = useRef<HTMLElement>(null);
@@ -113,13 +163,21 @@ export function InterceptorWorkspace({
   const refreshingRef = useRef(false);
   const refreshAgainRef = useRef(false);
   const renderPendingRef = useRef(false);
-  const roleCacheKeyRef = useRef("");
+  const roleAuditCacheRef = useRef<Map<string, ManifestAuditResponse>>(new Map());
+  const userPinnedOlderRef = useRef(false);
+  const prevTopIdRef = useRef<string | undefined>(undefined);
+  const prevFilterKeyRef = useRef("");
 
   const [liveRevision, setLiveRevision] = useState(0);
   const [recorded, setRecorded] = useState<EventFrame[]>([]);
   const [source, setSource] = useState<FrameSource>("live");
   const [filter, setFilter] = useState<FrameFilter>("all");
+  const [stageFilter, setStageFilter] = useState<StageFilter>("all");
+  const [sessionFilter, setSessionFilter] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(600);
+  const [pendingNewCount, setPendingNewCount] = useState(0);
   const [selectedId, setSelectedId] = useState<string | undefined>(undefined);
   const [selectedVerdictId, setSelectedVerdictId] = useState<string | undefined>(undefined);
   const [inspectedDetail, setInspectedDetail] = useState<EventFrame | IncidentDetail | null>(null);
@@ -139,10 +197,14 @@ export function InterceptorWorkspace({
   const storeFrame = useCallback((frame: EventFrame) => {
     if (!frame.id || !frame.type || !["verdict", "tool_call"].includes(frame.type)) return;
     const recent = recentRef.current;
+    if (recent.has(frame.id)) {
+      recent.delete(frame.id);
+    }
     recent.set(frame.id, frame);
-    if (recent.size > 250) {
-      const oldest = [...recent.values()].sort(byTime).pop();
-      if (oldest) recent.delete(oldest.id);
+    while (recent.size > MAX_LIVE_EVENTS) {
+      const oldestKey = recent.keys().next().value;
+      if (oldestKey === undefined) break;
+      recent.delete(oldestKey);
     }
   }, []);
 
@@ -210,6 +272,10 @@ export function InterceptorWorkspace({
     return allRows.filter((frame) => {
       const act = actionOf(frame);
       if (filter !== "all" && act !== filter) return false;
+      const [stage] = classifyFrameStage(frame);
+      if (stageFilter !== "all" && stage !== stageFilter) return false;
+      if (sessionFilter && frame.session_id !== sessionFilter) return false;
+      if (!query) return true;
       const haystack = [
         frame.tool,
         frame.session_id,
@@ -220,7 +286,7 @@ export function InterceptorWorkspace({
         .toLowerCase();
       return haystack.includes(query);
     });
-  }, [allRows, filter, searchQuery]);
+  }, [allRows, filter, searchQuery, sessionFilter, stageFilter]);
 
   const maxLatency = useMemo(
     () => Math.max(1, ...allRows.map((frame) => frame.latency || 0)),
@@ -306,22 +372,37 @@ export function InterceptorWorkspace({
 
   const timeline = useMemo<TimelineItem[]>(() => {
     if (!inspectedDetail || !inspectedFrame) return [];
-    return inspectedDetail.timeline || liveTimeline(inspectedFrame);
+    if (inspectedDetail.timeline) return inspectedDetail.timeline;
+    const live = liveTimeline(inspectedFrame);
+    if (live.length) return live;
+    if (inspectedFrame.tool) {
+      return [
+        {
+          tool: inspectedFrame.tool,
+          verdict: actionOf(inspectedFrame),
+          args_summary: inspectedFrame.args ? pretty(inspectedFrame.args) : "",
+        },
+      ];
+    }
+    return [];
   }, [inspectedDetail, inspectedFrame, liveTimeline]);
 
   const stepCount = inspectedDetail?.step ?? timeline.length;
 
   useEffect(() => {
-    const slice = timeline.slice(0, stepCount);
+    const slice = stepCount > 0 ? timeline.slice(0, stepCount) : timeline;
     const names = [...new Set(slice.map((item) => item.tool).filter(Boolean))] as string[];
     if (!names.length) {
-      roleCacheKeyRef.current = "";
       setRibbonAudit({ status: "empty" });
       return;
     }
     const cacheKey = names.join(",");
-    if (cacheKey === roleCacheKeyRef.current) return;
-    roleCacheKeyRef.current = cacheKey;
+    const cached = roleAuditCacheRef.current.get(cacheKey);
+    if (cached) {
+      setRibbonAudit({ status: "ready", data: cached });
+      return;
+    }
+
     let cancelled = false;
     setRibbonAudit({ status: "loading" });
 
@@ -330,13 +411,16 @@ export function InterceptorWorkspace({
       body: { tools: names.map((name) => ({ name })) },
     })
       .then((audit) => {
-        if (!cancelled) setRibbonAudit({ status: "ready", data: audit });
+        roleAuditCacheRef.current.set(cacheKey, audit);
+        if (!cancelled) {
+          setRibbonAudit({ status: "ready", data: audit });
+        }
       })
-      .catch((error) => {
+      .catch(() => {
         if (!cancelled) {
           setRibbonAudit({
-            status: "error",
-            message: error instanceof Error ? error.message : String(error),
+            status: "ready",
+            data: inferLocalRibbonAudit(names),
           });
         }
       });
@@ -354,6 +438,9 @@ export function InterceptorWorkspace({
       );
       if (ticket !== recordingVersionRef.current) return;
       setRecorded(response.incidents);
+      setSessionFilter(null);
+      setPendingNewCount(0);
+      userPinnedOlderRef.current = false;
       setSelectedId(undefined);
       setSelectedVerdictId(undefined);
       ++selectionVersionRef.current;
@@ -367,6 +454,9 @@ export function InterceptorWorkspace({
     ++recordingVersionRef.current;
     ++selectionVersionRef.current;
     setSource("live");
+    setSessionFilter(null);
+    setPendingNewCount(0);
+    userPinnedOlderRef.current = false;
     setSelectedId(undefined);
     setSelectedVerdictId(undefined);
     setInspectedDetail(null);
@@ -375,24 +465,115 @@ export function InterceptorWorkspace({
     onRememberRaw("stream", undefined);
   }, [onRememberRaw]);
 
+  const hasVisibleRows = visibleRows.length > 0;
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const update = () => {
+      setViewportHeight(el.clientHeight || 600);
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [hidden, hasVisibleRows]);
+
+  useEffect(() => {
+    const filterKey = `${source}:${filter}:${stageFilter}:${sessionFilter ?? ""}:${searchQuery}`;
+    if (filterKey !== prevFilterKeyRef.current) {
+      prevFilterKeyRef.current = filterKey;
+      prevTopIdRef.current = visibleRows[0]?.id;
+      setPendingNewCount(0);
+      if (scrollContainerRef.current) {
+        scrollContainerRef.current.scrollTop = 0;
+        setScrollTop(0);
+      }
+      return;
+    }
+
+    if (source !== "live") {
+      prevTopIdRef.current = visibleRows[0]?.id;
+      setPendingNewCount(0);
+      return;
+    }
+
+    if (!visibleRows.length) {
+      prevTopIdRef.current = undefined;
+      return;
+    }
+
+    if (!prevTopIdRef.current) {
+      prevTopIdRef.current = visibleRows[0].id;
+      return;
+    }
+
+    const prevTopIdx = visibleRows.findIndex((row) => row.id === prevTopIdRef.current);
+    if (prevTopIdx > 0) {
+      prevTopIdRef.current = visibleRows[0].id;
+      const container = scrollContainerRef.current;
+      const scrolledAway = (container?.scrollTop ?? 0) > 16;
+      const inspectingOlder =
+        userPinnedOlderRef.current && selectedId !== visibleRows[0].id;
+      if (scrolledAway || inspectingOlder) {
+        setPendingNewCount((n) => n + prevTopIdx);
+        if (scrolledAway && container) {
+          const lockedTop = container.scrollTop + prevTopIdx * ROW_HEIGHT;
+          container.scrollTop = lockedTop;
+          setScrollTop(lockedTop);
+        }
+      }
+    } else if (prevTopIdx === -1) {
+      prevTopIdRef.current = visibleRows[0].id;
+    }
+  }, [filter, searchQuery, selectedId, sessionFilter, source, stageFilter, visibleRows]);
+
+  const jumpToLatest = useCallback(() => {
+    userPinnedOlderRef.current = false;
+    setPendingNewCount(0);
+    const container = scrollContainerRef.current;
+    if (container) {
+      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      container.scrollTo({ top: 0, behavior: reduced ? "instant" : "smooth" });
+      setScrollTop(0);
+    }
+    if (visibleRows[0]) {
+      void inspect(visibleRows[0], false);
+    }
+  }, [inspect, visibleRows]);
+
   const moveFrame = useCallback(
     (delta: number) => {
       if (!visibleRows.length) return;
       const index = visibleRows.findIndex((frame) => frame.id === selectedId);
-      const target =
-        visibleRows[Math.max(0, Math.min(visibleRows.length - 1, index + delta))];
+      const baseIndex = index < 0 ? 0 : index + delta;
+      const targetIndex = Math.max(0, Math.min(visibleRows.length - 1, baseIndex));
+      const target = visibleRows[targetIndex];
+      userPinnedOlderRef.current = targetIndex > 0;
+      if (targetIndex === 0 && (scrollContainerRef.current?.scrollTop ?? 0) <= 16) {
+        setPendingNewCount(0);
+      }
       void inspect(target, false);
-      requestAnimationFrame(() => {
-        const pressed = listRef.current?.querySelector<HTMLElement>(
-          '[aria-pressed="true"]',
-        );
-        pressed?.scrollIntoView({
-          block: "nearest",
-          behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
-            ? "instant"
-            : "smooth",
-        });
-      });
+
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      const rowTop = targetIndex * ROW_HEIGHT;
+      const rowBottom = rowTop + ROW_HEIGHT;
+      const visibleAreaHeight = Math.max(
+        ROW_HEIGHT,
+        container.clientHeight - HEAD_HEIGHT,
+      );
+      const viewTop = container.scrollTop;
+      const viewBottom = viewTop + visibleAreaHeight;
+      let nextTop: number | null = null;
+      if (rowTop < viewTop) {
+        nextTop = rowTop;
+      } else if (rowBottom > viewBottom) {
+        nextTop = Math.max(0, rowBottom - visibleAreaHeight);
+      }
+      if (nextTop !== null) {
+        const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        container.scrollTo({ top: nextTop, behavior: reduced ? "instant" : "smooth" });
+      }
     },
     [inspect, selectedId, visibleRows],
   );
@@ -588,6 +769,17 @@ export function InterceptorWorkspace({
     ([, count]) => count > 0,
   );
 
+  const effectiveHeight = Math.max(ROW_HEIGHT, viewportHeight - HEAD_HEIGHT);
+  const firstVisible = Math.floor(scrollTop / ROW_HEIGHT);
+  const startIndex = Math.max(0, firstVisible - OVERSCAN);
+  const visibleCount = Math.ceil(effectiveHeight / ROW_HEIGHT);
+  const endIndex = Math.min(
+    visibleRows.length,
+    firstVisible + visibleCount + OVERSCAN,
+  );
+  const windowRows = visibleRows.slice(startIndex, endIndex);
+  const totalListHeight = visibleRows.length * ROW_HEIGHT;
+
   return (
     <section
       className="workspace"
@@ -617,6 +809,29 @@ export function InterceptorWorkspace({
           })}
           <small>{`Sessions: ${sessionCount}`}</small>
         </div>
+        <div className="filters stage-filters" role="group" aria-label="Stage filter">
+          {STAGE_FILTERS.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              data-stage={item.key}
+              aria-pressed={stageFilter === item.key}
+              onClick={() => setStageFilter(item.key)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+        {sessionFilter && (
+          <button
+            type="button"
+            className="chip info session-filter-chip"
+            title={`Clear session filter (${sessionFilter})`}
+            onClick={() => setSessionFilter(null)}
+          >
+            {`Session: ${shortSessionId(sessionFilter)} ×`}
+          </button>
+        )}
         <input
           ref={filterInputRef}
           id="frame-filter"
@@ -646,113 +861,195 @@ export function InterceptorWorkspace({
         </div>
       </div>
 
-      <div className="grid panes">
-        <section className="card stream-pane">
-          <div id="frames">
-            {!visibleRows.length ? (
-              allRows.length ? (
-                <p className="empty">No matching calls.</p>
+      <SplitPane
+        className="grid panes"
+        storageKey="mora.split.stream"
+        defaultRatio={0.6}
+        minLeftPx={360}
+        minRightPx={280}
+        ariaLabel="Resize Interceptor stream and inspector"
+        left={
+          <section className="card stream-pane">
+            {source === "live" && pendingNewCount > 0 && (
+              <button
+                type="button"
+                className="chip info new-frames-pill"
+                onClick={jumpToLatest}
+              >
+                {`${pendingNewCount} new ${
+                  pendingNewCount === 1 ? "frame" : "frames"
+                } ↑`}
+              </button>
+            )}
+            <div
+              id="frames"
+              ref={scrollContainerRef}
+              className="frame-scroll"
+              onScroll={(e) => {
+                const top = e.currentTarget.scrollTop;
+                setScrollTop(top);
+                if (
+                  top <= 16 &&
+                  (!userPinnedOlderRef.current || selectedId === visibleRows[0]?.id)
+                ) {
+                  setPendingNewCount(0);
+                }
+              }}
+            >
+              {!visibleRows.length ? (
+                allRows.length ? (
+                  <p className="empty">No matching calls.</p>
+                ) : (
+                  <div className="empty">
+                    <h3>
+                      {source === "live"
+                        ? "Waiting for gateway calls"
+                        : "No recorded incidents available"}
+                    </h3>
+                    <p>
+                      {source === "live"
+                        ? "Calls appear here as the gateway processes them."
+                        : "Return to live traffic or compare a scenario in the lab."}
+                    </p>
+                    <div className="actions">
+                      <button
+                        type="button"
+                        className="primary"
+                        onClick={() =>
+                          source === "live" ? void loadRecorded() : switchToLive()
+                        }
+                      >
+                        {source === "live" ? "Load recorded trace" : "Return to live"}
+                      </button>
+                      <a
+                        className="button"
+                        href="#lab"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          onSelectWorkspace("lab");
+                        }}
+                      >
+                        Open Attack Lab
+                      </a>
+                    </div>
+                  </div>
+                )
               ) : (
-                <div className="empty">
-                  <h3>
-                    {source === "live"
-                      ? "Waiting for gateway calls"
-                      : "No recorded incidents available"}
-                  </h3>
-                  <p>
-                    {source === "live"
-                      ? "Calls appear here as the gateway processes them."
-                      : "Return to live traffic or compare a scenario in the lab."}
-                  </p>
-                  <div className="actions">
-                    <button
-                      type="button"
-                      className="primary"
-                      onClick={() =>
-                        source === "live" ? void loadRecorded() : switchToLive()
-                      }
-                    >
-                      {source === "live" ? "Load recorded trace" : "Return to live"}
-                    </button>
-                    <a
-                      className="button"
-                      href="#lab"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        onSelectWorkspace("lab");
+                <>
+                  <div className="frame-columns frame-head" aria-hidden="true">
+                    <span>Time</span>
+                    <span>Tool</span>
+                    <span>Stage / Detector</span>
+                    <span>Latency</span>
+                    <span>Verdict</span>
+                    <span>Session</span>
+                  </div>
+                  <div
+                    ref={listRef}
+                    className="frame-list"
+                    aria-label="Gateway calls"
+                    style={{ height: `${totalListHeight}px` }}
+                  >
+                    <div
+                      className="frame-window"
+                      style={{
+                        transform: `translateY(${startIndex * ROW_HEIGHT}px)`,
                       }}
                     >
-                      Open Attack Lab
-                    </a>
+                      {windowRows.map((frame, offset) => {
+                        const rowIndex = startIndex + offset;
+                        const action =
+                          actionOf(frame) ||
+                          (frame.protected === false ? "unprotected" : "pending");
+                        const [stage, name] = classifyFrameStage(frame);
+                        const stageLabel = stage ? `${stage} · ${name}` : name;
+                        const timeStr = String(frame.ts || "").slice(11, 19);
+                        const toolStr = frame.tool || "Unknown tool";
+                        const sessionId = frame.session_id || "";
+                        const sessionStr = sessionId || "—";
+                        const hasLatency = Number.isFinite(frame.latency);
+                        const barWidth = hasLatency
+                          ? (32 * (frame.latency as number)) / maxLatency
+                          : 0;
+
+                        return (
+                          <div
+                            key={frame.id}
+                            role="button"
+                            tabIndex={0}
+                            className="frame frame-columns"
+                            data-id={frame.id}
+                            aria-pressed={selectedId === frame.id}
+                            onClick={() => {
+                              userPinnedOlderRef.current = rowIndex > 0;
+                              if (
+                                rowIndex === 0 &&
+                                (scrollContainerRef.current?.scrollTop ?? 0) <= 16
+                              ) {
+                                setPendingNewCount(0);
+                              }
+                              void inspect(frame);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                userPinnedOlderRef.current = rowIndex > 0;
+                                void inspect(frame);
+                              }
+                            }}
+                          >
+                            <span title={timeStr}>{timeStr}</span>
+                            <span title={toolStr}>{toolStr}</span>
+                            <span title={stageLabel}>{stageLabel}</span>
+                            <span className="waterfall">
+                              {hasLatency ? (
+                                <i style={{ width: `${barWidth}px` }} />
+                              ) : null}
+                              {hasLatency ? `${frame.latency} ms` : "—"}
+                            </span>
+                            <Chip tone={actionTone(action)}>{action}</Chip>
+                            {sessionId ? (
+                              <button
+                                type="button"
+                                className="chip session-pill"
+                                title={`Filter session ${sessionStr}`}
+                                aria-pressed={sessionFilter === sessionId}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSessionFilter((prev) =>
+                                    prev === sessionId ? null : sessionId,
+                                  );
+                                }}
+                              >
+                                {shortSessionId(sessionId)}
+                              </button>
+                            ) : (
+                              <span>—</span>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
-                </div>
-              )
-            ) : (
-              <>
-                <div className="frame-columns frame-head" aria-hidden="true">
-                  <span>Time</span>
-                  <span>Tool</span>
-                  <span>Stage / detector</span>
-                  <span>Latency</span>
-                  <span>Verdict</span>
-                  <span>Session</span>
-                </div>
-                <div ref={listRef} className="frame-list" aria-label="Gateway calls">
-                  {visibleRows.map((frame) => {
-                    const action =
-                      actionOf(frame) ||
-                      (frame.protected === false ? "unprotected" : "pending");
-                    const [stage, name] = classifyFrameStage(frame);
-                    const stageLabel = stage ? `${stage} · ${name}` : name;
-                    const timeStr = String(frame.ts || "").slice(11, 19);
-                    const toolStr = frame.tool || "Unknown tool";
-                    const sessionStr = frame.session_id || "—";
-                    const hasLatency = Number.isFinite(frame.latency);
-                    const barWidth = hasLatency
-                      ? (32 * (frame.latency as number)) / maxLatency
-                      : 0;
-
-                    return (
-                      <button
-                        key={frame.id}
-                        type="button"
-                        className="frame frame-columns"
-                        data-id={frame.id}
-                        aria-pressed={selectedId === frame.id}
-                        onClick={() => void inspect(frame)}
-                      >
-                        <span title={timeStr}>{timeStr}</span>
-                        <span title={toolStr}>{toolStr}</span>
-                        <span title={stageLabel}>{stageLabel}</span>
-                        <span className="waterfall">
-                          {hasLatency ? (
-                            <i style={{ width: `${barWidth}px` }} />
-                          ) : null}
-                          {hasLatency ? `${frame.latency} ms` : "—"}
-                        </span>
-                        <Chip tone={actionTone(action)}>{action}</Chip>
-                        <span title={sessionStr}>{sessionStr}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </>
-            )}
-          </div>
-        </section>
-
-        <aside
-          ref={inspectorRef}
-          id="inspector"
-          className="card inspector stack"
-          aria-labelledby="inspector-title"
-        >
-          <h2 id="inspector-title">Frame &amp; Taint Inspector</h2>
-          <div id="inspection" className="stack">
-            {renderInspectorContent()}
-          </div>
-        </aside>
-      </div>
+                </>
+              )}
+            </div>
+          </section>
+        }
+        right={
+          <aside
+            ref={inspectorRef}
+            id="inspector"
+            className="card inspector stack"
+            aria-labelledby="inspector-title"
+          >
+            <h2 id="inspector-title">Frame &amp; Taint Inspector</h2>
+            <div id="inspection" className="stack">
+              {renderInspectorContent()}
+            </div>
+          </aside>
+        }
+      />
 
       <details className="telemetry-line">
         <summary>Decision telemetry</summary>
