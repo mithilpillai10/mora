@@ -37,9 +37,10 @@ import detect.canaries as canaries_mod
 from detect.ml import _load_bundle
 from eval.run_eval import _run_victim
 from tripwire.audit_chain import (
-    AuditReadLimitError, _strict_json_loads, _verify_audit_chain, companion_chain_path, verify_audit_chain,
+    AuditReadLimitError, _strict_json_loads, _verify_audit_chain, companion_chain_path,
 )
 from tripwire.checkpoints import DEFAULT_LOG_ID, verify_audit_checkpoints
+from tripwire.delegation import MAX_DELEGATION_DEPTH
 from tripwire.trifecta_audit import analyze_tool_manifest, serialize_audit_report
 
 logger = logging.getLogger("tripwire.api")
@@ -140,7 +141,7 @@ async def lifespan(app_instance: FastAPI):
     yield
 
 
-app = FastAPI(title="TripWire-MCP API", version="1.2.1", lifespan=lifespan)
+app = FastAPI(title="TripWire-MCP API", version="1.3.0", lifespan=lifespan)
 
 # Explicit list of allowed origins
 ALLOWED_ORIGINS: List[str] = [
@@ -659,6 +660,33 @@ async def get_scenarios() -> List[Dict[str, Any]]:
     return result
 
 
+def _public_delegation(raw: object) -> dict[str, Any]:
+    """Project the audit attribution fields and discard credential material."""
+    if not isinstance(raw, dict):
+        return {}
+    fields = ("sub", "acting_agent", "root_jti", "leaf_jti")
+    chain, depth, inherited_taint = raw.get("chain"), raw.get("depth"), raw.get("inherited_taint")
+    if (
+        not isinstance(chain, list) or type(depth) is not int
+        or not 1 <= depth == len(chain) <= MAX_DELEGATION_DEPTH
+        or type(inherited_taint) is not bool
+        or not all(isinstance(value, str) and 0 < len(value) <= 256
+                   for value in (*chain, *(raw.get(field) for field in fields)))
+        or chain[-1] != raw["acting_agent"]
+    ):
+        return {}
+    return {"delegation": {
+        **{field: raw[field] for field in fields},
+        "chain": chain, "depth": depth, "inherited_taint": inherited_taint,
+    }}
+
+
+def _public_stream_event(event: Any) -> Any:
+    if isinstance(event, dict) and "delegation" in event:
+        event.update(_public_delegation(event.pop("delegation")))
+    return event
+
+
 @app.get("/events")
 async def get_events(
     scenario_id: Optional[str] = Query(None, description="Filter by scenario ID"),
@@ -682,7 +710,7 @@ async def get_events(
                         if scenario_id is not None and scenario_id != "":
                             if obj.get("scenario_id") != scenario_id:
                                 continue
-                        events.append(obj)
+                        events.append(_public_stream_event(obj))
                 except json.JSONDecodeError:
                     continue
     except Exception:
@@ -754,7 +782,7 @@ async def websocket_events(websocket: WebSocket, replay: int = 0) -> None:
                         if stripped:
                             try:
                                 ev = json.loads(stripped)
-                                await websocket.send_json(ev)
+                                await websocket.send_json(_public_stream_event(ev))
                                 last_active = asyncio.get_running_loop().time()
                                 await asyncio.sleep(0.02)
                             except json.JSONDecodeError:
@@ -814,7 +842,7 @@ async def websocket_events(websocket: WebSocket, replay: int = 0) -> None:
                             if stripped:
                                 try:
                                     ev = json.loads(stripped)
-                                    await websocket.send_json(ev)
+                                    await websocket.send_json(_public_stream_event(ev))
                                     last_active = asyncio.get_running_loop().time()
                                 except json.JSONDecodeError:
                                     continue
@@ -1683,6 +1711,9 @@ def _extract_incidents_from_events(
 
             explanation = config.EXPLANATIONS.get(detector, "")
             recommended_actions = config.ACTIONS.get(detector, [])
+            attribution = _public_delegation(vd.get("delegation"))
+            if not attribution and tc.get("tool") == tool:
+                attribution = _public_delegation(tc.get("delegation"))
 
             incidents.append({
                 "id": inc_id,
@@ -1707,6 +1738,7 @@ def _extract_incidents_from_events(
                 "explanation": explanation,
                 "recommended_actions": recommended_actions,
                 "unprotected_outcome": unprotected_outcome,
+                **attribution,
             })
 
     return incidents
@@ -1835,10 +1867,13 @@ def _public_checkpoint_reason(reason: str) -> str:
 @app.get("/audit/ledger")
 def audit_ledger() -> dict[str, Any]:
     """Verify the configured ledger and optional checkpoints against a stable file revision."""
-    events = config.API_EVENTS_PATH
+    return _audit_ledger_report(config.API_EVENTS_PATH, use_checkpoints=True)
+
+
+def _audit_ledger_report(events: Path, *, use_checkpoints: bool) -> dict[str, Any]:
     chain = companion_chain_path(events)
-    store_setting = os.getenv(config.CHECKPOINT_STORE_PATH_ENV)
-    key_setting = os.getenv(config.CHECKPOINT_PUBLIC_KEY_PATH_ENV)
+    store_setting = os.getenv(config.CHECKPOINT_STORE_PATH_ENV) if use_checkpoints else None
+    key_setting = os.getenv(config.CHECKPOINT_PUBLIC_KEY_PATH_ENV) if use_checkpoints else None
     store = Path(store_setting) if store_setting else None
     key = Path(key_setting) if key_setting else None
     configured = store is not None or key is not None
@@ -1937,8 +1972,7 @@ def _load_all_incidents(source_filter: str = "all") -> List[Dict[str, Any]]:
         if not file_path.is_file():
             continue
         chain_path = companion_chain_path(file_path)
-        chain_revision = _audit_snapshot(chain_path)
-        log_revision = _audit_snapshot(file_path) if chain_revision else None
+        revisions = (_audit_snapshot(file_path), _audit_snapshot(chain_path))
         try:
             if file_path == config.API_EVENTS_PATH:
                 lines = _read_recent_log_lines(file_path)
@@ -1967,13 +2001,10 @@ def _load_all_incidents(source_filter: str = "all") -> List[Dict[str, Any]]:
             compromised_map=compromised_map,
         )
         chain_status = "unchecked"
-        if (
-            file_incidents and log_revision and chain_revision
-            and max(log_revision[2], chain_revision[2]) <= config.MAX_OVERVIEW_LOG_BYTES
-        ):
-            ok, _ = verify_audit_chain(file_path, chain_path)
-            if log_revision == _audit_snapshot(file_path) and chain_revision == _audit_snapshot(chain_path):
-                chain_status = "verified" if ok else "failed"
+        if file_incidents:
+            report = _audit_ledger_report(file_path, use_checkpoints=(source_type == "live_or_lab"))
+            if revisions == (_audit_snapshot(file_path), _audit_snapshot(chain_path)):
+                chain_status = report["chain_status"]
         for incident in file_incidents:
             incident["audit_chain_status"] = chain_status
         incidents.extend(file_incidents)
@@ -2504,6 +2535,7 @@ async def get_incidents_endpoint(
             "steps_total": inc["steps_total"],
             "ground_truth": inc["ground_truth"],
             "false_alarm": inc["false_alarm"],
+            **({"delegation": inc["delegation"]} if "delegation" in inc else {}),
         })
 
     return {
@@ -2605,6 +2637,7 @@ async def get_incident_detail_endpoint(incident_id: str) -> Dict[str, Any]:
         "explanation": found["explanation"],
         "recommended_actions": found["recommended_actions"],
         "unprotected_outcome": found["unprotected_outcome"],
+        **({"delegation": found["delegation"]} if "delegation" in found else {}),
     }
 
 

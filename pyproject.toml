@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tripwire-mcp"
-version = "1.2.1"
+version = "1.3.0"
 description = "Mora security gateway and auditing tools for Model Context Protocol servers"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -27,7 +27,7 @@ dependencies = {file = ["requirements.txt"]}
 
 [tool.setuptools.package-data]
 eval = [
-    "agentdojo_traces.json", "scenarios/*.json", "scenarios_v2/*.json",
+    "agentdojo_traces.json", "scenarios/*.json", "scenarios_v2/*.json", "benign_organic/scenarios.json",
     "events_hybrid_final.jsonl", "results_rules_v3_40.json", "results_hybrid_v3_40.json",
 ]
 ml = ["model.joblib"]

@@ -369,6 +369,11 @@ h1,.heading h1,h2 { font-size:13px; letter-spacing:-.015em; font-weight:600; }.h
 .trifecta-node:focus-visible rect { stroke: var(--blue); stroke-width: 2; }
 .trifecta-node[data-dimmed=true] { opacity: .48; }
 .trifecta-flow-pulse { stroke-dasharray: 6 6; animation: flow-stream 2.4s linear infinite; }
+.delegation-tree { gap: 8px; min-width: 0; }
+.delegation-flow { max-width: 100%; overflow-x: auto; }
+.delegation-flow svg { display: block; font-family: var(--mono); }
+.delegation-tree .chips { gap: 4px; }
+.delegation-tree .chip { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .role-group { transition: opacity var(--touch), background-color var(--touch); }
 .role-group[data-highlighted=true] { background: var(--surface-3); box-shadow: inset 0 2px 0 var(--blue); border-radius: 4px; padding: 8px 12px; }
 .role-group[data-dimmed=true] { opacity: .45; }
