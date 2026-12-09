@@ -1,4 +1,4 @@
-# Mora v1.2.0 — Behavior-Based Security Gateway for MCP Agents
+# Mora v1.2.1 — Behavior-Based Security Gateway for MCP Agents
 
 Powered by `tripwire-mcp` and licensed under [Apache-2.0](LICENSE).
 
@@ -28,6 +28,17 @@ mora proxy-http --upstream-url http://127.0.0.1:9000/mcp --auth-token-env TRIPWI
 > `/mcp` validates supplied `Origin` headers and requires a shared bearer token when configured. Session IDs isolate protocol state per session, not individual end users.
 > Catalog and result enforcement require fresh session state and strict request-ID correlation; multi-call tool batches are serialized or rejected to prevent taint races.
 > The operator controls upstream trust and downstream-facing TLS termination.
+
+### MCP Compatibility Matrix (`Dual-Era Streamable HTTP`)
+
+| Capability | Legacy (`2025-03-26` / `2025-11-25`) | Modern (`2026-07-28`) |
+|---|---|---|
+| Session Model | `initialize` + `Mcp-Session-Id` + `GET`/`DELETE /mcp` | Stateless `POST /mcp` (no `Mcp-Session-Id`, no `initialize`, `Last-Event-ID` ignored) |
+| Stage 0A Catalog | Per-session `tools/list` pinning + `MCP03` checks | Server-scoped pinned catalog with `ttlMs`/`cacheScope`, `x-mcp-header` validation, and `list_changed` invalidation |
+| Stage 1A/1B State | Isolated per session under `op_lock` | Isolated per bounded principal bucket (`auth` hash + `clientInfo`), serialized under `op_lock` |
+| SEP-2243 Headers | Optional `MCP-Protocol-Version` forwarding | Strict `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, `Mcp-Param-*` (`=?base64?...?=`) -> HTTP `400` (`-32020 HeaderMismatch`) |
+| Discovery & Subscriptions | `tools/list` + `GET /mcp` SSE | `server/discover` + `POST /mcp` `subscriptions/listen` SSE (no `op_lock` deadlock; `:` comments ignored) |
+| MRTR (`input_required`) | Absent `resultType` treated as `"complete"` | Stage 1B taint inspection on `inputRequests` (`tools/call`, `prompts/get`, `resources/read`); `requestState` preserved verbatim |
 
 ## Security Pipeline
 

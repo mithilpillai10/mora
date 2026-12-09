@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -34,19 +37,35 @@ from tripwire.downstream_env import (
     passthrough_credentials,
     redact_diagnostics,
 )
-from tripwire.engine import MAX_ARGUMENT_BYTES, SessionEngine, policy_from_config
+from tripwire.engine import (
+    MAX_ARGUMENT_BYTES,
+    SessionEngine,
+    SharedCatalogState,
+    StaleCatalogError,
+    policy_from_config,
+)
 from tripwire.policy import Policy
+from tripwire.tool_integrity import x_mcp_header_map
 from tripwire.tool_profiles import ToolPolicyProfile
 
 log = logging.getLogger("tripwire.http_proxy")
 
 MCP_SESSION_ID_HEADER = "Mcp-Session-Id"
 MCP_PROTOCOL_VERSION_HEADER = "Mcp-Protocol-Version"
+MCP_METHOD_HEADER = "Mcp-Method"
+MCP_NAME_HEADER = "Mcp-Name"
+MCP_PARAM_HEADER_PREFIX = "Mcp-Param-"
 LAST_EVENT_ID_HEADER = "Last-Event-ID"
+MODERN_PROTOCOL_VERSION = "2026-07-28"
+JSONRPC_HEADER_MISMATCH = -32020
+PROTOCOL_VERSION_META_KEY = "io.modelcontextprotocol/protocolVersion"
+CLIENT_INFO_META_KEY = "io.modelcontextprotocol/clientInfo"
+SUBSCRIPTION_ID_META_KEY = "io.modelcontextprotocol/subscriptionId"
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 DEFAULT_MAX_SESSIONS = 256
+DEFAULT_MAX_STREAMS_PER_PRINCIPAL = 4
 DEFAULT_SESSION_TTL_S = 1800.0
 DEFAULT_MAX_SSE_FRAME_BYTES = 2 * 1024 * 1024  # 2 MiB
 DEFAULT_STREAM_TIMEOUT_S = 300.0
@@ -57,6 +76,15 @@ _SESSION_ID_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z_]{1,128}$")
 _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+_PROTOCOL_VERSION_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_B64_SENTINEL_RE = re.compile(r"^=\?base64\?(?P<payload>.*)\?=$")
+_CANONICAL_DECIMAL_RE = re.compile(r"^-?[0-9]+(\.[0-9]+)?$")
+_NAME_BEARING_METHODS: dict[str, str] = {
+    "tools/call": "name",
+    "resources/read": "uri",
+    "prompts/get": "name",
+}
+_MRTR_SUPPORTED_METHODS = frozenset({"tools/call", "prompts/get", "resources/read"})
 
 
 class HttpProxyConfigError(ValueError):
@@ -242,6 +270,8 @@ class HttpProxyConfig:
     proxy_token: str | None = None
     allow_insecure_upstream: bool = False
     max_sessions: int = DEFAULT_MAX_SESSIONS
+    max_streams_per_principal: int = DEFAULT_MAX_STREAMS_PER_PRINCIPAL
+    max_active_streams: int | None = None
     session_ttl_s: float = DEFAULT_SESSION_TTL_S
     max_argument_bytes: int = MAX_ARGUMENT_BYTES
     max_sse_frame_bytes: int = DEFAULT_MAX_SSE_FRAME_BYTES
@@ -261,6 +291,12 @@ class HttpProxyConfig:
                 raise HttpProxyConfigError(f"Invalid allowed origin: {origin!r}")
         if type(self.max_sessions) is not int or self.max_sessions < 1:
             raise HttpProxyConfigError("max_sessions must be a positive integer")
+        if type(self.max_streams_per_principal) is not int or self.max_streams_per_principal < 1:
+            raise HttpProxyConfigError("max_streams_per_principal must be a positive integer")
+        if self.max_active_streams is None:
+            self.max_active_streams = self.max_sessions
+        elif type(self.max_active_streams) is not int or self.max_active_streams < 1:
+            raise HttpProxyConfigError("max_active_streams must be a positive integer")
         if not math.isfinite(self.session_ttl_s) or self.session_ttl_s <= 0:
             raise HttpProxyConfigError("session_ttl_s must be positive and finite")
         if type(self.max_argument_bytes) is not int or self.max_argument_bytes < 1:
@@ -314,15 +350,18 @@ class PendingRequest:
     method: str
     call: ToolCall | None = None
     cursor: str | None = None
+    expected_generations: tuple[int, int] | None = None
 
 
 @dataclass
 class SessionState:
-    """Isolated per-client-session state for HTTP / SSE proxy."""
+    """Isolated per-client-session or Modern principal state for HTTP / SSE proxy."""
 
     proxy_session_id: str
     engine: SessionEngine
     upstream_session_id: str | None = None
+    is_modern: bool = False
+    active_streams: int = 0
     op_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending_lock: threading.RLock = field(default_factory=threading.RLock)
     pending_requests: dict[tuple[str, str | int], PendingRequest] = field(default_factory=dict)
@@ -364,7 +403,7 @@ class SessionState:
 
 
 class SessionManager:
-    """Thread-safe bounded registry of isolated MCP sessions with idle TTL eviction."""
+    """Thread-safe bounded registry of Legacy sessions and Modern principal buckets with idle TTL eviction."""
 
     def __init__(
         self,
@@ -378,29 +417,33 @@ class SessionManager:
         self._credentials = credentials
         self._lock = threading.RLock()
         self._sessions: dict[str, SessionState] = {}
+        self._principals: dict[str, SessionState] = {}
+        self._active_streams: int = 0
+        self.modern_catalog = SharedCatalogState()
 
     def _evict_expired_locked(self, now: float) -> None:
         ttl = self._cfg.session_ttl_s
-        expired = [
-            sid for sid, state in self._sessions.items()
-            if (now - state.engine.last_activity) > ttl
-        ]
-        for sid in expired:
-            state = self._sessions.get(sid)
-            if state is not None:
-                state.cancel_active_scopes()
-                self._sessions.pop(sid, None)
+        for registry in (self._sessions, self._principals):
+            expired = [
+                key for key, state in registry.items()
+                if (now - state.engine.last_activity) > ttl
+            ]
+            for key in expired:
+                state = registry.get(key)
+                if state is not None:
+                    state.cancel_active_scopes()
+                    registry.pop(key, None)
 
     def active_count(self) -> int:
         with self._lock:
             self._evict_expired_locked(time.monotonic())
-            return len(self._sessions)
+            return len(self._sessions) + len(self._principals)
 
     def create_session(self) -> SessionState:
         now = time.monotonic()
         with self._lock:
             self._evict_expired_locked(now)
-            if len(self._sessions) >= self._cfg.max_sessions:
+            if len(self._sessions) + len(self._principals) >= self._cfg.max_sessions:
                 raise SessionCapacityError("Maximum active proxy sessions reached")
             proxy_sid = secrets.token_urlsafe(32)
             assert self._cfg.policy is not None
@@ -416,9 +459,82 @@ class SessionManager:
                 credentials=self._credentials,
                 events_path=self._cfg.events_path,
             )
-            state = SessionState(proxy_session_id=proxy_sid, engine=engine)
+            state = SessionState(proxy_session_id=proxy_sid, engine=engine, is_modern=False)
             self._sessions[proxy_sid] = state
             return state
+
+    def get_or_create_principal(self, principal_key: str) -> tuple[SessionState, bool]:
+        """Return or allocate a bounded principal bucket sharing the server-scoped Modern Stage 0A catalog."""
+        now = time.monotonic()
+        with self._lock:
+            self._evict_expired_locked(now)
+            existing = self._principals.get(principal_key)
+            if existing is not None and not existing.closed:
+                existing.engine.touch()
+                return existing, False
+            if len(self._sessions) + len(self._principals) >= self._cfg.max_sessions:
+                raise SessionCapacityError("Maximum active proxy sessions reached")
+            principal_sid = f"modern-{hashlib.sha256(principal_key.encode('utf-8')).hexdigest()[:24]}"
+            assert self._cfg.policy is not None
+            engine = SessionEngine(
+                policy=self._cfg.policy,
+                profile=self._cfg.profile,
+                session_id=principal_sid,
+                scenario_id=os.getenv("TRIPWIRE_SCENARIO_ID", ""),
+                task=os.getenv("TRIPWIRE_TASK", ""),
+                is_gateway_mode=True,
+                require_catalog_before_call=True,
+                audit_chain=self._audit_writer,
+                credentials=self._credentials,
+                events_path=self._cfg.events_path,
+                catalog=self.modern_catalog,
+            )
+            state = SessionState(proxy_session_id=principal_sid, engine=engine, is_modern=True)
+            self._principals[principal_key] = state
+            return state, True
+
+    def release_principal(self, principal_key: str) -> SessionState | None:
+        """Immediately cancel and remove a principal bucket (e.g. failed initial POST)."""
+        with self._lock:
+            state = self._principals.pop(principal_key, None)
+            if state is not None:
+                state.cancel_active_scopes()
+            return state
+
+    def cancel_all_active_scopes(self) -> None:
+        """Cancel all active SSE/request scopes across Legacy sessions and Modern principals."""
+        with self._lock:
+            for state in list(self._sessions.values()) + list(self._principals.values()):
+                state.cancel_active_scopes()
+
+    def acquire_stream_permit(self, session: SessionState) -> tuple[bool, int, str]:
+        """Atomically acquire a bounded per-principal and global subscription stream permit."""
+        with self._lock:
+            if session.closed:
+                return False, 404, "Session terminated"
+            if session.active_streams >= self._cfg.max_streams_per_principal:
+                return False, 429, "Too many concurrent subscription streams for principal"
+            assert self._cfg.max_active_streams is not None
+            if self._active_streams >= self._cfg.max_active_streams:
+                return False, 503, "Maximum concurrent subscription streams reached"
+            session.active_streams += 1
+            self._active_streams += 1
+            return True, 200, ""
+
+    def release_stream_permit(self, session: SessionState) -> None:
+        """Release a previously acquired subscription stream permit."""
+        with self._lock:
+            if session.active_streams > 0:
+                session.active_streams -= 1
+            if self._active_streams > 0:
+                self._active_streams -= 1
+
+    def invalidate_all_modern_catalogs(self) -> None:
+        """Invalidate both the shared Modern catalog and every principal's private catalog."""
+        with self._lock:
+            self.modern_catalog.on_tools_list_changed()
+            for state in list(self._principals.values()):
+                state.engine.on_tools_list_changed()
 
     def get_session(self, session_id: str) -> SessionState | None:
         if not _is_valid_session_id(session_id):
@@ -460,18 +576,48 @@ class SessionManager:
             return state
 
 
+def _validate_caching_metadata(result: Mapping[str, Any]) -> tuple[int | None, str | None]:
+    """Validate optional 2026-07-28 ``ttlMs`` and ``cacheScope`` fields on cacheable results."""
+    ttl_ms: int | None = None
+    if "ttlMs" in result and result["ttlMs"] is not None:
+        raw_ttl = result["ttlMs"]
+        if type(raw_ttl) is not int or raw_ttl < 0:
+            raise SSEInspectionError("Invalid ttlMs in upstream result")
+        ttl_ms = raw_ttl
+    cache_scope: str | None = None
+    if "cacheScope" in result and result["cacheScope"] is not None:
+        raw_scope = result["cacheScope"]
+        if raw_scope not in ("public", "private"):
+            raise SSEInspectionError("Invalid cacheScope in upstream result")
+        cache_scope = raw_scope
+    return ttl_ms, cache_scope
+
+
 def _inspect_upstream_jsonrpc_item(
     msg: Any,
     session: SessionState,
+    *,
+    sessions: SessionManager | None = None,
 ) -> Any:
-    """Apply Stage 0A / Stage 1B / list_changed / typed correlation to an upstream message."""
+    """Apply Stage 0A / Stage 1B / list_changed / MRTR / typed correlation to an upstream message."""
     if not isinstance(msg, dict):
         raise SSEInspectionError("Upstream JSON-RPC message must be an object")
 
     method = msg.get("method")
     if method == "notifications/tools/list_changed":
-        session.engine.on_tools_list_changed(msg)
-        return {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+        if session.is_modern and sessions is not None:
+            sessions.invalidate_all_modern_catalogs()
+        else:
+            session.engine.on_tools_list_changed(msg)
+        canonical: dict[str, Any] = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+        params = msg.get("params")
+        if isinstance(params, Mapping):
+            meta = params.get("_meta")
+            if isinstance(meta, Mapping) and SUBSCRIPTION_ID_META_KEY in meta:
+                sub_id = meta[SUBSCRIPTION_ID_META_KEY]
+                if _is_valid_rpc_id(sub_id):
+                    canonical["params"] = {"_meta": {SUBSCRIPTION_ID_META_KEY: sub_id}}
+        return canonical
 
     has_result = "result" in msg
     has_error = "error" in msg
@@ -485,18 +631,60 @@ def _inspect_upstream_jsonrpc_item(
 
         if has_result and not has_error:
             result = msg["result"]
+            if isinstance(result, dict):
+                raw_result_type = result.get("resultType")
+                if raw_result_type is not None and not isinstance(raw_result_type, str):
+                    raise SSEInspectionError("Invalid resultType in upstream result")
+                result_type = raw_result_type if raw_result_type is not None else "complete"
+                if result_type == "input_required":
+                    if pending.method not in _MRTR_SUPPORTED_METHODS:
+                        raise SSEInspectionError(
+                            f"Unsupported method {pending.method!r} returned resultType 'input_required'"
+                        )
+                    input_reqs = result.get("inputRequests")
+                    req_state = result.get("requestState")
+                    if input_reqs is None and req_state is None:
+                        raise SSEInspectionError("input_required result must carry inputRequests or requestState")
+                    if input_reqs is not None and not isinstance(input_reqs, dict):
+                        raise SSEInspectionError("Malformed inputRequests in input_required result")
+                    if req_state is not None and not isinstance(req_state, str):
+                        raise SSEInspectionError("Malformed requestState in input_required result")
+                    if (
+                        req_state is not None
+                        and session.engine.credentials
+                        and session.engine.redact_payload(req_state) != req_state
+                    ):
+                        raise SSEInspectionError(
+                            "Upstream requestState contains protected credential material"
+                        )
+                    try:
+                        inspected_mrtr = session.engine.record_input_required_result(
+                            pending.method, pending.call, result
+                        )
+                    except ValueError as exc:
+                        raise SSEInspectionError(str(exc)) from exc
+                    msg = {**msg, "result": inspected_mrtr}
+                    return session.engine.redact_payload(msg)
+
             if pending.method == "tools/list":
                 if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
                     raise SSEInspectionError("Malformed upstream tools/list result")
                 next_cursor = result.get("nextCursor")
                 if next_cursor is not None and not isinstance(next_cursor, str):
                     raise SSEInspectionError("Invalid nextCursor in upstream tools/list result")
-                inspected_tools = session.engine.process_tools_list_page(
-                    result["tools"],
-                    cursor=pending.cursor,
-                    next_cursor=next_cursor,
-                    emit_audit=True,
-                )
+                ttl_ms, cache_scope = _validate_caching_metadata(result)
+                try:
+                    inspected_tools = session.engine.process_tools_list_page(
+                        result["tools"],
+                        cursor=pending.cursor,
+                        next_cursor=next_cursor,
+                        emit_audit=True,
+                        ttl_ms=ttl_ms,
+                        cache_scope=cache_scope,
+                        expected_generations=pending.expected_generations,
+                    )
+                except ValueError as exc:
+                    raise SSEInspectionError(str(exc)) from exc
                 updated_result = dict(result)
                 updated_result["tools"] = inspected_tools
                 msg = {**msg, "result": updated_result}
@@ -505,6 +693,16 @@ def _inspect_upstream_jsonrpc_item(
                     raise SSEInspectionError("Missing call context for tools/call response")
                 inspected_result = session.engine.record_tool_result(pending.call, result)
                 msg = {**msg, "result": inspected_result}
+            elif pending.method == "server/discover":
+                if not isinstance(result, dict):
+                    raise SSEInspectionError("Malformed upstream server/discover result")
+                _validate_caching_metadata(result)
+                supported_vers = result.get("supportedVersions")
+                if supported_vers is not None and (
+                    not isinstance(supported_vers, list)
+                    or not all(isinstance(v, str) for v in supported_vers)
+                ):
+                    raise SSEInspectionError("Malformed supportedVersions in upstream server/discover result")
 
     return session.engine.redact_payload(msg)
 
@@ -512,12 +710,14 @@ def _inspect_upstream_jsonrpc_item(
 def _inspect_upstream_payload(
     payload: Any,
     session: SessionState,
+    *,
+    sessions: SessionManager | None = None,
 ) -> Any:
     if isinstance(payload, list):
         if not payload:
             raise SSEInspectionError("Upstream returned an empty JSON-RPC batch")
-        return [_inspect_upstream_jsonrpc_item(item, session) for item in payload]
-    return _inspect_upstream_jsonrpc_item(payload, session)
+        return [_inspect_upstream_jsonrpc_item(item, session, sessions=sessions) for item in payload]
+    return _inspect_upstream_jsonrpc_item(payload, session, sessions=sessions)
 
 
 @dataclass
@@ -531,6 +731,8 @@ class _SSEFrame:
 def _render_inspected_sse_frame(
     frame: _SSEFrame,
     session: SessionState,
+    *,
+    sessions: SessionManager | None = None,
 ) -> bytes | None:
     """Inspect a parsed SSE frame's JSON-RPC data and re-serialize safely."""
     if not frame.data_lines:
@@ -539,7 +741,7 @@ def _render_inspected_sse_frame(
     if not raw_data.strip():
         return None
     parsed = _strict_json_loads(raw_data.encode("utf-8"))
-    inspected = _inspect_upstream_payload(parsed, session)
+    inspected = _inspect_upstream_payload(parsed, session, sessions=sessions)
     serialized = json.dumps(inspected, ensure_ascii=False, allow_nan=False)
 
     parts: list[str] = []
@@ -558,8 +760,11 @@ def _render_inspected_sse_frame(
 async def _iter_bounded_sse_frames(
     byte_iter: AsyncIterator[bytes],
     max_frame_bytes: int,
+    *,
+    deadline: float | None = None,
+    max_comment_bytes: int | None = None,
 ) -> AsyncIterator[_SSEFrame]:
-    """Incrementally parse CR/LF/CRLF SSE lines with a strict per-frame byte cap.
+    """Incrementally parse CR/LF/CRLF SSE lines with strict per-line, per-frame, comment, and deadline caps.
 
     Incomplete trailing events at EOF without a terminating blank line are discarded.
     """
@@ -568,15 +773,18 @@ async def _iter_bounded_sse_frames(
     frame_bytes = 0
     has_frame_content = False
     pending_cr = False
+    consecutive_comment_bytes = 0
+    comment_cap = max_comment_bytes if max_comment_bytes is not None else max_frame_bytes * 8
 
     def _consume_line(raw_line: bytes) -> _SSEFrame | None:
-        nonlocal frame, frame_bytes, has_frame_content
+        nonlocal frame, frame_bytes, has_frame_content, consecutive_comment_bytes
         if not raw_line:
             if has_frame_content:
                 completed = frame
                 frame = _SSEFrame()
                 frame_bytes = 0
                 has_frame_content = False
+                consecutive_comment_bytes = 0
                 return completed
             frame_bytes = 0
             return None
@@ -586,9 +794,13 @@ async def _iter_bounded_sse_frames(
         except UnicodeDecodeError as exc:
             raise SSEInspectionError("SSE frame contains invalid UTF-8") from exc
 
-        has_frame_content = True
         if text.startswith(":"):
+            consecutive_comment_bytes += len(raw_line) + 1
+            if consecutive_comment_bytes > comment_cap:
+                raise SSEInspectionError("Upstream SSE comment stream exceeded maximum buffer size")
+            frame_bytes = max(0, frame_bytes - len(raw_line) - 1)
             return None
+        has_frame_content = True
         if ":" in text:
             field_name, value = text.split(":", 1)
             if value.startswith(" "):
@@ -607,6 +819,8 @@ async def _iter_bounded_sse_frames(
         return None
 
     async for chunk in byte_iter:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("Upstream SSE stream exceeded deadline")
         if not chunk:
             continue
         pos = 0
@@ -617,6 +831,8 @@ async def _iter_bounded_sse_frames(
                 pos = 1
 
         while pos < chunk_len:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Upstream SSE stream exceeded deadline")
             b = chunk[pos]
             if b == 13 or b == 10:  # \r or \n
                 frame_bytes += 1
@@ -647,6 +863,8 @@ async def _iter_bounded_sse_frames(
                 end = min(next_cr, next_lf)
 
             segment_len = end - pos
+            if len(line_buf) + segment_len > max_frame_bytes:
+                raise SSEInspectionError("Upstream SSE line exceeded maximum buffer size")
             frame_bytes += segment_len
             if frame_bytes > max_frame_bytes:
                 raise SSEInspectionError("Upstream SSE frame exceeded maximum buffer size")
@@ -716,7 +934,7 @@ def _validate_jsonrpc_message(item: Any) -> tuple[bool, str]:
         method = item.get("method")
         if not isinstance(method, str) or not method:
             return False, "JSON-RPC method must be a non-empty string"
-        if method in ("tools/list", "tools/call"):
+        if method in ("tools/list", "tools/call", "server/discover", "subscriptions/listen"):
             if not has_id or not _is_valid_rpc_id(req_id):
                 return False, f"{method} requires a non-null string or integer JSON-RPC id"
         elif has_id and not _is_valid_rpc_id(req_id):
@@ -731,6 +949,321 @@ def _validate_jsonrpc_message(item: Any) -> tuple[bool, str]:
     return False, "JSON-RPC message missing method or response payload"
 
 
+def _is_modern_protocol_version(value: Any) -> bool:
+    return isinstance(value, str) and bool(_PROTOCOL_VERSION_RE.fullmatch(value)) and value >= MODERN_PROTOCOL_VERSION
+
+
+def _is_modern_request(request: Request, items: list[dict[str, Any]]) -> bool:
+    """Detect whether a POST /mcp request targets Modern (2026-07-28+) or Legacy MCP."""
+    for val in request.headers.getlist(MCP_PROTOCOL_VERSION_HEADER):
+        if _is_modern_protocol_version(val):
+            return True
+    for item in items:
+        params = item.get("params")
+        if isinstance(params, dict):
+            meta = params.get("_meta")
+            if isinstance(meta, dict) and _is_modern_protocol_version(meta.get(PROTOCOL_VERSION_META_KEY)):
+                return True
+    return False
+
+
+def _decode_sep2243_header_value(raw: str) -> tuple[bool, str | None]:
+    """Decode plain or ``=?base64?...?=`` SEP-2243 header value, rejecting invalid Base64 and controls."""
+    if not isinstance(raw, str) or _CONTROL_CHARS_RE.search(raw):
+        return False, None
+    if raw.lower().startswith("=?base64?"):
+        match = _B64_SENTINEL_RE.fullmatch(raw)
+        if match is None:
+            return False, None
+        payload = match.group("payload")
+        try:
+            decoded_bytes = base64.b64decode(payload, validate=True)
+        except (binascii.Error, ValueError):
+            return False, None
+        if base64.b64encode(decoded_bytes).decode("ascii") != payload:
+            return False, None
+        try:
+            decoded_text = decoded_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            return False, None
+        if _CONTROL_CHARS_RE.search(decoded_text):
+            return False, None
+        return True, decoded_text
+    return True, raw
+
+
+def _render_header_scalar(value: Any) -> str | None:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if not isinstance(value, (str, int, float)):
+        return None
+    try:
+        return str(value)
+    except ValueError:
+        return None
+
+
+def _mcp_param_matches(prop_type: str | None, arg_val: Any, rendered: str, decoded: str) -> bool:
+    if (
+        prop_type == "integer"
+        and not isinstance(arg_val, bool)
+        and (isinstance(arg_val, int) or (isinstance(arg_val, float) and arg_val.is_integer()))
+        and _CANONICAL_DECIMAL_RE.fullmatch(decoded) is not None
+    ):
+        whole, _, fraction = decoded.partition(".")
+        if fraction and set(fraction) != {"0"}:
+            return False
+        try:
+            return int(whole) == int(arg_val)
+        except ValueError:
+            return False
+    return decoded == rendered
+
+
+def _value_at_path(arguments: Mapping[str, Any], path: tuple[str, ...]) -> Any:
+    node: Any = arguments
+    for key in path:
+        if not isinstance(node, Mapping):
+            return None
+        node = node.get(key)
+    return node
+
+
+def _header_mismatch_response(req_id: Any, reason: str) -> JSONResponse:
+    return JSONResponse(
+        _jsonrpc_error_obj(
+            req_id,
+            JSONRPC_HEADER_MISMATCH,
+            f"HeaderMismatch: {reason}",
+            data={"error": "HeaderMismatch", "reason": reason},
+        ),
+        status_code=400,
+    )
+
+
+@dataclass(frozen=True)
+class _ParsedModernHeaders:
+    base_headers: dict[str, str]
+    raw_param_values: dict[str, str]
+    decoded_param_values: dict[str, str]
+    param_header_names: dict[str, str]
+
+
+def _validate_modern_standard_headers(
+    request: Request,
+    item: dict[str, Any],
+) -> tuple[_ParsedModernHeaders | None, JSONResponse | None]:
+    """Validate SEP-2243 routing headers, MRTR retry structure, and raw ``Mcp-Param-*`` syntax."""
+    req_id = item.get("id")
+    method = item.get("method")
+    params = item.get("params")
+
+    proto_vals = request.headers.getlist(MCP_PROTOCOL_VERSION_HEADER)
+    if len(proto_vals) != 1:
+        return None, _header_mismatch_response(req_id, "Missing or duplicate MCP-Protocol-Version header")
+    proto_ver = proto_vals[0]
+    if _CONTROL_CHARS_RE.search(proto_ver) or not _is_modern_protocol_version(proto_ver):
+        return None, _header_mismatch_response(req_id, "Invalid MCP-Protocol-Version header")
+
+    if isinstance(params, Mapping):
+        meta = params.get("_meta")
+        if isinstance(meta, Mapping) and PROTOCOL_VERSION_META_KEY in meta:
+            if meta[PROTOCOL_VERSION_META_KEY] != proto_ver:
+                return None, _header_mismatch_response(
+                    req_id, "MCP-Protocol-Version does not match params._meta protocolVersion"
+                )
+
+    method_vals = request.headers.getlist(MCP_METHOD_HEADER)
+    if len(method_vals) != 1:
+        return None, _header_mismatch_response(req_id, "Missing or duplicate Mcp-Method header")
+    hdr_method = method_vals[0]
+    if _CONTROL_CHARS_RE.search(hdr_method) or hdr_method != method:
+        return None, _header_mismatch_response(req_id, "Mcp-Method header does not match JSON-RPC method")
+
+    name_vals = request.headers.getlist(MCP_NAME_HEADER)
+    if len(name_vals) > 1:
+        return None, _header_mismatch_response(req_id, "Duplicate Mcp-Name header")
+
+    validated_headers: dict[str, str] = {
+        MCP_PROTOCOL_VERSION_HEADER: proto_ver,
+        MCP_METHOD_HEADER: hdr_method,
+    }
+
+    name_key = _NAME_BEARING_METHODS.get(method) if isinstance(method, str) else None
+    raw_name = name_vals[0] if name_vals else None
+    if name_key is not None:
+        if raw_name is None:
+            return None, _header_mismatch_response(req_id, f"Mcp-Name header is required for {method}")
+        ok_name, decoded_name = _decode_sep2243_header_value(raw_name)
+        if not ok_name or decoded_name is None:
+            return None, _header_mismatch_response(req_id, "Malformed Mcp-Name header")
+        expected_name = params.get(name_key) if isinstance(params, Mapping) else None
+        if not isinstance(expected_name, str) or not expected_name or decoded_name != expected_name:
+            return None, _header_mismatch_response(
+                req_id, f"Mcp-Name header does not match params.{name_key}"
+            )
+        validated_headers[MCP_NAME_HEADER] = raw_name
+    elif raw_name is not None:
+        ok_name, _ = _decode_sep2243_header_value(raw_name)
+        if not ok_name:
+            return None, _header_mismatch_response(req_id, "Malformed Mcp-Name header")
+        validated_headers[MCP_NAME_HEADER] = raw_name
+
+    # Validate MRTR retry payload shapes early (fail closed with 400).
+    if isinstance(params, Mapping):
+        if "inputResponses" in params and params["inputResponses"] is not None:
+            if method not in _MRTR_SUPPORTED_METHODS:
+                return None, JSONResponse(
+                    _jsonrpc_error_obj(req_id, -32602, f"inputResponses not supported for method {method!r}"),
+                    status_code=400,
+                )
+            ir = params["inputResponses"]
+            if not isinstance(ir, Mapping) or not ir:
+                return None, JSONResponse(
+                    _jsonrpc_error_obj(req_id, -32602, "params.inputResponses must be a non-empty object"),
+                    status_code=400,
+                )
+            for ir_key, ir_val in ir.items():
+                if not isinstance(ir_key, str) or not ir_key or not isinstance(ir_val, Mapping) or not ir_val:
+                    return None, JSONResponse(
+                        _jsonrpc_error_obj(req_id, -32602, "Each params.inputResponses entry must be a non-empty object"),
+                        status_code=400,
+                    )
+        if "requestState" in params and params["requestState"] is not None:
+            if method not in _MRTR_SUPPORTED_METHODS or not isinstance(params["requestState"], str):
+                return None, JSONResponse(
+                    _jsonrpc_error_obj(req_id, -32602, "Invalid params.requestState"),
+                    status_code=400,
+                )
+
+    # Collect and decode all Mcp-Param-* headers case-insensitively while detecting duplicates.
+    raw_param_values: dict[str, str] = {}
+    decoded_param_values: dict[str, str] = {}
+    param_header_names: dict[str, str] = {}
+    for raw_k, raw_v in request.headers.raw:
+        k_str = raw_k.decode("latin-1")
+        v_str = raw_v.decode("latin-1")
+        if k_str.lower().startswith("mcp-param-"):
+            suffix = k_str[len("mcp-param-"):]
+            suffix_lower = suffix.lower()
+            if not suffix or not _HEADER_NAME_RE.fullmatch(suffix):
+                return None, _header_mismatch_response(req_id, f"Invalid header name {k_str}")
+            if suffix_lower in raw_param_values:
+                return None, _header_mismatch_response(req_id, f"Duplicate {k_str} header")
+            ok_param, decoded_param = _decode_sep2243_header_value(v_str)
+            if not ok_param or decoded_param is None:
+                return None, _header_mismatch_response(req_id, f"Malformed {k_str} header")
+            raw_param_values[suffix_lower] = v_str
+            decoded_param_values[suffix_lower] = decoded_param
+            param_header_names[suffix_lower] = suffix
+
+    if method != "tools/call" and raw_param_values:
+        return None, _header_mismatch_response(
+            req_id, "Mcp-Param-* headers are only valid on tools/call requests"
+        )
+
+    return _ParsedModernHeaders(
+        base_headers=validated_headers,
+        raw_param_values=raw_param_values,
+        decoded_param_values=decoded_param_values,
+        param_header_names=param_header_names,
+    ), None
+
+
+def _validate_modern_param_headers(
+    item: dict[str, Any],
+    parsed_headers: _ParsedModernHeaders,
+    catalog: SharedCatalogState,
+) -> tuple[int, dict[str, str] | None, JSONResponse | None]:
+    """Cross-check ``Mcp-Param-*`` headers against pinned schema & body inside ``op_lock``."""
+    req_id = item.get("id")
+    params = item.get("params")
+    tool_name = params.get("name") if isinstance(params, Mapping) else None
+    raw_args = params.get("arguments") if isinstance(params, Mapping) else None
+    if raw_args is None:
+        arguments: dict[str, Any] = {}
+    elif isinstance(raw_args, Mapping):
+        arguments = dict(raw_args)
+    else:
+        arguments = {}
+
+    cat_gen, pinned_schema = (
+        catalog.get_tool_schema_with_generation(tool_name)
+        if isinstance(tool_name, str)
+        else (catalog.generation, None)
+    )
+    annotated = x_mcp_header_map(pinned_schema) if pinned_schema is not None else {}
+    checked_param_keys: set[str] = set()
+    param_headers: dict[str, str] = {}
+
+    for prop_path, (token, prop_type) in annotated.items():
+        key_lower = token.lower()
+        checked_param_keys.add(key_lower)
+        arg_val = _value_at_path(arguments, prop_path)
+        raw_hdr = parsed_headers.raw_param_values.get(key_lower)
+        decoded_hdr = parsed_headers.decoded_param_values.get(key_lower)
+        header_wire_name = f"{MCP_PARAM_HEADER_PREFIX}{token}"
+
+        if arg_val is None:
+            if raw_hdr is not None:
+                return cat_gen, None, _header_mismatch_response(
+                    req_id, f"{header_wire_name} header present for absent argument"
+                )
+            continue
+
+        rendered = _render_header_scalar(arg_val)
+        if rendered is None or raw_hdr is None or decoded_hdr is None:
+            return cat_gen, None, _header_mismatch_response(
+                req_id, f"{header_wire_name} header missing or unrenderable for argument"
+            )
+        if not _mcp_param_matches(prop_type, arg_val, rendered, decoded_hdr):
+            return cat_gen, None, _header_mismatch_response(
+                req_id, f"{header_wire_name} header value does not match argument"
+            )
+        param_headers[header_wire_name] = raw_hdr
+
+    # Reject ambiguous case-colliding or ungrounded Mcp-Param-* headers.
+    lowered_arg_keys: dict[str, list[str]] = {}
+    for k in arguments:
+        if isinstance(k, str):
+            lowered_arg_keys.setdefault(k.lower(), []).append(k)
+
+    for suffix_lower, decoded_hdr in parsed_headers.decoded_param_values.items():
+        if suffix_lower in checked_param_keys:
+            continue
+        orig_suffix = parsed_headers.param_header_names[suffix_lower]
+        candidates = lowered_arg_keys.get(suffix_lower, [])
+        if len(candidates) > 1:
+            return cat_gen, None, _header_mismatch_response(
+                req_id, f"Ambiguous case-colliding body arguments for Mcp-Param-{orig_suffix}"
+            )
+        if len(candidates) != 1:
+            return cat_gen, None, _header_mismatch_response(
+                req_id, f"Mcp-Param-{orig_suffix} header does not match any body argument"
+            )
+        matched_key = candidates[0]
+        arg_val = arguments.get(matched_key)
+        rendered = _render_header_scalar(arg_val)
+        if arg_val is None or rendered is None or decoded_hdr != rendered:
+            return cat_gen, None, _header_mismatch_response(
+                req_id, f"Mcp-Param-{orig_suffix} header does not match body argument {matched_key!r}"
+            )
+        param_headers[f"{MCP_PARAM_HEADER_PREFIX}{matched_key}"] = parsed_headers.raw_param_values[suffix_lower]
+
+    return cat_gen, param_headers, None
+
+
+def _derive_modern_principal_key(request: Request) -> str:
+    """Derive a principal bucket key strictly from verified identity (Authorization hash or shared anonymous)."""
+    auth_header = request.headers.get("authorization")
+    if auth_header and auth_header.strip():
+        auth_hash = hashlib.sha256(auth_header.strip().encode("utf-8")).hexdigest()
+        return f"auth:{auth_hash}"
+    return "anonymous"
+
+
 def _build_upstream_headers(
     request: Request,
     cfg: HttpProxyConfig,
@@ -738,6 +1271,7 @@ def _build_upstream_headers(
     *,
     accept: str,
     content_type: str | None = None,
+    extra_headers: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     headers: dict[str, str] = {
         "Accept": accept,
@@ -745,14 +1279,20 @@ def _build_upstream_headers(
     }
     if content_type is not None:
         headers["Content-Type"] = content_type
-    proto_ver = request.headers.get(MCP_PROTOCOL_VERSION_HEADER)
-    if proto_ver and not _CONTROL_CHARS_RE.search(proto_ver):
-        headers[MCP_PROTOCOL_VERSION_HEADER] = proto_ver
-    last_event_id = request.headers.get(LAST_EVENT_ID_HEADER)
-    if last_event_id and not _CONTROL_CHARS_RE.search(last_event_id):
-        headers[LAST_EVENT_ID_HEADER] = last_event_id
-    if session.upstream_session_id:
-        headers[MCP_SESSION_ID_HEADER] = session.upstream_session_id
+    if session.is_modern:
+        # Modern 2026-07-28: forward validated SEP-2243 headers; never forward Mcp-Session-Id or Last-Event-ID.
+        if extra_headers:
+            for k, v in extra_headers.items():
+                headers[k] = v
+    else:
+        proto_ver = request.headers.get(MCP_PROTOCOL_VERSION_HEADER)
+        if proto_ver and not _CONTROL_CHARS_RE.search(proto_ver):
+            headers[MCP_PROTOCOL_VERSION_HEADER] = proto_ver
+        last_event_id = request.headers.get(LAST_EVENT_ID_HEADER)
+        if last_event_id and not _CONTROL_CHARS_RE.search(last_event_id):
+            headers[LAST_EVENT_ID_HEADER] = last_event_id
+        if session.upstream_session_id:
+            headers[MCP_SESSION_ID_HEADER] = session.upstream_session_id
     # Operator-configured upstream headers take precedence; never inherit client Authorization or Cookie.
     for k, v in cfg.upstream_headers.items():
         headers[k] = v
@@ -801,6 +1341,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         try:
             yield
         finally:
+            sessions.cancel_all_active_scopes()
             if owns_client:
                 await client.aclose()
             with anyio.CancelScope(shield=True):
@@ -817,6 +1358,8 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         *,
         allow_streaming_response: bool,
         release_lock_on_return: bool,
+        extra_headers: Mapping[str, str] | None = None,
+        on_stream_close: Any | None = None,
     ) -> Response | dict[str, Any] | list[dict[str, Any]] | None:
         """Forward one validated JSON-RPC message upstream and inspect the response."""
         forward_bytes = json.dumps(item, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -826,8 +1369,9 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             session,
             accept="application/json, text/event-stream",
             content_type="application/json",
+            extra_headers=extra_headers,
         )
-        resp_headers = {MCP_SESSION_ID_HEADER: session.proxy_session_id}
+        resp_headers = {} if session.is_modern else {MCP_SESSION_ID_HEADER: session.proxy_session_id}
         assert cfg.request_timeout_s is not None
 
         def _cleanup_pending() -> None:
@@ -884,20 +1428,25 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     headers=resp_headers,
                 )
 
-            upstream_sid = upstream_resp.headers.get(MCP_SESSION_ID_HEADER)
-            if upstream_sid and _is_valid_session_id(upstream_sid):
-                session.upstream_session_id = upstream_sid
+            if not session.is_modern:
+                upstream_sid = upstream_resp.headers.get(MCP_SESSION_ID_HEADER)
+                if upstream_sid and _is_valid_session_id(upstream_sid):
+                    session.upstream_session_id = upstream_sid
 
             content_type = (upstream_resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
 
             if upstream_resp.status_code in (202, 204):
-                # Keep pending_key registered for resumed GET /mcp correlation.
+                if session.is_modern:
+                    _cleanup_pending()
+                # Keep pending_key registered for resumed GET /mcp correlation in Legacy mode.
                 return Response(status_code=upstream_resp.status_code, headers=resp_headers)
 
             if content_type == "text/event-stream":
                 deadline = time.monotonic() + cfg.stream_timeout_s
                 frame_iter = _iter_bounded_sse_frames(
-                    upstream_resp.aiter_bytes(), cfg.max_sse_frame_bytes
+                    upstream_resp.aiter_bytes(),
+                    cfg.max_sse_frame_bytes,
+                    deadline=deadline,
                 ).__aiter__()
 
                 if not allow_streaming_response:
@@ -915,7 +1464,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                             if not raw_data.strip():
                                 continue
                             parsed_evt = _strict_json_loads(raw_data.encode("utf-8"))
-                            inspected_evt = _inspect_upstream_payload(parsed_evt, session)
+                            inspected_evt = _inspect_upstream_payload(parsed_evt, session, sessions=sessions)
                             if isinstance(inspected_evt, list):
                                 inspected_events.extend(inspected_evt)
                             elif isinstance(inspected_evt, dict):
@@ -943,7 +1492,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                             raise TimeoutError("Upstream SSE stream exceeded deadline")
                         with anyio.fail_after(remaining):
                             first_frame = await frame_iter.__anext__()
-                        rendered = _render_inspected_sse_frame(first_frame, session)
+                        rendered = _render_inspected_sse_frame(first_frame, session, sessions=sessions)
                         if rendered is not None:
                             initial_chunks.append(rendered)
                             break
@@ -978,7 +1527,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                                         frame = await frame_iter.__anext__()
                                     except StopAsyncIteration:
                                         break
-                                rendered_chunk = _render_inspected_sse_frame(frame, session)
+                                rendered_chunk = _render_inspected_sse_frame(frame, session, sessions=sessions)
                                 if rendered_chunk is not None:
                                     yield rendered_chunk
                     except TimeoutError:
@@ -992,11 +1541,15 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         err_event = _jsonrpc_error_obj(None, -32000, f"SSE stream failed closed: {safe_err}")
                         yield f"event: error\ndata: {json.dumps(err_event, ensure_ascii=False)}\n\n".encode("utf-8")
                     finally:
+                        if session.is_modern:
+                            _cleanup_pending()
                         session.exit_scope(stream_scope)
                         with anyio.CancelScope(shield=True):
                             await stream_ctx.__aexit__(None, None, None)
                         if release_lock_on_return and session.op_lock.locked():
                             session.op_lock.release()
+                        if on_stream_close is not None:
+                            on_stream_close()
 
                 cleanup_needed = False
                 return StreamingResponse(
@@ -1033,7 +1586,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
 
             try:
                 resp_json = _strict_json_loads(bytes(raw_resp))
-                inspected = _inspect_upstream_payload(resp_json, session)
+                inspected = _inspect_upstream_payload(resp_json, session, sessions=sessions)
             except (SSEInspectionError, ValueError) as exc:
                 _cleanup_pending()
                 safe_err = redact_diagnostics(str(exc), credentials)
@@ -1055,8 +1608,24 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 with anyio.CancelScope(shield=True):
                     await stream_ctx.__aexit__(None, None, None)
 
+    def _blocked_rpc_error(session: SessionState, req_id: Any, verdict: Verdict) -> dict[str, Any]:
+        return _jsonrpc_error_obj(
+            req_id,
+            -32003,
+            f"Error: tool call blocked by security policy ({verdict.detector}: {verdict.reason})",
+            data={
+                "action": verdict.action,
+                "detector": verdict.detector,
+                "reason": session.engine.redact_payload(verdict.reason),
+            },
+        )
+
     def _prepare_item(
-        session: SessionState, item: dict[str, Any]
+        session: SessionState,
+        item: dict[str, Any],
+        *,
+        expected_catalog: SharedCatalogState | None = None,
+        expected_generation: int | None = None,
     ) -> tuple[dict[str, Any] | None, tuple[str, str | int] | None, dict[str, Any] | None]:
         """Run Stage 0A/0B/1A/1B/2 pre-forwarding checks for one validated JSON-RPC item."""
         method = item.get("method")
@@ -1082,27 +1651,49 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 session_id=session.engine.session_id,
                 task=session.engine.task,
             )
-            decision = session.engine.evaluate_call(call)
+            decision = session.engine.evaluate_call(
+                call,
+                expected_catalog=expected_catalog,
+                expected_generation=expected_generation,
+            )
             if not decision.should_forward:
-                verdict: Verdict = decision.verdict
-                return (
-                    _jsonrpc_error_obj(
-                        req_id,
-                        -32003,
-                        f"Error: tool call blocked by security policy ({verdict.detector}: {verdict.reason})",
-                        data={
-                            "action": verdict.action,
-                            "detector": verdict.detector,
-                            "reason": session.engine.redact_payload(verdict.reason),
-                        },
-                    ),
-                    None,
-                    None,
+                return _blocked_rpc_error(session, req_id, decision.verdict), None, None
+
+            input_responses = params.get("inputResponses")
+            if isinstance(input_responses, Mapping):
+                try:
+                    combined_bytes = len(
+                        json.dumps({"arguments": tool_args, "inputResponses": dict(input_responses)}).encode("utf-8")
+                    )
+                except Exception:
+                    combined_bytes = MAX_ARGUMENT_BYTES + 1
+                ir_decision = session.engine.evaluate_input_responses(
+                    "tools/call",
+                    call.name,
+                    input_responses,
+                    combined_args_bytes=combined_bytes,
                 )
+                if not ir_decision.should_forward:
+                    return _blocked_rpc_error(session, req_id, ir_decision.verdict), None, None
+
             assert pending_key is not None
             if not session.register_pending(pending_key, PendingRequest(method="tools/call", call=call)):
                 raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
             return None, pending_key, item
+
+        if method in ("prompts/get", "resources/read"):
+            params = item.get("params")
+            if isinstance(params, Mapping):
+                input_responses = params.get("inputResponses")
+                if isinstance(input_responses, Mapping):
+                    target_name = params.get("name") if method == "prompts/get" else params.get("uri")
+                    ir_decision = session.engine.evaluate_input_responses(
+                        method,
+                        str(target_name or method),
+                        input_responses,
+                    )
+                    if not ir_decision.should_forward:
+                        return _blocked_rpc_error(session, req_id, ir_decision.verdict), None, None
 
         if method == "tools/list":
             params = item.get("params")
@@ -1116,7 +1707,11 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         return _jsonrpc_error_obj(req_id, -32602, "Invalid cursor for tools/list"), None, None
                     cursor = raw_cursor
             assert pending_key is not None
-            if not session.register_pending(pending_key, PendingRequest(method="tools/list", cursor=cursor)):
+            expected_gens = session.engine.snapshot_catalog_generations()
+            if not session.register_pending(
+                pending_key,
+                PendingRequest(method="tools/list", cursor=cursor, expected_generations=expected_gens),
+            ):
                 raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
             return None, pending_key, item
 
@@ -1131,18 +1726,38 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         items: list[dict[str, Any]],
         *,
         is_batch: bool,
+        parsed_modern_headers: _ParsedModernHeaders | None = None,
     ) -> Response:
-        resp_headers = {MCP_SESSION_ID_HEADER: session.proxy_session_id}
+        resp_headers = {} if session.is_modern else {MCP_SESSION_ID_HEADER: session.proxy_session_id}
         post_scope = anyio.CancelScope()
         lock_acquired = False
         lock_handed_off = False
+        is_subscriptions_listen = (
+            session.is_modern and not is_batch and items[0].get("method") == "subscriptions/listen"
+        )
+        permit_acquired = False
+        permit_handed_off = False
+        permit_released = False
+
+        def _release_permit_once() -> None:
+            nonlocal permit_released
+            if permit_acquired and not permit_released:
+                permit_released = True
+                sessions.release_stream_permit(session)
 
         with post_scope:
             if not session.enter_scope(post_scope):
                 return JSONResponse({"error": "Session not found"}, status_code=404)
             try:
-                await session.op_lock.acquire()
-                lock_acquired = True
+                if is_subscriptions_listen:
+                    ok_permit, permit_status, permit_msg = sessions.acquire_stream_permit(session)
+                    if not ok_permit:
+                        return JSONResponse({"error": permit_msg}, status_code=permit_status)
+                    permit_acquired = True
+                else:
+                    await session.op_lock.acquire()
+                    lock_acquired = True
+
                 if session.closed:
                     return JSONResponse({"error": "Session terminated"}, status_code=404)
 
@@ -1164,14 +1779,58 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
 
                 if not is_batch:
                     item = items[0]
-                    try:
-                        err_obj, pending_key, to_forward = _prepare_item(session, item)
-                    except ValueError as exc:
-                        return JSONResponse(
-                            _jsonrpc_error_obj(item.get("id"), -32600, str(exc)),
-                            status_code=400,
-                            headers=resp_headers,
-                        )
+                    effective_extra_headers: dict[str, str] | None = (
+                        dict(parsed_modern_headers.base_headers)
+                        if parsed_modern_headers is not None
+                        else None
+                    )
+                    err_obj: dict[str, Any] | None = None
+                    pending_key: tuple[str, str | int] | None = None
+                    to_forward: dict[str, Any] | None = None
+
+                    if session.is_modern and parsed_modern_headers is not None and item.get("method") == "tools/call":
+                        prepared_ok = False
+                        for _attempt in range(2):
+                            active_cat = session.engine.active_catalog()
+                            cat_gen, param_hdrs, mismatch_resp = _validate_modern_param_headers(
+                                item, parsed_modern_headers, active_cat
+                            )
+                            if mismatch_resp is not None:
+                                return mismatch_resp
+                            assert param_hdrs is not None
+                            try:
+                                err_obj, pending_key, to_forward = _prepare_item(
+                                    session,
+                                    item,
+                                    expected_catalog=active_cat,
+                                    expected_generation=cat_gen,
+                                )
+                            except StaleCatalogError:
+                                continue
+                            except ValueError as exc:
+                                return JSONResponse(
+                                    _jsonrpc_error_obj(item.get("id"), -32600, str(exc)),
+                                    status_code=400,
+                                    headers=resp_headers,
+                                )
+                            assert effective_extra_headers is not None
+                            effective_extra_headers.update(param_hdrs)
+                            prepared_ok = True
+                            break
+                        if not prepared_ok:
+                            return _header_mismatch_response(
+                                item.get("id"), "Catalog changed concurrently during header validation"
+                            )
+                    else:
+                        try:
+                            err_obj, pending_key, to_forward = _prepare_item(session, item)
+                        except ValueError as exc:
+                            return JSONResponse(
+                                _jsonrpc_error_obj(item.get("id"), -32600, str(exc)),
+                                status_code=400,
+                                headers=resp_headers,
+                            )
+
                     if err_obj is not None:
                         return JSONResponse(
                             session.engine.redact_payload(err_obj),
@@ -1185,10 +1844,15 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         to_forward,
                         pending_key,
                         allow_streaming_response=True,
-                        release_lock_on_return=True,
+                        release_lock_on_return=lock_acquired,
+                        extra_headers=effective_extra_headers,
+                        on_stream_close=_release_permit_once if permit_acquired else None,
                     )
                     if isinstance(result, StreamingResponse):
-                        lock_handed_off = True
+                        if lock_acquired:
+                            lock_handed_off = True
+                        if permit_acquired:
+                            permit_handed_off = True
                         return result
                     assert isinstance(result, Response)
                     return result
@@ -1239,6 +1903,8 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 session.exit_scope(post_scope)
                 if lock_acquired and not lock_handed_off and session.op_lock.locked():
                     session.op_lock.release()
+                if permit_acquired and not permit_handed_off:
+                    _release_permit_once()
 
         return JSONResponse({"error": "Session terminated"}, status_code=499)
 
@@ -1300,7 +1966,9 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
 
                     deadline = time.monotonic() + cfg.stream_timeout_s
                     frame_iter = _iter_bounded_sse_frames(
-                        upstream_resp.aiter_bytes(), cfg.max_sse_frame_bytes
+                        upstream_resp.aiter_bytes(),
+                        cfg.max_sse_frame_bytes,
+                        deadline=deadline,
                     ).__aiter__()
 
                     async def sse_get_generator() -> AsyncIterator[bytes]:
@@ -1317,7 +1985,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                                             frame = await frame_iter.__anext__()
                                         except StopAsyncIteration:
                                             break
-                                    rendered = _render_inspected_sse_frame(frame, session)
+                                    rendered = _render_inspected_sse_frame(frame, session, sessions=sessions)
                                     if rendered is not None:
                                         yield rendered
                         except TimeoutError:
@@ -1408,11 +2076,21 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         req_session_id = request.headers.get(MCP_SESSION_ID_HEADER)
 
         if request.method == "DELETE":
+            if any(_is_modern_protocol_version(v) for v in request.headers.getlist(MCP_PROTOCOL_VERSION_HEADER)):
+                return JSONResponse(
+                    _jsonrpc_error_obj(None, -32600, "Mixed-era request: DELETE is not valid for MCP 2026-07-28+"),
+                    status_code=400,
+                )
             if not req_session_id:
                 return JSONResponse({"error": f"{MCP_SESSION_ID_HEADER} header is required"}, status_code=400)
             return await handle_mcp_delete(request, req_session_id)
 
         if request.method == "GET":
+            if any(_is_modern_protocol_version(v) for v in request.headers.getlist(MCP_PROTOCOL_VERSION_HEADER)):
+                return JSONResponse(
+                    _jsonrpc_error_obj(None, -32600, "Mixed-era request: GET is not valid for MCP 2026-07-28+"),
+                    status_code=400,
+                )
             if not req_session_id:
                 return JSONResponse({"error": f"{MCP_SESSION_ID_HEADER} header is required"}, status_code=400)
             try:
@@ -1487,6 +2165,46 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         ),
                         status_code=400,
                     )
+
+            if _is_modern_request(request, items):
+                if req_session_id is not None:
+                    first_id = items[0].get("id") if items and isinstance(items[0], dict) else None
+                    return JSONResponse(
+                        _jsonrpc_error_obj(
+                            first_id,
+                            -32600,
+                            "Mixed-era request: Mcp-Session-Id cannot be combined with MCP 2026-07-28+",
+                        ),
+                        status_code=400,
+                    )
+                if is_batch:
+                    return JSONResponse(
+                        _jsonrpc_error_obj(
+                            None, -32600, "JSON-RPC batches are not supported in MCP 2026-07-28"
+                        ),
+                        status_code=400,
+                    )
+                item = items[0]
+                parsed_modern, mismatch_resp = _validate_modern_standard_headers(request, item)
+                if mismatch_resp is not None:
+                    return mismatch_resp
+                assert parsed_modern is not None
+                principal_key = _derive_modern_principal_key(request)
+                try:
+                    session, created_new = sessions.get_or_create_principal(principal_key)
+                except SessionCapacityError as exc:
+                    return JSONResponse({"error": str(exc)}, status_code=503)
+
+                response = await handle_mcp_post_with_session(
+                    request,
+                    session,
+                    items,
+                    is_batch=False,
+                    parsed_modern_headers=parsed_modern,
+                )
+                if created_new and response.status_code >= 400:
+                    sessions.release_principal(principal_key)
+                return response
 
             created_new = False
             if req_session_id is not None:

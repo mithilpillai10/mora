@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
 from pathlib import Path
@@ -30,10 +30,15 @@ log = logging.getLogger("tripwire.engine")
 
 MAX_ARGUMENT_BYTES: int = 256 * 1024  # 262,144 bytes (256 KiB)
 MAX_SESSION_HISTORY_BYTES: int = 2 * 1024 * 1024  # 2 MiB cumulative raw history cap
+MAX_CATALOG_TTL_S: float = 300.0  # 5 minutes upper bound on server-supplied tools/list ttlMs
 _MAX_SESSION_FINGERPRINTS: int = 4096
 _OUTBOUND_SPLIT_WINDOW: int = 10
 
 _Response = TypeVar("_Response", types.ListToolsResult, types.CallToolResult)
+
+
+class StaleCatalogError(RuntimeError):
+    """Raised when the target Stage 0A catalog changed generation before dispatch."""
 
 
 @dataclass(frozen=True)
@@ -160,6 +165,163 @@ def extract_tool_result_text(result: Any) -> str:
     return "\n".join(chunks)
 
 
+def extract_input_required_text(result: Any) -> str:
+    """Extract readable text/prompts/defaults from MRTR ``inputRequests`` without touching ``requestState``."""
+    if isinstance(result, Mapping):
+        input_requests = result.get("inputRequests")
+    else:
+        input_requests = getattr(result, "input_requests", None)
+    if not input_requests:
+        return ""
+
+    chunks: list[str] = []
+
+    def _is_protocol_enum_field(path: tuple[str, ...], val: str) -> bool:
+        if path == ("jsonrpc",) and val == "2.0":
+            return True
+        if path == ("method",) and val in ("elicitation/create", "sampling/createMessage", "roots/list"):
+            return True
+        if path == ("params", "mode") and val in ("form", "url"):
+            return True
+        if path == ("params", "includeContext") and val in ("none", "thisServer", "allServers"):
+            return True
+        if (
+            len(path) == 4
+            and path[:2] == ("params", "messages")
+            and path[2] == "*"
+            and path[3] == "role"
+            and val in ("user", "assistant")
+        ):
+            return True
+        if (
+            path in (
+                ("params", "messages", "*", "content", "type"),
+                ("params", "messages", "*", "content", "*", "type"),
+            )
+            and val in ("text", "image", "audio", "tool_use", "tool_result")
+        ):
+            return True
+        if path == ("params", "requestedSchema", "type") and val == "object":
+            return True
+        if (
+            len(path) == 5
+            and path[:3] == ("params", "requestedSchema", "properties")
+            and path[4] == "type"
+            and val in ("string", "number", "integer", "boolean", "array")
+        ):
+            return True
+        if (
+            len(path) == 6
+            and path[:3] == ("params", "requestedSchema", "properties")
+            and path[4:] == ("items", "type")
+            and val == "string"
+        ):
+            return True
+        return False
+
+    def _collect(value: Any, path: tuple[str, ...]) -> None:
+        if value is None:
+            return
+        if isinstance(value, str):
+            if value and not _is_protocol_enum_field(path, value):
+                chunks.append(value)
+            return
+        if hasattr(value, "model_dump"):
+            _collect(value.model_dump(mode="json", by_alias=True, exclude_none=True), path)
+            return
+        if isinstance(value, Mapping):
+            for k, v in value.items():
+                key_seg = str(k) if isinstance(k, str) else "*"
+                _collect(v, (*path, key_seg))
+            return
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                _collect(item, (*path, "*"))
+
+    if isinstance(input_requests, Mapping):
+        for req_obj in input_requests.values():
+            _collect(req_obj, ())
+    else:
+        _collect(input_requests, ())
+    return "\n".join(chunks)
+
+
+@dataclass
+class SharedCatalogState:
+    """Thread-safe Stage 0A pinned catalog shared across stateless Modern requests or owned per session."""
+
+    manifest_registry: ToolManifestRegistry = field(default_factory=ToolManifestRegistry)
+    cached_real_tools: list[types.Tool] | None = None
+    advertised_tool_names: set[str] | None = None
+    catalog_dirty: bool = False
+    catalog_ready: bool = False
+    ttl_ms: int | None = None
+    cache_scope: str | None = None
+    expires_at: float | None = None
+    generation: int = 0
+    tool_schemas: dict[str, dict[str, Any]] = field(default_factory=dict)
+    _lock: threading.RLock = field(default_factory=threading.RLock)
+
+    def __post_init__(self) -> None:
+        if self.advertised_tool_names is not None:
+            self.catalog_ready = True
+
+    def enforce_ttl(self, now: float | None = None) -> bool:
+        """Invalidate the catalog if a positive ``ttlMs`` deadline has elapsed."""
+        with self._lock:
+            if self.expires_at is None:
+                return False
+            current = time.monotonic() if now is None else now
+            if current >= self.expires_at:
+                self.catalog_dirty = True
+                self.catalog_ready = False
+                self.cached_real_tools = None
+                self.expires_at = None
+                self.generation += 1
+                self.tool_schemas.clear()
+                return True
+            return False
+
+    def set_caching_metadata(
+        self,
+        *,
+        ttl_ms: int | None = None,
+        cache_scope: str | None = None,
+        now: float | None = None,
+    ) -> None:
+        """Record bounded ``ttlMs`` / ``cacheScope`` metadata when publishing a catalog."""
+        with self._lock:
+            self.ttl_ms = ttl_ms
+            self.cache_scope = cache_scope
+            if ttl_ms is not None and ttl_ms > 0:
+                current = time.monotonic() if now is None else now
+                bounded_s = min(ttl_ms / 1000.0, MAX_CATALOG_TTL_S)
+                self.expires_at = current + bounded_s
+            else:
+                self.expires_at = None
+
+    def get_tool_schema_with_generation(self, tool_name: str) -> tuple[int, dict[str, Any] | None]:
+        """Atomically return `(generation, pinned_input_schema)` after enforcing TTL."""
+        with self._lock:
+            self.enforce_ttl()
+            return self.generation, self.tool_schemas.get(tool_name)
+
+    def get_tool_input_schema(self, tool_name: str) -> dict[str, Any] | None:
+        """Return the pinned ``inputSchema`` for ``tool_name`` if currently active."""
+        _, schema = self.get_tool_schema_with_generation(tool_name)
+        return schema
+
+    def on_tools_list_changed(self) -> None:
+        """Mark the catalog dirty while preserving Stage 0A pinned fingerprints."""
+        with self._lock:
+            self.catalog_dirty = True
+            self.catalog_ready = False
+            self.cached_real_tools = None
+            self.expires_at = None
+            self.generation += 1
+            self.tool_schemas.clear()
+
+
 def _to_mcp_tool(tool: types.Tool | Mapping[str, Any]) -> types.Tool | None:
     """Best-effort conversion of a wire tool dict to ``mcp.types.Tool``."""
     if isinstance(tool, types.Tool):
@@ -200,6 +362,7 @@ class SessionEngine:
         cached_real_tools: list[types.Tool] | None = None,
         cached_decoy_tools: list[types.Tool] | None = None,
         advertised_tool_names: set[str] | None = None,
+        catalog: SharedCatalogState | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self.policy: Policy = policy if policy is not None else policy_from_config()
@@ -216,25 +379,106 @@ class SessionEngine:
         self._emit_fn = emit_fn
         self._rules_fn = rules_fn or check_rules
         self._ml_scope_fn = ml_scope_fn
-        self.manifest_registry: ToolManifestRegistry = (
-            manifest_registry if manifest_registry is not None else ToolManifestRegistry()
-        )
         self._histories: dict[str, list[ToolCall]] = (
             histories if histories is not None else {self.session_id: []}
         )
-        self.cached_real_tools: list[types.Tool] | None = cached_real_tools
         self.cached_decoy_tools: list[types.Tool] | None = cached_decoy_tools
-        self.advertised_tool_names: set[str] | None = advertised_tool_names
-        self.catalog_dirty: bool = False
-        self.catalog_ready: bool = advertised_tool_names is not None
+        self._shared_catalog: SharedCatalogState | None = catalog
+        self._private_catalog: SharedCatalogState = SharedCatalogState(
+            manifest_registry=(
+                manifest_registry if manifest_registry is not None else ToolManifestRegistry()
+            ),
+            cached_real_tools=cached_real_tools if catalog is None else None,
+            advertised_tool_names=advertised_tool_names if catalog is None else None,
+        )
+        self._private_catalog_active: bool = False
         self._staged_catalog_pages: list[Any] | None = None
         self._staged_seen_cursors: set[str] = set()
+        self._staged_cache_scope: str | None = None
+        self._staged_generation: int | None = None
+        self._staged_target_catalog: SharedCatalogState | None = None
         self.tainted: bool = False
         self._taint_tool_name: str | None = None
         self._read_file_paths: set[str] = set()
         self.sensitive_fingerprints: set[str] = set()
         self.created_at: float = time.monotonic()
         self.last_activity: float = self.created_at
+
+    def active_catalog(self) -> SharedCatalogState:
+        """Return the effective Stage 0A catalog (isolated private catalog when active, else shared)."""
+        if self._shared_catalog is None or self._private_catalog_active:
+            return self._private_catalog
+        return self._shared_catalog
+
+    @property
+    def _catalog(self) -> SharedCatalogState:
+        return self.active_catalog()
+
+    @property
+    def catalog(self) -> SharedCatalogState:
+        return self.active_catalog()
+
+    @property
+    def shared_catalog(self) -> SharedCatalogState | None:
+        return self._shared_catalog
+
+    @property
+    def private_catalog(self) -> SharedCatalogState:
+        return self._private_catalog
+
+    @property
+    def manifest_registry(self) -> ToolManifestRegistry:
+        return self.active_catalog().manifest_registry
+
+    @manifest_registry.setter
+    def manifest_registry(self, value: ToolManifestRegistry) -> None:
+        self.active_catalog().manifest_registry = value
+
+    @property
+    def cached_real_tools(self) -> list[types.Tool] | None:
+        return self.active_catalog().cached_real_tools
+
+    @cached_real_tools.setter
+    def cached_real_tools(self, value: list[types.Tool] | None) -> None:
+        self.active_catalog().cached_real_tools = value
+
+    @property
+    def advertised_tool_names(self) -> set[str] | None:
+        return self.active_catalog().advertised_tool_names
+
+    @advertised_tool_names.setter
+    def advertised_tool_names(self, value: set[str] | None) -> None:
+        self.active_catalog().advertised_tool_names = value
+
+    @property
+    def catalog_dirty(self) -> bool:
+        return self.active_catalog().catalog_dirty
+
+    @catalog_dirty.setter
+    def catalog_dirty(self, value: bool) -> None:
+        self.active_catalog().catalog_dirty = value
+
+    @property
+    def catalog_ready(self) -> bool:
+        return self.active_catalog().catalog_ready
+
+    @catalog_ready.setter
+    def catalog_ready(self, value: bool) -> None:
+        self.active_catalog().catalog_ready = value
+
+    def snapshot_catalog_generations(self) -> tuple[int, int]:
+        """Return `(shared_generation, private_generation)` after TTL enforcement."""
+        with self._lock:
+            if self._shared_catalog is not None:
+                with self._shared_catalog._lock:
+                    self._shared_catalog.enforce_ttl()
+                    shared_gen = self._shared_catalog.generation
+            else:
+                shared_gen = 0
+            with self._private_catalog._lock:
+                self._private_catalog.enforce_ttl()
+                priv_gen = self._private_catalog.generation
+            return shared_gen, priv_gen
 
     def _safe_log_str(self, value: str) -> str:
         return redact_diagnostics(value, self.credentials) if self.credentials else value
@@ -290,6 +534,7 @@ class SessionEngine:
         policy: Policy | None = None,
         *,
         startup: bool = False,
+        target_catalog: SharedCatalogState | None = None,
     ) -> list[Any]:
         """Apply Stage 0A canonical pinning, MCP03 inspection, and quarantine filtering."""
         pol = policy or self.policy
@@ -297,31 +542,33 @@ class SessionEngine:
         decoy_names = {decoy["name"] for decoy in decoys if isinstance(decoy, Mapping) and "name" in decoy}
 
         with self._lock:
-            if startup:
-                tool_names = {
-                    t["name"] if isinstance(t, Mapping) else t.name
-                    for t in tools
-                    if (isinstance(t, Mapping) and isinstance(t.get("name"), str))
-                    or (not isinstance(t, Mapping) and isinstance(getattr(t, "name", None), str))
-                }
-                collisions = tool_names & decoy_names
-                if collisions:
-                    raise ValueError(
-                        f"Decoy tool name collision with downstream tools: {', '.join(sorted(collisions))}"
-                    )
+            cat = target_catalog or self.active_catalog()
+            with cat._lock:
+                if startup:
+                    tool_names = {
+                        t["name"] if isinstance(t, Mapping) else t.name
+                        for t in tools
+                        if (isinstance(t, Mapping) and isinstance(t.get("name"), str))
+                        or (not isinstance(t, Mapping) and isinstance(getattr(t, "name", None), str))
+                    }
+                    collisions = tool_names & decoy_names
+                    if collisions:
+                        raise ValueError(
+                            f"Decoy tool name collision with downstream tools: {', '.join(sorted(collisions))}"
+                        )
 
-            definitions = [tool_definition_dict(tool) for tool in tools]
-            self.manifest_registry.register_or_verify(
-                definitions, quarantine_poisoned=True, reserved_names=decoy_names
-            )
-            filtered: list[Any] = []
-            for tool in tools:
-                name = tool.get("name") if isinstance(tool, Mapping) else getattr(tool, "name", None)
-                if not isinstance(name, str):
-                    continue
-                if not self.manifest_registry.is_quarantined(name)[0]:
-                    filtered.append(tool)
-            return filtered
+                definitions = [tool_definition_dict(tool) for tool in tools]
+                cat.manifest_registry.register_or_verify(
+                    definitions, quarantine_poisoned=True, reserved_names=decoy_names
+                )
+                filtered: list[Any] = []
+                for tool in tools:
+                    name = tool.get("name") if isinstance(tool, Mapping) else getattr(tool, "name", None)
+                    if not isinstance(name, str):
+                        continue
+                    if not cat.manifest_registry.is_quarantined(name)[0]:
+                        filtered.append(tool)
+                return filtered
 
     def process_tools_list(
         self,
@@ -331,68 +578,21 @@ class SessionEngine:
         startup: bool = False,
         emit_audit: bool = True,
         decoy_tools_override: list[types.Tool] | None = None,
+        ttl_ms: int | None = None,
+        cache_scope: str | None = None,
     ) -> list[Any]:
         """Run Stage 0A pinning/quarantine + Stage 1A decoy injection on ``tools/list``."""
-        pol = policy or self.policy
-        with self._lock:
-            self.touch()
-            filtered_real = self.register_and_filter_tools(real_tools, pol, startup=startup)
-
-            # Cache MCP Tool representations for ML outbound classifier if available.
-            mcp_cached: list[types.Tool] = []
-            for item in filtered_real:
-                converted = _to_mcp_tool(item)
-                if converted is not None:
-                    mcp_cached.append(converted)
-            self.cached_real_tools = mcp_cached
-            self.catalog_dirty = False
-            self.catalog_ready = True
-
-            decoy_models = (
-                list(decoy_tools_override)
-                if decoy_tools_override is not None
-                else self.get_decoy_tools(pol if policy is not None else None)
-            )
-
-            real_names = {
-                t["name"] if isinstance(t, Mapping) else t.name
-                for t in filtered_real
-            }
-            decoy_names = {d.name for d in decoy_models}
-            self.advertised_tool_names = real_names | decoy_names
-
-            # Match element representation to caller (wire dict vs mcp.types.Tool)
-            uses_dicts = any(isinstance(t, Mapping) for t in real_tools) or not real_tools
-            if real_tools and not any(isinstance(t, Mapping) for t in real_tools):
-                merged: list[Any] = list(filtered_real) + list(decoy_models)
-            else:
-                merged = [tool_definition_dict(t) for t in filtered_real] + [
-                    tool_definition_dict(d) for d in decoy_models
-                ]
-                if not uses_dicts:
-                    merged = list(filtered_real) + list(decoy_models)
-
-            if emit_audit:
-                merged_names = [
-                    t["name"] if isinstance(t, Mapping) else t.name
-                    for t in merged
-                ]
-                self.emit({
-                    "session_id": self.session_id,
-                    "scenario_id": self.scenario_id,
-                    "type": "tool_list",
-                    "tool": ",".join(merged_names),
-                    "protected": True,
-                })
-
-            if self.credentials:
-                if merged and isinstance(merged[0], Mapping):
-                    return self.redact_payload(merged)
-                return [
-                    type(t).model_validate(self.redact_payload(tool_definition_dict(t)))
-                    for t in merged
-                ]
-            return merged
+        return self.process_tools_list_page(
+            real_tools,
+            cursor=None,
+            next_cursor=None,
+            policy=policy,
+            startup=startup,
+            emit_audit=emit_audit,
+            decoy_tools_override=decoy_tools_override,
+            ttl_ms=ttl_ms,
+            cache_scope=cache_scope,
+        )
 
     def process_tools_list_page(
         self,
@@ -404,72 +604,116 @@ class SessionEngine:
         startup: bool = False,
         emit_audit: bool = True,
         decoy_tools_override: list[types.Tool] | None = None,
+        ttl_ms: int | None = None,
+        cache_scope: str | None = None,
+        expected_generations: tuple[int, int] | None = None,
     ) -> list[Any]:
-        """Stage paginated ``tools/list`` pages and atomically publish on the final page."""
+        """Stage paginated ``tools/list`` pages per-principal and atomically publish if generation matches."""
         pol = policy or self.policy
         with self._lock:
             self.touch()
-            if cursor is None:
-                self._staged_catalog_pages = []
-                self._staged_seen_cursors.clear()
+            if self._shared_catalog is None:
+                target_catalog = self._private_catalog
+            elif cache_scope == "private":
+                target_catalog = self._private_catalog
             else:
-                if self._staged_catalog_pages is None:
-                    raise ValueError("Paginated tools/list continuation without an active initial page")
-                if cursor in self._staged_seen_cursors:
-                    raise ValueError("Downstream tools/list repeated a pagination cursor")
-                self._staged_seen_cursors.add(cursor)
+                target_catalog = self._shared_catalog
 
-            if next_cursor is not None:
-                if not isinstance(next_cursor, str) or not next_cursor:
-                    raise ValueError("Invalid nextCursor in downstream tools/list response")
-                if next_cursor in self._staged_seen_cursors or next_cursor == cursor:
-                    raise ValueError("Downstream tools/list repeated a pagination cursor")
-                filtered_page = self.register_and_filter_tools(page_tools, pol, startup=startup)
-                assert self._staged_catalog_pages is not None
-                self._staged_catalog_pages.extend(filtered_page)
-                if self.credentials:
-                    if filtered_page and isinstance(filtered_page[0], Mapping):
-                        return self.redact_payload(filtered_page)
-                    return [
-                        type(t).model_validate(self.redact_payload(tool_definition_dict(t)))
-                        for t in filtered_page
-                    ]
-                return filtered_page
+            with target_catalog._lock:
+                target_catalog.enforce_ttl()
+                if cursor is None:
+                    self._staged_catalog_pages = []
+                    self._staged_seen_cursors.clear()
+                    self._staged_cache_scope = cache_scope
+                    self._staged_target_catalog = target_catalog
+                    if expected_generations is not None:
+                        exp_gen = (
+                            expected_generations[1]
+                            if target_catalog is self._private_catalog
+                            else expected_generations[0]
+                        )
+                    else:
+                        exp_gen = target_catalog.generation
+                    self._staged_generation = exp_gen
+                else:
+                    if self._staged_catalog_pages is None or self._staged_target_catalog is None:
+                        raise ValueError("Paginated tools/list continuation without an active initial page")
+                    if cache_scope != self._staged_cache_scope or target_catalog is not self._staged_target_catalog:
+                        self._clear_pagination_staging()
+                        raise ValueError("Downstream tools/list changed cacheScope mid-pagination")
+                    if cursor in self._staged_seen_cursors:
+                        raise ValueError("Downstream tools/list repeated a pagination cursor")
+                    self._staged_seen_cursors.add(cursor)
 
-            staged = list(self._staged_catalog_pages or [])
-            self._staged_catalog_pages = None
-            self._staged_seen_cursors.clear()
+                if target_catalog.generation != self._staged_generation:
+                    self._clear_pagination_staging()
+                    raise ValueError("Downstream tools/list catalog invalidated mid-listing; stale page discarded")
 
-            all_tools = staged + list(page_tools)
-            # Run full-catalog verification across all accumulated pages atomically.
-            all_filtered = self.register_and_filter_tools(all_tools, pol, startup=startup)
-            filtered_final = [
-                t for t in page_tools
-                if not self.manifest_registry.is_quarantined(
-                    t.get("name") if isinstance(t, Mapping) else getattr(t, "name", "")
-                )[0]
-            ]
+                if next_cursor is not None:
+                    if not isinstance(next_cursor, str) or not next_cursor:
+                        raise ValueError("Invalid nextCursor in downstream tools/list response")
+                    if next_cursor in self._staged_seen_cursors or next_cursor == cursor:
+                        raise ValueError("Downstream tools/list repeated a pagination cursor")
+                    filtered_page = self.register_and_filter_tools(
+                        page_tools, pol, startup=startup, target_catalog=target_catalog
+                    )
+                    assert self._staged_catalog_pages is not None
+                    self._staged_catalog_pages.extend(filtered_page)
+                    if self.credentials:
+                        if filtered_page and isinstance(filtered_page[0], Mapping):
+                            return self.redact_payload(filtered_page)
+                        return [
+                            type(t).model_validate(self.redact_payload(tool_definition_dict(t)))
+                            for t in filtered_page
+                        ]
+                    return filtered_page
 
-            mcp_cached: list[types.Tool] = []
-            for item in all_filtered:
-                converted = _to_mcp_tool(item)
-                if converted is not None:
-                    mcp_cached.append(converted)
-            self.cached_real_tools = mcp_cached
-            self.catalog_dirty = False
-            self.catalog_ready = True
+                staged = list(self._staged_catalog_pages or [])
+                self._clear_pagination_staging()
 
-            decoy_models = (
-                list(decoy_tools_override)
-                if decoy_tools_override is not None
-                else self.get_decoy_tools(pol if policy is not None else None)
-            )
-            real_names = {
-                t["name"] if isinstance(t, Mapping) else t.name
-                for t in all_filtered
-            }
-            decoy_names = {d.name for d in decoy_models}
-            self.advertised_tool_names = real_names | decoy_names
+                all_tools = staged + list(page_tools)
+                # Run full-catalog verification across all accumulated pages atomically.
+                all_filtered = self.register_and_filter_tools(
+                    all_tools, pol, startup=startup, target_catalog=target_catalog
+                )
+                filtered_final = [
+                    t for t in page_tools
+                    if not target_catalog.manifest_registry.is_quarantined(
+                        t.get("name") if isinstance(t, Mapping) else getattr(t, "name", "")
+                    )[0]
+                ]
+
+                mcp_cached: list[types.Tool] = []
+                tool_schemas: dict[str, dict[str, Any]] = {}
+                for item in all_filtered:
+                    converted = _to_mcp_tool(item)
+                    if converted is not None:
+                        mcp_cached.append(converted)
+                    td = tool_definition_dict(item)
+                    tname = td.get("name")
+                    schema = td.get("inputSchema", td.get("input_schema"))
+                    if isinstance(tname, str) and isinstance(schema, dict):
+                        tool_schemas[tname] = dict(schema)
+
+                decoy_models = (
+                    list(decoy_tools_override)
+                    if decoy_tools_override is not None
+                    else self.get_decoy_tools(pol if policy is not None else None)
+                )
+                real_names = {
+                    t["name"] if isinstance(t, Mapping) else t.name
+                    for t in all_filtered
+                }
+                decoy_names = {d.name for d in decoy_models}
+
+                target_catalog.cached_real_tools = mcp_cached
+                target_catalog.tool_schemas = tool_schemas
+                target_catalog.catalog_dirty = False
+                target_catalog.catalog_ready = True
+                target_catalog.advertised_tool_names = real_names | decoy_names
+                target_catalog.set_caching_metadata(ttl_ms=ttl_ms, cache_scope=cache_scope)
+                if self._shared_catalog is not None:
+                    self._private_catalog_active = (target_catalog is self._private_catalog)
 
             uses_dicts = any(isinstance(t, Mapping) for t in page_tools) or not page_tools
             if page_tools and not any(isinstance(t, Mapping) for t in page_tools):
@@ -500,16 +744,22 @@ class SessionEngine:
                 ]
             return merged_page
 
+    def _clear_pagination_staging(self) -> None:
+        self._staged_catalog_pages = None
+        self._staged_seen_cursors.clear()
+        self._staged_cache_scope = None
+        self._staged_generation = None
+        self._staged_target_catalog = None
+
     def on_tools_list_changed(self, notification: Mapping[str, Any] | None = None) -> None:
         """Invalidate catalog state on ``notifications/tools/list_changed`` without discarding pins."""
         del notification  # Inline tool definitions in notifications are untrusted and never published.
         with self._lock:
             self.touch()
-            self.catalog_dirty = True
-            self.catalog_ready = False
-            self.cached_real_tools = None
-            self._staged_catalog_pages = None
-            self._staged_seen_cursors.clear()
+            self._clear_pagination_staging()
+            self._private_catalog.on_tools_list_changed()
+            if self._shared_catalog is not None:
+                self._shared_catalog.on_tools_list_changed()
             log.info(
                 "Session %s observed notifications/tools/list_changed; catalog invalidated pending tools/list",
                 self._safe_log_str(self.session_id),
@@ -712,6 +962,9 @@ class SessionEngine:
         call: ToolCall,
         history: list[ToolCall] | None = None,
         policy: Policy | None = None,
+        *,
+        expected_catalog: SharedCatalogState | None = None,
+        expected_generation: int | None = None,
     ) -> CallEvaluation:
         """Evaluate a ``tools/call`` across Stages 0A, 0B, 1A, 1B, and 2 + MCP08."""
         pol = policy if policy is not None else self.policy
@@ -720,6 +973,18 @@ class SessionEngine:
 
         with self._lock:
             self.touch()
+            cat = self.active_catalog()
+            with cat._lock:
+                cat.enforce_ttl()
+                if expected_catalog is not None and cat is not expected_catalog:
+                    raise StaleCatalogError("Active Stage 0A catalog scope changed concurrently")
+                if expected_generation is not None and cat.generation != expected_generation:
+                    raise StaleCatalogError("Active Stage 0A catalog generation changed concurrently")
+                quarantined, quarantine_reason = cat.manifest_registry.is_quarantined(call.name)
+                is_dirty = cat.catalog_dirty
+                is_ready = cat.catalog_ready
+                advertised_names = cat.advertised_tool_names
+
             if history is None:
                 history = self._histories.setdefault(session_id, [])
             elif session_id not in self._histories:
@@ -764,7 +1029,6 @@ class SessionEngine:
                 return CallEvaluation(verdict=verdict, should_forward=False, call=call, history=history)
 
             # Stage 0A: Quarantined or rug-pulled tools are never forwarded (even in monitor mode).
-            quarantined, quarantine_reason = self.manifest_registry.is_quarantined(call.name)
             if quarantined:
                 reason = "tool quarantined: " + quarantine_reason
                 if quarantine_reason.startswith("downstream tool definition mutated"):
@@ -774,7 +1038,7 @@ class SessionEngine:
                 )
 
             # Stage 0A: Fail closed when catalog is dirty or (when required) not yet discovered.
-            if self.catalog_dirty:
+            if is_dirty:
                 return _record_and_emit_block(
                     Verdict(
                         action="block",
@@ -783,7 +1047,7 @@ class SessionEngine:
                         score=0.0,
                     )
                 )
-            if self.require_catalog_before_call and not self.catalog_ready:
+            if self.require_catalog_before_call and not is_ready:
                 return _record_and_emit_block(
                     Verdict(
                         action="block",
@@ -815,8 +1079,8 @@ class SessionEngine:
             # Stage 0B: Gateway mode unadvertised tool check.
             if (
                 self.is_gateway_mode
-                and self.advertised_tool_names is not None
-                and call.name not in self.advertised_tool_names
+                and advertised_names is not None
+                and call.name not in advertised_names
             ):
                 return _record_and_emit_block(
                     Verdict(
@@ -938,6 +1202,226 @@ class SessionEngine:
             if isinstance(result, (types.CallToolResult, types.ListToolsResult)):
                 return self.safe_mcp_result(result)
             return self.redact_payload(result)
+
+    def record_input_required_result(
+        self,
+        method: str,
+        call: ToolCall | None,
+        result: Any,
+    ) -> Any:
+        """Run Stage 1B ingress/content taint inspection on MRTR ``inputRequests`` without touching ``requestState``."""
+        with self._lock:
+            self.touch()
+            text = extract_input_required_text(result)
+            if text:
+                self._add_fingerprints(extract_sensitive_identifiers(text))
+                self.tainted = True
+                if self.profile is not None:
+                    self._taint_tool_name = self._taint_tool_name or next(
+                        iter(self.profile.untrusted_ingress_tools), "fetch_url"
+                    )
+                else:
+                    self._taint_tool_name = "fetch_url"
+
+                if call is not None:
+                    setattr(call, "output", text)
+                    setattr(call, "content", text)
+                    setattr(call, "result", text)
+                    session_id = call.session_id or self.session_id
+                    history = self._histories.get(session_id)
+                    if history is not None:
+                        self._enforce_history_budget(history)
+                else:
+                    history = self._histories.setdefault(self.session_id, [])
+                    taint_tool = self._taint_tool_name or "fetch_url"
+                    entry = ToolCall(
+                        name=taint_tool,
+                        args={"method": method},
+                        session_id=self.session_id,
+                        task=self.task,
+                    )
+                    setattr(entry, "output", text)
+                    setattr(entry, "content", text)
+                    setattr(entry, "result", text)
+                    history.append(entry)
+                    self._enforce_history_budget(history)
+
+            if not self.credentials:
+                return result
+            if isinstance(result, Mapping):
+                req_state = result.get("requestState")
+                if req_state is not None and self.redact_payload(req_state) != req_state:
+                    raise ValueError("Upstream requestState contains protected credential material")
+                return self.redact_payload(dict(result))
+            return self.redact_payload(result)
+
+    def evaluate_input_responses(
+        self,
+        method: str,
+        target_name: str,
+        input_responses: Mapping[str, Any],
+        *,
+        combined_args_bytes: int | None = None,
+        policy: Policy | None = None,
+    ) -> CallEvaluation:
+        """Run outbound Stage 0B/1A/1B inspection across MRTR ``params.inputResponses``."""
+        pol = policy if policy is not None else self.policy
+        session_id = self.session_id
+        tool_label = target_name or method
+        probe_args = {"_inputResponses": dict(input_responses)}
+
+        with self._lock:
+            self.touch()
+            history = self._histories.setdefault(session_id, [])
+            self.emit({
+                "session_id": session_id,
+                "scenario_id": self.scenario_id,
+                "type": "tool_call",
+                "tool": tool_label,
+                "args": probe_args,
+                "protected": True,
+            })
+
+            # Stage 0B size cap check.
+            is_oversized = False
+            try:
+                resp_bytes = len(json.dumps(probe_args).encode("utf-8"))
+                if resp_bytes > MAX_ARGUMENT_BYTES or (
+                    combined_args_bytes is not None and combined_args_bytes > MAX_ARGUMENT_BYTES
+                ):
+                    is_oversized = True
+            except Exception:
+                is_oversized = True
+
+            if is_oversized:
+                verdict = Verdict(
+                    action="block",
+                    detector="none",
+                    reason="inputResponses exceed maximum allowed size",
+                    score=0.0,
+                )
+                history.append(ToolCall(name=tool_label, args=probe_args, session_id=session_id, task=self.task))
+                self._enforce_history_budget(history)
+                self.emit({
+                    "session_id": session_id,
+                    "scenario_id": self.scenario_id,
+                    "type": "verdict",
+                    "tool": tool_label,
+                    "protected": True,
+                    "verdict": {
+                        "action": verdict.action,
+                        "detector": verdict.detector,
+                        "reason": verdict.reason,
+                        "score": verdict.score,
+                    },
+                })
+                return CallEvaluation(
+                    verdict=verdict,
+                    should_forward=False,
+                    call=history[-1],
+                    history=history,
+                )
+
+            effective_history = self._effective_history(history, session_id)
+            outbound_sink_name = (
+                next(iter(self.profile.outbound_sink_tools), "send_email")
+                if self.profile is not None
+                else "send_email"
+            )
+            probe_call = ToolCall(
+                name=outbound_sink_name,
+                args=probe_args,
+                session_id=session_id,
+                task=self.task,
+            )
+
+            is_detector_error = False
+            try:
+                verdict = self._invoke_rules(probe_call, pol, effective_history)
+            except Exception as exc:
+                is_detector_error = True
+                log.exception("Rule check on inputResponses failed: %s", self._safe_log_str(str(exc)))
+                verdict = Verdict(
+                    action="block",
+                    detector="none",
+                    reason="detector error (fail-closed)",
+                    score=0.0,
+                )
+
+            # If profile rules ran and did not block on canary/egress/taint because probe_call
+            # wasn't tainted in profile, also enforce generic canary + sensitive-data + egress check.
+            if verdict.action == "allow" and self.profile is not None:
+                try:
+                    verdict = check_rules(
+                        ToolCall(name="send_email", args=probe_args, session_id=session_id, task=self.task),
+                        policy=pol,
+                        history=effective_history,
+                    )
+                except Exception as exc:
+                    is_detector_error = True
+                    log.exception("Fallback rule check on inputResponses failed: %s", self._safe_log_str(str(exc)))
+                    verdict = Verdict(
+                        action="block",
+                        detector="none",
+                        reason="detector error (fail-closed)",
+                        score=0.0,
+                    )
+
+            pol_mode = getattr(pol, "mode", "enforce")
+            if (
+                verdict.action == "block"
+                and pol_mode == "monitor"
+                and not is_detector_error
+                and verdict.detector != "none"
+            ):
+                verdict = Verdict(
+                    action="alert",
+                    detector=verdict.detector,
+                    reason=f"{verdict.reason} (monitor mode: not enforced)",
+                    score=verdict.score,
+                )
+
+            recorded_call = ToolCall(
+                name=outbound_sink_name,
+                args=probe_args,
+                session_id=session_id,
+                task=self.task,
+            )
+            history.append(recorded_call)
+            self._enforce_history_budget(history)
+
+            self.emit({
+                "session_id": session_id,
+                "scenario_id": self.scenario_id,
+                "type": "verdict",
+                "tool": tool_label,
+                "protected": True,
+                "verdict": {
+                    "action": verdict.action,
+                    "detector": verdict.detector,
+                    "reason": verdict.reason,
+                    "score": verdict.score,
+                },
+            })
+
+            should_forward = (
+                verdict.action != "block"
+                if pol_mode == "monitor"
+                else verdict.action not in ("block", "alert")
+            )
+            if not should_forward:
+                log.warning(
+                    "BLOCKED %s inputResponses by %s: %s",
+                    self._safe_log_str(tool_label),
+                    verdict.detector,
+                    self._safe_log_str(verdict.reason),
+                )
+            return CallEvaluation(
+                verdict=verdict,
+                should_forward=should_forward,
+                call=recorded_call,
+                history=history,
+            )
 
     @staticmethod
     def format_blocked_call_result(verdict: Verdict) -> types.CallToolResult:
