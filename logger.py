@@ -81,12 +81,32 @@ def _get_schema() -> Dict[str, Any]:
     return _SCHEMA_CACHE
 
 
+_ALLOWED_DELEGATION_AUDIT_KEYS = frozenset({
+    "sub",
+    "acting_agent",
+    "chain",
+    "depth",
+    "root_jti",
+    "leaf_jti",
+    "inherited_taint",
+})
+
+
+def _sanitize_delegation_audit(value: Any) -> Any:
+    """Keep only non-secret MCP02 attribution fields in emitted audit events."""
+    if not isinstance(value, dict):
+        return value
+    return {k: v for k, v in value.items() if k in _ALLOWED_DELEGATION_AUDIT_KEYS}
+
+
 def _redact_event_fields(event: dict, schema: dict, credentials: Collection[str]) -> dict:
     """Mask event data while keeping schema-defined keys and enums intact."""
     properties = schema.get("properties", {})
     redacted = {}
     for key, value in event.items():
         field = properties.get(key)
+        if key == "delegation" and isinstance(value, dict):
+            value = _sanitize_delegation_audit(value)
         if field is None:
             key = redact_credentials(key, credentials)
         elif "enum" in field:
@@ -142,6 +162,8 @@ def emit(
         credentials = checkpoint_secrets.union(credentials)
     if credentials:
         event = _redact_event_fields(event, schema, credentials)
+    elif isinstance(event.get("delegation"), dict):
+        event = {**event, "delegation": _sanitize_delegation_audit(event["delegation"])}
     jsonschema.validate(instance=event, schema=schema)
 
     # Append to JSONL log

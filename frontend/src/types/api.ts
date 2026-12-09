@@ -1,3 +1,5 @@
+import type { DelegationAttribution } from "./workbench";
+
 export type WorkspaceId = "stream" | "lab" | "trifecta" | "ledger";
 
 export type PolicyMode = "enforce" | "monitor";
@@ -54,6 +56,7 @@ export interface EventFrame {
   latency?: number;
   source?: string;
   audit_chain_status?: string;
+  delegation?: DelegationAttribution;
   title?: string;
   step?: number;
   steps_total?: number;

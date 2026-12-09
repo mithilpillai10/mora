@@ -128,6 +128,44 @@ Live mode checks a benign read, a blocked traversal or synthetic canary, and a b
 
 ---
 
+## Multi-Agent Scoped Delegation (MCP02:2025)
+
+In v1.3.0, Mora verifies delegator-bound Ed25519 chains following the IETF WIMSE delegation model. The operator signs `DT_0`. The holder of each hop signs its child, binding it to the parent while preserving the accountable subject (`sub`). Each child can narrow the allowed tools, domains, path prefixes, call budget, and expiry. Dispatch checks apply ancestor call budgets, and taint follows the root chain. The configured audience must match the canonical resource identifier in `aud`. [RFC 8707, Resource Indicators for OAuth 2.0](https://www.rfc-editor.org/rfc/rfc8707.html)
+
+```toml
+[delegation]
+enabled = true
+required = true
+root_public_key_path = "keys/delegation-root.pub.pem"
+audience = "https://gateway.example/mcp"
+max_depth = 3
+require_holder_proof = false
+# revocations_path = "keys/delegation-revocations.jsonl"
+```
+
+Delegation is off by default. When enabled, set `root_public_key_path` and `audience`. `required` demands a valid chain even when a caller omits credentials. `require_holder_proof` requires proof of possession of the acting agent's key. Relative key and revocation paths resolve from the policy directory. `max_depth` counts tokens, including `DT_0`, and accepts 1–5 (default 5).
+
+Generate the operator and per-agent keys, mint a token for the planner, then attenuate it for a worker. These PowerShell commands use files to pass the chain between CLI calls.
+
+```powershell
+mora delegate-keygen --private-key keys/delegation-root.pem --public-key keys/delegation-root.pub.pem
+mora delegate-keygen --private-key keys/planner.pem --public-key keys/planner.pub.pem
+mora delegate-keygen --private-key keys/worker.pem --public-key keys/worker.pub.pem
+mora delegate-mint --sub release-operator --client-id planner --aud https://gateway.example/mcp --tools 'read_file,send_email' --domains company.local --path-prefixes reports --max-calls 5 --holder-public-key keys/planner.pub.pem --signing-key keys/delegation-root.pem --raw | Set-Content -Encoding ascii planner.chain
+mora delegate-attenuate --chain planner.chain --client-id worker --tools read_file --path-prefixes reports/release --max-calls 2 --holder-public-key keys/worker.pub.pem --signing-key keys/planner.pem --raw | Set-Content -Encoding ascii worker.chain
+mora delegate-verify --chain worker.chain --root-public-key keys/delegation-root.pub.pem --aud https://gateway.example/mcp --max-depth 3
+```
+
+Send the chain in `X-Mora-Delegation` for Streamable HTTP or in `params._meta["io.mora/delegation"]` for stdio `tools/call`. The corresponding holder proof fields are `X-Mora-Delegation-Proof` and `params._meta["io.mora/delegationProof"]`. Event and incident responses expose audit attribution including subject, acting agent, ordered client IDs, depth, root and leaf token IDs, and inherited taint. The Interceptor renders these as a chain in the Frame & Taint Inspector.
+
+## Organic Benign FPR Benchmark
+
+`python -m eval.run_benign_fpr` runs ten benign workflows in each of five domains through the real `SessionEngine` in enforce mode. It registers a tool catalog, checks each call, and records fixture responses so subsequent steps exercise session history and taint. The delegation fixtures mint and verify real two- and three-token Ed25519 chains, then use the verified scopes for each acting agent. Tool responses come from the fixtures. All audit files are temporary.
+
+The v1.3.0 release run recorded 0 blocks across 50 workflows, or **0.0% FPR** (two-sided **95% Wilson CI 0.00%–7.13%**). A workflow counts as blocked when the engine denies any of its steps. Benign pass rate and ACP for this all-benign cohort both measure the fraction of workflows allowed to finish, which was **100%**.
+
+The Markdown report and `--json` output include per-domain and overall p50 and p95 policy enforcement latency (PEL) in milliseconds. The release workstation measured **15.78 ms p50** and **17.90 ms p95** overall. PEL times each `evaluate_call` decision, including the audit writes. Catalog setup, cryptographic chain verification, and tool response handling occur outside the timed call. Values vary with the host and its file system.
+
 ## TOML Reference
 
 Every setting in the policy file is strictly validated against the gateway schema. Unknown keys and sections are rejected at startup. Maximum policy file size is capped at 256 KiB.
@@ -151,6 +189,7 @@ Every setting in the policy file is strictly validated against the gateway schem
 | **`[logging]`** | table | | Telemetry and auditing |
 | `logging.events_path` | string | None | Path to write the JSONL event log. If relative, resolved relative to the directory containing the policy file. |
 | `logging.audit_chain` | boolean | `false` | Enable companion `.chain.jsonl` SHA-256 hash chain logging by default. |
+| **`[delegation]`** | table | Disabled | Trusted root, resource audience, and delegation requirements. See [Multi-Agent Scoped Delegation](#multi-agent-scoped-delegation-mcp022025). |
 | **`[limits]`** | table | | Resource and execution boundaries |
 | `limits.call_timeout_s` | integer | `60` | Maximum time in seconds allowed for a downstream tool execution (1 to 600 seconds). Calls exceeding this limit return an error without blocking the gateway. |
 | **`[[decoys]]`** | array of tables | Built-in 4 | Custom honeypot decoy tools to inject into `tools/list`. If omitted, defaults to the four built-in decoy tools. |

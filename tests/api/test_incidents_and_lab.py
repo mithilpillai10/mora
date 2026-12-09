@@ -426,6 +426,40 @@ def test_incidents_benchmark_source_and_filtering(client: TestClient) -> None:
     assert inc["detector"] in ("decoy", "canary", "egress", "ml")
 
 
+@pytest.mark.parametrize("attribution_event", ["tool_call", "verdict"])
+def test_delegation_attribution_omits_credentials(
+    client: TestClient, temp_environment: Path, attribution_event: str,
+) -> None:
+    attribution = {
+        "sub": "operator", "acting_agent": "worker", "chain": ["root", "planner", "worker"],
+        "depth": 3, "root_jti": "root-identifier", "leaf_jti": "worker-identifier", "inherited_taint": True,
+    }
+    base = {"session_id": "delegated-incident", "protected": True, "tool": "read_file"}
+    events = [
+        {**base, "id": "call", "type": "tool_call", "args": {"path": "report.txt"}},
+        {**base, "id": "f00dbabe-c421-4720-a56c-5fbefecab330", "type": "verdict",
+         "verdict": {"action": "block", "detector": "policy", "reason": "Fixture denial"}},
+        {**base, "id": "later", "type": "task_end", "delegation": {"chain": [{"sig": "raw-signature"}]}},
+    ]
+    event = next(event for event in events if event["type"] == attribution_event)
+    event["delegation"] = {**attribution, "token": "raw-token", "sig": "raw-signature"}
+    _append_events(temp_environment, events)
+
+    response = client.get("/events")
+    by_type = {event["type"]: event for event in response.json()}
+    assert by_type[attribution_event]["delegation"] == attribution
+    assert "delegation" not in by_type["task_end"]
+    with client.websocket_connect("/ws?replay=1") as socket:
+        replay = [socket.receive_json() for _ in events]
+    assert replay == response.json()
+
+    response = client.get("/incidents?source=live")
+    assert response.json()["incidents"][0]["delegation"] == attribution
+    response = client.get("/incidents/INC-f00dbabe")
+    assert response.status_code == 200
+    assert response.json()["delegation"] == attribution
+
+
 def test_incident_detail_and_report_lifecycle(client: TestClient, temp_environment: Path) -> None:
     """Test full incident detail and report generation with canary evidence."""
     sess_id = "sess-detail-01"

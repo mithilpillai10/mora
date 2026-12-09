@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch } from "../api/client";
+import { DelegationTreeGraph } from "../components/DelegationTreeGraph";
 import { Chip, Facts } from "../components/Primitives";
 import type { FactEntry } from "../components/Primitives";
 import { SplitPane } from "../components/SplitPane";
@@ -132,6 +133,7 @@ function pairLiveEvents(events: EventFrame[]): EventFrame[] {
         call.type = "verdict";
         call.verdict = event.verdict;
         call.verdict_id = event.id;
+        call.delegation = event.delegation ?? call.delegation;
         call.latency = (timestampMicros(event.ts) - timestampMicros(call.ts)) / 1000;
       } else {
         rows.push(event);
@@ -721,6 +723,7 @@ export function InterceptorWorkspace({
 
         <Facts entries={baseFacts} />
         {fields.length > 0 && <Facts entries={fields} />}
+        <DelegationTreeGraph delegation={detail.delegation ?? frame.delegation} />
 
         <h3>Session Taint Ribbon</h3>
         <div className="ribbon">

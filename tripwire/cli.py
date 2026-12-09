@@ -33,7 +33,11 @@ def get_parser() -> GatewayArgumentParser:
     parser = GatewayArgumentParser(
         prog="tripwire",
         description="TripWire MCP security gateway proxy.",
-        epilog="Subcommands: proxy-http, audit-tools, verify-audit, checkpoint-keygen, checkpoint-create.",
+        epilog=(
+            "Subcommands: proxy-http, audit-tools, verify-audit, "
+            "checkpoint-keygen, checkpoint-create, delegate-keygen, "
+            "delegate-mint, delegate-attenuate, delegate-verify."
+        ),
     )
     parser.add_argument(
         "--policy",
@@ -83,6 +87,7 @@ def get_parser() -> GatewayArgumentParser:
         default=False,
         help="Enable debug mode: print full tracebacks including sub-exceptions to stderr.",
     )
+    _add_delegation_proxy_flags(parser)
     parser.add_argument(
         "downstream",
         nargs="*",
@@ -90,6 +95,80 @@ def get_parser() -> GatewayArgumentParser:
         help="Optional downstream command override following '--'.",
     )
     return parser
+
+
+def _add_delegation_proxy_flags(parser: GatewayArgumentParser) -> None:
+    """Attach shared MCP02 delegation flags to stdio and HTTP proxy parsers."""
+    parser.add_argument(
+        "--delegation-root-key",
+        type=Path,
+        default=None,
+        help="Ed25519 root public key PEM path for verifying X-Mora-Delegation chains.",
+    )
+    parser.add_argument(
+        "--delegation-audience",
+        type=str,
+        default=None,
+        help="Canonical RFC 8707 audience URI required on delegation chains.",
+    )
+    parser.add_argument(
+        "--require-delegation",
+        action="store_true",
+        default=False,
+        help="Reject requests without a valid MCP02 delegation chain.",
+    )
+    parser.add_argument(
+        "--require-delegation-proof",
+        action="store_true",
+        default=False,
+        help="Require DPoP-style X-Mora-Delegation-Proof holder proof-of-possession.",
+    )
+    parser.add_argument(
+        "--delegation-revocations",
+        type=Path,
+        default=None,
+        help="Optional JSONL revocation store path for cascading jti revocation.",
+    )
+
+
+def _apply_delegation_cli_overrides(policy: Policy, args: argparse.Namespace) -> None:
+    """Apply delegation CLI overrides to Policy.delegation and validate if enabled."""
+    from tripwire.delegation import DelegationError, canonicalize_audience, load_public_key
+
+    del_cfg = policy.delegation
+    if getattr(args, "delegation_root_key", None) is not None:
+        p = Path(args.delegation_root_key)
+        del_cfg.root_public_key_path = str(policy.policy_dir / p) if (getattr(args, "policy", None) and not p.is_absolute()) else str(p)
+        del_cfg.enabled = True
+    if getattr(args, "delegation_audience", None) is not None:
+        try:
+            del_cfg.audience = canonicalize_audience(args.delegation_audience.strip())
+        except DelegationError as exc:
+            raise PolicyError(f"Invalid --delegation-audience: {exc}") from None
+        del_cfg.enabled = True
+    if getattr(args, "require_delegation", False):
+        del_cfg.required = True
+        del_cfg.enabled = True
+    if getattr(args, "require_delegation_proof", False):
+        del_cfg.require_holder_proof = True
+        del_cfg.enabled = True
+    if getattr(args, "delegation_revocations", None) is not None:
+        p = Path(args.delegation_revocations)
+        del_cfg.revocations_path = str(policy.policy_dir / p) if (getattr(args, "policy", None) and not p.is_absolute()) else str(p)
+
+    if del_cfg.enabled:
+        if not del_cfg.root_public_key_path:
+            raise PolicyError("Delegation enabled without --delegation-root-key or delegation.root_public_key_path")
+        try:
+            load_public_key(del_cfg.root_public_key_path)
+        except DelegationError as exc:
+            raise PolicyError(f"Invalid delegation root public key: {exc}") from None
+        if not del_cfg.audience:
+            raise PolicyError("Delegation enabled without --delegation-audience or delegation.audience")
+        try:
+            del_cfg.audience = canonicalize_audience(del_cfg.audience)
+        except DelegationError as exc:
+            raise PolicyError(f"Invalid delegation audience: {exc}") from None
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -117,6 +196,7 @@ def build_policy_from_cli(args: argparse.Namespace) -> Policy:
     if args.audit_chain is not None:
         policy.audit_chain = bool(args.audit_chain)
         setattr(policy, "_cli_audit_chain", bool(args.audit_chain))
+    _apply_delegation_cli_overrides(policy, args)
 
     return policy
 
@@ -137,6 +217,13 @@ def format_check_summary(policy: Policy) -> dict[str, Any]:
             "allowed_email_domains": policy.allowed_email_domains,
         },
         "tools": policy.tool_overrides,
+        "delegation": {
+            "enabled": policy.delegation.enabled,
+            "required": policy.delegation.required,
+            "require_holder_proof": policy.delegation.require_holder_proof,
+            "audience": policy.delegation.audience,
+            "max_depth": policy.delegation.max_depth,
+        },
     }
     return redact_credentials(summary, passthrough_credentials(policy.downstream_env))
 
@@ -263,6 +350,208 @@ def _run_checkpoint_command(command: str, argv: list[str]) -> int:
     except CheckpointError as exc:
         secrets = checkpoint_credentials(getattr(args, "webhook_token_env", None))
         sys.stderr.write(redact_diagnostics(f"Checkpoint error: {exc}\n", secrets))
+        return 1
+
+    sys.stdout.write(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+    return 0
+
+
+def _split_csv_flags(values: Sequence[str] | None) -> list[str] | None:
+    if not values:
+        return None
+    items: list[str] = []
+    for entry in values:
+        for part in entry.split(","):
+            cleaned = part.strip()
+            if cleaned:
+                items.append(cleaned)
+    return items
+
+
+def _read_chain_input(raw_or_path: str) -> str:
+    candidate = raw_or_path.strip()
+    if candidate and len(candidate) <= 4096:
+        try:
+            path = Path(candidate)
+            if path.is_file():
+                text = path.read_text(encoding="utf-8").strip()
+                if text.startswith("{"):
+                    parsed = json.loads(text)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("chain"), str):
+                        return parsed["chain"]
+                return text
+        except OSError:
+            pass
+    return candidate
+
+
+def _run_delegation_command(command: str, argv: list[str]) -> int:
+    from tripwire.delegation import (
+        MAX_DELEGATION_DEPTH,
+        DelegationError,
+        RevocationStore,
+        attenuate_token,
+        ed25519_key_id,
+        encode_chain,
+        generate_ed25519_keypair,
+        load_private_key,
+        load_public_key,
+        mint_root_token,
+        public_key_to_cnf,
+        verify_delegation_chain,
+    )
+
+    parser = GatewayArgumentParser(prog=f"tripwire {command}")
+    if command == "delegate-keygen":
+        parser.add_argument("--private-key", required=True, type=Path, help="Ed25519 private key PEM output path")
+        parser.add_argument("--public-key", required=True, type=Path, help="Ed25519 public key PEM output path")
+        parser.add_argument("--force", action="store_true", help="Replace existing key files")
+    elif command == "delegate-mint":
+        parser.add_argument("--sub", required=True, type=str, help="Accountable subject principal ID")
+        parser.add_argument("--client-id", required=True, type=str, help="Root acting agent client_id")
+        parser.add_argument("--iss", default="mora-root", type=str, help="Root issuer ID (default: %(default)s)")
+        parser.add_argument("--aud", required=True, type=str, help="Canonical RFC 8707 audience URI")
+        parser.add_argument("--tools", required=True, action="append", help="Allowed tools (comma-separated or repeatable)")
+        parser.add_argument("--ttl", type=float, default=300.0, help="Token TTL in seconds (default: %(default)s)")
+        parser.add_argument("--domains", action="append", default=None, help="Optional allowed domains")
+        parser.add_argument("--path-prefixes", action="append", default=None, help="Optional allowed path prefixes")
+        parser.add_argument("--max-calls", type=int, default=None, help="Optional max_calls budget")
+        parser.add_argument("--holder-public-key", required=True, type=Path, help="Holder Ed25519 public key PEM")
+        parser.add_argument("--signing-key", required=True, type=Path, help="Root Ed25519 private key PEM")
+        parser.add_argument("--jti", default=None, type=str, help="Optional explicit jti")
+        parser.add_argument("--taint-ingress", action="store_true", help="Set ingress_tainted=true")
+        parser.add_argument("--taint-sensitive", action="store_true", help="Set sensitive_read_seen=true")
+        parser.add_argument("--raw", action="store_true", help="Output only the compact base64url chain string")
+    elif command == "delegate-attenuate":
+        parser.add_argument("--chain", required=True, type=str, help="Parent delegation chain envelope or file path")
+        parser.add_argument("--signing-key", required=True, type=Path, help="Delegator Ed25519 private key PEM")
+        parser.add_argument("--holder-public-key", required=True, type=Path, help="Child holder Ed25519 public key PEM")
+        parser.add_argument("--client-id", required=True, type=str, help="Child acting agent client_id")
+        parser.add_argument("--aud", default=None, type=str, help="Optional narrower RFC 8707 audience URI")
+        parser.add_argument("--tools", action="append", default=None, help="Narrower allowed tools")
+        parser.add_argument("--ttl", type=float, default=None, help="Optional narrower TTL in seconds")
+        parser.add_argument("--domains", action="append", default=None, help="Optional narrower allowed domains")
+        parser.add_argument("--path-prefixes", action="append", default=None, help="Optional narrower path prefixes")
+        parser.add_argument("--max-calls", type=int, default=None, help="Optional narrower max_calls budget")
+        parser.add_argument("--jti", default=None, type=str, help="Optional explicit jti")
+        parser.add_argument("--taint-ingress", action="store_true", help="Latch ingress_tainted=true")
+        parser.add_argument("--taint-sensitive", action="store_true", help="Latch sensitive_read_seen=true")
+        parser.add_argument("--raw", action="store_true", help="Output only the compact base64url chain string")
+    elif command == "delegate-verify":
+        parser.add_argument("chain_pos", nargs="?", default=None, help="Delegation chain envelope or file path")
+        parser.add_argument("--chain", dest="chain_flag", default=None, help="Delegation chain envelope or file path")
+        parser.add_argument("--root-public-key", required=True, type=Path, help="Trusted root Ed25519 public key PEM")
+        parser.add_argument("--aud", required=True, type=str, help="Expected canonical RFC 8707 audience URI")
+        parser.add_argument("--revocations", default=None, type=Path, help="Optional JSONL revocation registry")
+        parser.add_argument("--max-depth", type=int, default=MAX_DELEGATION_DEPTH, help="Maximum delegation depth")
+
+    try:
+        args = parser.parse_args(argv)
+        if command == "delegate-keygen":
+            _, pub = generate_ed25519_keypair(args.private_key, args.public_key, force=args.force)
+            summary: dict[str, Any] = {"key_id": ed25519_key_id(pub), "cnf": public_key_to_cnf(pub)}
+        elif command == "delegate-mint":
+            tools = _split_csv_flags(args.tools) or []
+            signing_key = load_private_key(args.signing_key)
+            holder_pub = load_public_key(args.holder_public_key)
+            dt0 = mint_root_token(
+                signing_key=signing_key,
+                sub=args.sub,
+                iss=args.iss,
+                client_id=args.client_id,
+                aud=args.aud,
+                holder_public_key=holder_pub,
+                allowed_tools=tools,
+                ttl_s=args.ttl,
+                jti=args.jti,
+                allowed_domains=_split_csv_flags(args.domains),
+                allowed_path_prefixes=_split_csv_flags(args.path_prefixes),
+                max_calls=args.max_calls,
+                ingress_tainted=args.taint_ingress,
+                sensitive_read_seen=args.taint_sensitive,
+            )
+            encoded = encode_chain([dt0])
+            if args.raw:
+                sys.stdout.write(encoded + "\n")
+                return 0
+            summary = {
+                "chain": encoded,
+                "sub": dt0["sub"],
+                "client_id": dt0["client_id"],
+                "root_jti": dt0["jti"],
+                "leaf_jti": dt0["jti"],
+                "exp": dt0["exp"],
+                "depth": 1,
+            }
+        elif command == "delegate-attenuate":
+            parent_env = _read_chain_input(args.chain)
+            signing_key = load_private_key(args.signing_key)
+            holder_pub = load_public_key(args.holder_public_key)
+            chain = attenuate_token(
+                parent_env,
+                delegator_signing_key=signing_key,
+                client_id=args.client_id,
+                holder_public_key=holder_pub,
+                allowed_tools=_split_csv_flags(args.tools),
+                aud=args.aud,
+                ttl_s=args.ttl,
+                jti=args.jti,
+                allowed_domains=_split_csv_flags(args.domains),
+                allowed_path_prefixes=_split_csv_flags(args.path_prefixes),
+                max_calls=args.max_calls,
+                ingress_tainted=args.taint_ingress,
+                sensitive_read_seen=args.taint_sensitive,
+            )
+            encoded = encode_chain(chain)
+            if args.raw:
+                sys.stdout.write(encoded + "\n")
+                return 0
+            summary = {
+                "chain": encoded,
+                "sub": chain[-1]["sub"],
+                "client_id": chain[-1]["client_id"],
+                "root_jti": chain[0]["jti"],
+                "leaf_jti": chain[-1]["jti"],
+                "exp": chain[-1]["exp"],
+                "depth": len(chain),
+            }
+        else:
+            raw_chain = args.chain_flag if args.chain_flag is not None else args.chain_pos
+            if not raw_chain:
+                parser.error("delegation chain is required (positional or --chain)")
+            chain_env = _read_chain_input(raw_chain)
+            root_pub = load_public_key(args.root_public_key)
+            rev_store = RevocationStore(args.revocations) if args.revocations is not None else None
+            verified = verify_delegation_chain(
+                chain_env,
+                root_public_key=root_pub,
+                audience=args.aud,
+                revocation_store=rev_store,
+                max_depth=args.max_depth,
+            )
+            summary = {
+                "ok": True,
+                "sub": verified.sub,
+                "acting_agent": verified.acting_agent,
+                "chain": list(verified.chain),
+                "depth": verified.depth,
+                "root_jti": verified.root_jti,
+                "leaf_jti": verified.leaf_jti,
+                "allowed_tools": sorted(verified.allowed_tools),
+                "expires_at": verified.expires_at,
+                "taint": {
+                    "ingress_tainted": verified.taint.ingress_tainted,
+                    "sensitive_read_seen": verified.taint.sensitive_read_seen,
+                },
+            }
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 2
+    except DelegationError as exc:
+        secrets = checkpoint_credentials()
+        if command == "delegate-verify":
+            sys.stdout.write(json.dumps({"ok": False, "error": redact_credentials(str(exc), secrets)}, indent=2) + "\n")
+            return 1
+        sys.stderr.write(redact_diagnostics(f"Delegation error: {exc}\n", secrets))
         return 1
 
     sys.stdout.write(json.dumps(summary, indent=2, allow_nan=False) + "\n")
@@ -424,6 +713,7 @@ def build_proxy_http_parser() -> GatewayArgumentParser:
         default=False,
         help="Enable debug mode with detailed diagnostics.",
     )
+    _add_delegation_proxy_flags(parser)
     return parser
 
 
@@ -519,6 +809,7 @@ def build_http_proxy_config_from_cli(args: argparse.Namespace) -> tuple[Any, fro
     else:
         effective_audit_chain = bool(policy.audit_chain or env_audit_chain is True)
     policy.audit_chain = effective_audit_chain
+    _apply_delegation_cli_overrides(policy, args)
 
     if args.events_path:
         ep = Path(args.events_path)
@@ -623,6 +914,13 @@ def _run_proxy_http(argv: list[str]) -> int:
             "ml_scope": cfg.policy.ml_scope,
             "events_path": str(cfg.events_path) if cfg.events_path else None,
             "audit_chain": cfg.audit_chain,
+            "delegation": {
+                "enabled": cfg.policy.delegation.enabled,
+                "required": cfg.policy.delegation.required,
+                "require_holder_proof": cfg.policy.delegation.require_holder_proof,
+                "audience": cfg.policy.delegation.audience,
+                "max_depth": cfg.policy.delegation.max_depth,
+            },
         }
         sys.stdout.write(json.dumps(redact_credentials(summary, secrets), indent=2) + "\n")
         sys.stdout.flush()
@@ -683,6 +981,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if argv_items and argv_items[0] in {"checkpoint-keygen", "checkpoint-create"}:
         return _run_checkpoint_command(argv_items[0], argv_items[1:])
+
+    if argv_items and argv_items[0] in {
+        "delegate-keygen",
+        "delegate-mint",
+        "delegate-attenuate",
+        "delegate-verify",
+    }:
+        return _run_delegation_command(argv_items[0], argv_items[1:])
 
     try:
         args = parse_args(argv_items)

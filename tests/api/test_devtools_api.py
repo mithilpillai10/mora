@@ -127,6 +127,31 @@ def test_ledger_verifies_and_detects_tampering(client: TestClient) -> None:
     assert audit["reason"]
 
 
+def test_incident_badge_matches_active_ledger(client: TestClient) -> None:
+    writer = AuditChainWriter(config.API_EVENTS_PATH)
+    event = {
+        "id": "decafbad-8052-44e8-89b8-9162400327fb",
+        "ts": "2026-12-06T09:00:00+00:00",
+        "type": "verdict", "protected": True, "session_id": "ledger-parity", "tool": "read_file",
+        "verdict": {"action": "block", "detector": "policy", "reason": "Fixture denial"},
+    }
+    writer.audit_path.write_text(json.dumps(event) + "\n", encoding="utf-8")
+    row = writer.append(event)
+
+    def assert_status(expected: str) -> None:
+        assert client.get("/audit/ledger").json()["chain_status"] == expected
+        response = client.get("/incidents?source=live")
+        assert response.json()["incidents"][0]["audit_chain_status"] == expected
+        response = client.get("/incidents/INC-decafbad")
+        assert response.status_code == 200
+        assert response.json()["audit_chain_status"] == expected
+
+    assert_status("verified")
+    chain = writer.chain_path
+    chain.write_text(chain.read_text(encoding="utf-8").replace(row["event_hash"], "f" * 64), encoding="utf-8")
+    assert_status("failed")
+
+
 def test_ledger_verifies_checkpoint_and_fails_closed_on_rollback(
     client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

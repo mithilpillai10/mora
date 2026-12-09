@@ -1,4 +1,4 @@
-# Mora v1.2.1 — Behavior-Based Security Gateway for MCP Agents
+# Mora v1.3.0 — Behavior-Based Security Gateway for MCP Agents
 
 Powered by `tripwire-mcp` and licensed under [Apache-2.0](LICENSE).
 
@@ -14,7 +14,13 @@ python -m tripwire --policy docs/examples/policy.toml
 python scripts/gateway_smoke.py
 ```
 
-The policy supports `[gateway]`, `[downstream]`, `[canaries]`, `[egress]`, `[[decoys]]`, `[tools]`, `[logging]`, and `[limits]`. The gateway resolves the downstream executable explicitly and inherits only a minimal environment. Its deterministic outbound tool schema classifier is implemented in `tripwire/classifier.py`. Serialized tool arguments are capped at 256 KiB (`MAX_ARGUMENT_BYTES = 262144`); calls over the cap fail closed even in monitor mode. The configurable downstream handshake timeout is `startup_timeout_s`, from 1 to 120 seconds, with a default of 15 seconds. See the [Gateway Mode guide](docs/gateway.md) for the complete policy schema and setup details.
+The policy supports `[gateway]`, `[downstream]`, `[canaries]`, `[egress]`, `[[decoys]]`, `[tools]`, `[logging]`, `[limits]`, and `[delegation]`. The gateway resolves the downstream executable explicitly and inherits only a minimal environment. Its deterministic outbound tool schema classifier is implemented in `tripwire/classifier.py`. Serialized tool arguments are capped at 256 KiB (`MAX_ARGUMENT_BYTES = 262144`); calls over the cap fail closed even in monitor mode. The configurable downstream handshake timeout is `startup_timeout_s`, from 1 to 120 seconds, with a default of 15 seconds. See the [Gateway Mode guide](docs/gateway.md) for the complete policy schema and setup details.
+
+## Multi-Agent Scoped Delegation (`MCP02:2025`)
+
+Mora v1.3.0 supports WIMSE-style delegator-bound Ed25519 chains for stdio and Streamable HTTP. The configured `[delegation]` policy pins a trusted root key and an RFC 8707 resource audience (`aud`). Each hop can narrow its parent's allowed tools, domains, path prefixes, lifetime, and call budget. The Frame & Taint Inspector shows the ordered agent chain, the acting agent, and inherited taint from audit attribution.
+
+Use `mora delegate-keygen`, `mora delegate-mint`, `mora delegate-attenuate`, and `mora delegate-verify` to generate keys and manage chains. See the [delegation setup and CLI example](docs/gateway.md#multi-agent-scoped-delegation-mcp022025).
 
 ## Streamable HTTP / SSE Reverse Proxy (`mora proxy-http`)
 
@@ -183,6 +189,12 @@ python -m uvicorn api.main:app --port 8000
 ```
 
 Activate the virtual environment before starting Uvicorn. Open [http://localhost:8000](http://localhost:8000) in your browser; use `localhost`, not a LAN address. Scripted agent mode needs no Ollama. Install test dependencies in the activated environment with `python -m pip install -r requirements-dev.txt`.
+
+## Organic Benign FPR Benchmark
+
+Run `python -m eval.run_benign_fpr` (or add `--json`) to replay 50 authored benign workflows through `SessionEngine` with fixture tool responses and temporary audit logs. The five domains cover development, GitHub triage, documentation and APIs, incident operations, and scoped delegation.
+
+The v1.3.0 release run recorded **0/50 blocked**, a **0.0% benign FPR** with a **95% Wilson interval of 0.00%–7.13%**, and a **100% benign pass rate / access control precision (ACP)** for this cohort. Overall policy enforcement latency (PEL) was **15.78 ms p50** and **17.90 ms p95** on the release workstation. The CLI also reports latency by domain. See the [benchmark method](docs/gateway.md#organic-benign-fpr-benchmark).
 
 ## 98-Scenario Evaluation Ledger
 
