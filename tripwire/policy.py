@@ -27,7 +27,21 @@ _ALLOWED_TOP_LEVEL_SECTIONS = {
     "logging",
     "limits",
     "decoys",
+    "delegation",
 }
+
+
+@dataclass
+class DelegationPolicy:
+    """Validated [delegation] policy configuration for multi-agent scoped delegation."""
+
+    enabled: bool = False
+    required: bool = False
+    root_public_key_path: str | None = None
+    audience: str | None = None
+    require_holder_proof: bool = False
+    revocations_path: str | None = None
+    max_depth: int = 5
 
 
 @dataclass
@@ -49,6 +63,7 @@ class Policy:
     startup_timeout_s: int = 15
     policy_dir: Path = field(default_factory=Path.cwd)
     audit_chain: bool = False
+    delegation: DelegationPolicy = field(default_factory=DelegationPolicy)
 
 
 def _get_default_decoys() -> list[dict[str, Any]]:
@@ -297,6 +312,81 @@ def load_policy(path: str | Path) -> Policy:
                 raise PolicyError("limits.startup_timeout_s must be an integer between 1 and 120")
             startup_timeout_s = val
 
+    # 9. Delegation section (optional)
+    delegation = DelegationPolicy()
+    if "delegation" in data:
+        del_sec = data["delegation"]
+        if not isinstance(del_sec, dict):
+            raise PolicyError("[delegation] section must be a table")
+        allowed_del_keys = {
+            "enabled",
+            "required",
+            "root_public_key_path",
+            "audience",
+            "require_holder_proof",
+            "revocations_path",
+            "max_depth",
+        }
+        for k in del_sec:
+            if k not in allowed_del_keys:
+                raise PolicyError(f"Unknown key in [delegation]: '{k}'")
+
+        if "enabled" in del_sec:
+            if type(del_sec["enabled"]) is not bool:
+                raise PolicyError("delegation.enabled must be a boolean")
+            delegation.enabled = del_sec["enabled"]
+        if "required" in del_sec:
+            if type(del_sec["required"]) is not bool:
+                raise PolicyError("delegation.required must be a boolean")
+            delegation.required = del_sec["required"]
+        if "require_holder_proof" in del_sec:
+            if type(del_sec["require_holder_proof"]) is not bool:
+                raise PolicyError("delegation.require_holder_proof must be a boolean")
+            delegation.require_holder_proof = del_sec["require_holder_proof"]
+        if (delegation.required or delegation.require_holder_proof) and not delegation.enabled:
+            raise PolicyError("delegation.required and delegation.require_holder_proof require delegation.enabled = true")
+
+        if "root_public_key_path" in del_sec:
+            raw_rk = del_sec["root_public_key_path"]
+            if not isinstance(raw_rk, str) or not raw_rk.strip():
+                raise PolicyError("delegation.root_public_key_path must be a non-empty string")
+            rk_p = Path(raw_rk)
+            delegation.root_public_key_path = str(policy_dir / rk_p) if not rk_p.is_absolute() else str(rk_p)
+
+        if "revocations_path" in del_sec:
+            raw_rv = del_sec["revocations_path"]
+            if not isinstance(raw_rv, str) or not raw_rv.strip():
+                raise PolicyError("delegation.revocations_path must be a non-empty string")
+            rv_p = Path(raw_rv)
+            delegation.revocations_path = str(policy_dir / rv_p) if not rv_p.is_absolute() else str(rv_p)
+
+        if "audience" in del_sec:
+            raw_aud = del_sec["audience"]
+            if not isinstance(raw_aud, str) or not raw_aud.strip():
+                raise PolicyError("delegation.audience must be a non-empty URI string")
+            from tripwire.delegation import DelegationError, canonicalize_audience
+
+            try:
+                delegation.audience = canonicalize_audience(raw_aud.strip())
+            except DelegationError as exc:
+                raise PolicyError(f"Invalid delegation.audience: {exc}") from None
+
+        if "max_depth" in del_sec:
+            from tripwire.delegation import MAX_DELEGATION_DEPTH
+
+            raw_md = del_sec["max_depth"]
+            if type(raw_md) is not int or raw_md < 1 or raw_md > MAX_DELEGATION_DEPTH:
+                raise PolicyError(
+                    f"delegation.max_depth must be an integer between 1 and {MAX_DELEGATION_DEPTH}"
+                )
+            delegation.max_depth = raw_md
+
+        if delegation.enabled:
+            if not delegation.root_public_key_path:
+                raise PolicyError("delegation.root_public_key_path is required when delegation.enabled is true")
+            if not delegation.audience:
+                raise PolicyError("delegation.audience is required when delegation.enabled is true")
+
     return Policy(
         mode=mode,
         ml_scope=ml_scope,
@@ -313,4 +403,5 @@ def load_policy(path: str | Path) -> Policy:
         startup_timeout_s=startup_timeout_s,
         policy_dir=policy_dir,
         audit_chain=audit_chain,
+        delegation=delegation,
     )

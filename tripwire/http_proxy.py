@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import hashlib
 import hmac
+import inspect
 import ipaddress
 import json
 import logging
@@ -23,6 +24,7 @@ import time
 from typing import Any
 import urllib.parse
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 import anyio
 import httpx
 from starlette.applications import Starlette
@@ -32,9 +34,25 @@ from starlette.routing import Route
 
 from models import ToolCall, Verdict
 from tripwire.audit_chain import MAX_JSON_NESTING_DEPTH, AuditChainWriter, _check_json_nesting_depth
+from tripwire.delegation import (
+    DelegationBudgetTracker,
+    DelegationError,
+    ProofReplayCache,
+    RevocationStore,
+    RootChainTaintLedger,
+    RootIngressBarrier,
+    VerifiedDelegation,
+    canonicalize_audience,
+    ed25519_key_id,
+    load_public_key,
+    validate_ed25519_public_key_bytes,
+    verify_delegation_chain,
+    verify_holder_proof,
+)
 from tripwire.downstream_env import (
     checkpoint_credentials,
     passthrough_credentials,
+    redact_credentials,
     redact_diagnostics,
 )
 from tripwire.engine import (
@@ -56,6 +74,13 @@ MCP_METHOD_HEADER = "Mcp-Method"
 MCP_NAME_HEADER = "Mcp-Name"
 MCP_PARAM_HEADER_PREFIX = "Mcp-Param-"
 LAST_EVENT_ID_HEADER = "Last-Event-ID"
+DELEGATION_HEADER = "X-Mora-Delegation"
+DELEGATION_PROOF_HEADER = "X-Mora-Delegation-Proof"
+_DELEGATION_META_PREFIX = "io.mora/delegation"
+_STRIPPED_DELEGATION_HEADERS = frozenset({
+    DELEGATION_HEADER.lower(),
+    DELEGATION_PROOF_HEADER.lower(),
+})
 MODERN_PROTOCOL_VERSION = "2026-07-28"
 JSONRPC_HEADER_MISMATCH = -32020
 PROTOCOL_VERSION_META_KEY = "io.modelcontextprotocol/protocolVersion"
@@ -279,7 +304,10 @@ class HttpProxyConfig:
     read_timeout_s: float | None = None
     request_timeout_s: float | None = None
     stream_timeout_s: float = DEFAULT_STREAM_TIMEOUT_S
+    revocation_poll_interval_s: float = 0.25
     http_client: httpx.AsyncClient | None = None
+    delegation_root_public_key: Ed25519PublicKey | None = None
+    revocation_store: RevocationStore | None = None
 
     def __post_init__(self) -> None:
         self.upstream_url = validate_upstream_url(
@@ -307,6 +335,8 @@ class HttpProxyConfig:
             raise HttpProxyConfigError("connect_timeout_s must be positive and finite")
         if not math.isfinite(self.stream_timeout_s) or self.stream_timeout_s <= 0:
             raise HttpProxyConfigError("stream_timeout_s must be positive and finite")
+        if not math.isfinite(self.revocation_poll_interval_s) or self.revocation_poll_interval_s <= 0:
+            raise HttpProxyConfigError("revocation_poll_interval_s must be positive and finite")
         if self.proxy_token is None:
             env_token = os.getenv("TRIPWIRE_PROXY_TOKEN", "").strip()
             self.proxy_token = env_token or None
@@ -324,6 +354,31 @@ class HttpProxyConfig:
             self.request_timeout_s = float(self.read_timeout_s)
         if not math.isfinite(self.request_timeout_s) or self.request_timeout_s <= 0:
             raise HttpProxyConfigError("request_timeout_s must be positive and finite")
+        del_cfg = getattr(self.policy, "delegation", None)
+        if del_cfg is not None and del_cfg.enabled:
+            if self.delegation_root_public_key is None:
+                if not del_cfg.root_public_key_path:
+                    raise HttpProxyConfigError("Delegation enabled without root_public_key_path")
+                try:
+                    self.delegation_root_public_key = load_public_key(del_cfg.root_public_key_path)
+                except DelegationError as exc:
+                    raise HttpProxyConfigError(str(exc)) from None
+            else:
+                try:
+                    validate_ed25519_public_key_bytes(self.delegation_root_public_key.public_bytes_raw())
+                except DelegationError as exc:
+                    raise HttpProxyConfigError(str(exc)) from None
+            if not del_cfg.audience:
+                raise HttpProxyConfigError("Delegation enabled without canonical audience")
+            try:
+                del_cfg.audience = canonicalize_audience(del_cfg.audience)
+            except DelegationError as exc:
+                raise HttpProxyConfigError(str(exc)) from None
+            if self.revocation_store is None:
+                try:
+                    self.revocation_store = RevocationStore(del_cfg.revocations_path)
+                except DelegationError as exc:
+                    raise HttpProxyConfigError(str(exc)) from None
 
     def protected_credentials(self) -> frozenset[str]:
         """Collect all secrets that must be masked across logs, events, and responses."""
@@ -343,6 +398,55 @@ class HttpProxyConfig:
         return frozenset(creds)
 
 
+class _IngressBarrierLease:
+    """Idempotent single-release ownership handle for an in-flight ``RootIngressBarrier`` count."""
+
+    def __init__(self, barrier: RootIngressBarrier, root_jti: str) -> None:
+        self.barrier = barrier
+        self.root_jti = root_jti
+        self._lock = threading.Lock()
+        self._released = False
+
+    def _claim(self) -> str | None:
+        with self._lock:
+            if self._released:
+                return None
+            self._released = True
+            return self.root_jti
+
+    def release_sync(self) -> None:
+        root = self._claim()
+        if root:
+            self.barrier.end_ingress_sync(root)
+
+    async def release_async(self) -> None:
+        root = self._claim()
+        if root:
+            with anyio.CancelScope(shield=True):
+                await self.barrier.end_ingress(root)
+
+
+class _ManagedStreamingResponse(StreamingResponse):
+    """StreamingResponse guaranteeing idempotent cleanup even if stream startup fails before iteration."""
+
+    def __init__(
+        self,
+        content: Any,
+        *,
+        on_finalize: Callable[[], Awaitable[None]],
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(content, **kwargs)
+        self._on_finalize = on_finalize
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self._on_finalize()
+
+
 @dataclass(frozen=True)
 class PendingRequest:
     """Tracked outbound JSON-RPC request awaiting upstream correlation."""
@@ -351,6 +455,9 @@ class PendingRequest:
     call: ToolCall | None = None
     cursor: str | None = None
     expected_generations: tuple[int, int] | None = None
+    delegation: VerifiedDelegation | None = None
+    extra_credentials: frozenset[str] = frozenset()
+    ingress_lease: _IngressBarrierLease | None = None
 
 
 @dataclass
@@ -365,12 +472,89 @@ class SessionState:
     op_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending_lock: threading.RLock = field(default_factory=threading.RLock)
     pending_requests: dict[tuple[str, str | int], PendingRequest] = field(default_factory=dict)
+    completed_ingress_leases: list[_IngressBarrierLease] = field(default_factory=list)
     active_scopes: set[anyio.CancelScope] = field(default_factory=set)
+    scope_jtis: dict[int, tuple[str, ...]] = field(default_factory=dict)
+    _scope_by_id: dict[int, anyio.CancelScope] = field(default_factory=dict)
     drained_event: asyncio.Event = field(default_factory=asyncio.Event)
+    delegation_pinned: bool = False
+    pinned_is_delegated: bool = False
+    pinned_sub: str | None = None
+    pinned_acting_agent: str | None = None
+    pinned_root_jti: str | None = None
+    pinned_leaf_jti: str | None = None
+    pinned_leaf_digest: str | None = None
+    pinned_leaf_cnf_id: str | None = None
+    pinned_jtis: tuple[str, ...] = ()
+    pinned_exp: int = 0
+    bound_jtis: set[str] = field(default_factory=set)
+    revoked: bool = False
     closed: bool = False
 
     def __post_init__(self) -> None:
         self.drained_event.set()
+
+    def bind_delegation(self, delegation: VerifiedDelegation) -> None:
+        if self.is_modern:
+            return
+        with self.pending_lock:
+            self.bound_jtis.update(delegation.jtis)
+
+    def pin_legacy_delegation(self, delegation: VerifiedDelegation | None) -> None:
+        """Pin initial delegation binding for a Legacy session (created delegated or undelegated)."""
+        with self.pending_lock:
+            if self.delegation_pinned:
+                return
+            self.delegation_pinned = True
+            if delegation is None:
+                self.pinned_is_delegated = False
+                return
+            self.pinned_is_delegated = True
+            self.pinned_sub = delegation.sub
+            self.pinned_acting_agent = delegation.acting_agent
+            self.pinned_root_jti = delegation.root_jti
+            self.pinned_leaf_jti = delegation.leaf_jti
+            self.pinned_leaf_digest = delegation.leaf_digest
+            self.pinned_leaf_cnf_id = ed25519_key_id(delegation.leaf_cnf)
+            self.pinned_jtis = delegation.jtis
+            self.pinned_exp = delegation.expires_at
+            self.bound_jtis.update(delegation.jtis)
+
+    def matches_pinned_delegation(self, delegation: VerifiedDelegation | None) -> bool:
+        """Return True iff the incoming request credentials match this Legacy session's pinned binding."""
+        with self.pending_lock:
+            if not self.delegation_pinned or self.is_modern:
+                return True
+            if not self.pinned_is_delegated:
+                return delegation is None
+            if delegation is None:
+                return False
+            if (
+                not hmac.compare_digest(delegation.sub.encode("utf-8"), (self.pinned_sub or "").encode("utf-8"))
+                or not hmac.compare_digest(
+                    delegation.acting_agent.encode("utf-8"),
+                    (self.pinned_acting_agent or "").encode("utf-8"),
+                )
+                or not hmac.compare_digest(
+                    delegation.root_jti.encode("utf-8"),
+                    (self.pinned_root_jti or "").encode("utf-8"),
+                )
+                or not hmac.compare_digest(
+                    delegation.leaf_jti.encode("utf-8"),
+                    (self.pinned_leaf_jti or "").encode("utf-8"),
+                )
+                or not hmac.compare_digest(
+                    delegation.leaf_digest.encode("utf-8"),
+                    (self.pinned_leaf_digest or "").encode("utf-8"),
+                )
+            ):
+                return False
+            cand_cnf_id = ed25519_key_id(delegation.leaf_cnf)
+            if not hmac.compare_digest(cand_cnf_id.encode("utf-8"), (self.pinned_leaf_cnf_id or "").encode("utf-8")):
+                return False
+            if delegation.expires_at < self.pinned_exp or self.pinned_exp == 0:
+                self.pinned_exp = delegation.expires_at
+            return True
 
     def register_pending(self, key: tuple[str, str | int], entry: PendingRequest) -> bool:
         with self.pending_lock:
@@ -379,25 +563,143 @@ class SessionState:
             self.pending_requests[key] = entry
             return True
 
+    def attach_ingress_lease(self, key: tuple[str, str | int], lease: _IngressBarrierLease) -> bool:
+        with self.pending_lock:
+            entry = self.pending_requests.get(key)
+            if entry is None:
+                return False
+            self.pending_requests[key] = PendingRequest(
+                method=entry.method,
+                call=entry.call,
+                cursor=entry.cursor,
+                expected_generations=entry.expected_generations,
+                delegation=entry.delegation,
+                extra_credentials=entry.extra_credentials,
+                ingress_lease=lease,
+            )
+            return True
+
+    def has_pending(self, key: tuple[str, str | int]) -> bool:
+        with self.pending_lock:
+            return key in self.pending_requests
+
     def pop_pending(self, key: tuple[str, str | int]) -> PendingRequest | None:
         with self.pending_lock:
             return self.pending_requests.pop(key, None)
 
-    def enter_scope(self, scope: anyio.CancelScope) -> bool:
+    def stage_completed_lease(self, lease: _IngressBarrierLease | None) -> None:
+        if lease is None:
+            return
+        with self.pending_lock:
+            self.completed_ingress_leases.append(lease)
+
+    async def flush_completed_leases(self) -> None:
+        with self.pending_lock:
+            leases = list(self.completed_ingress_leases)
+            self.completed_ingress_leases.clear()
+        for lease in leases:
+            await lease.release_async()
+
+    def release_all_ingress_leases_sync(self) -> None:
+        with self.pending_lock:
+            pending_leases = [
+                entry.ingress_lease
+                for entry in self.pending_requests.values()
+                if entry.ingress_lease is not None
+            ]
+            staged = list(self.completed_ingress_leases)
+            self.completed_ingress_leases.clear()
+            self.pending_requests.clear()
+        for lease in (*pending_leases, *staged):
+            lease.release_sync()
+
+    async def release_all_ingress_leases_async(self) -> None:
+        with self.pending_lock:
+            pending_leases = [
+                entry.ingress_lease
+                for entry in self.pending_requests.values()
+                if entry.ingress_lease is not None
+            ]
+            staged = list(self.completed_ingress_leases)
+            self.completed_ingress_leases.clear()
+            self.pending_requests.clear()
+        for lease in (*pending_leases, *staged):
+            await lease.release_async()
+
+    def enter_scope(
+        self,
+        scope: anyio.CancelScope,
+        *,
+        bound_jtis: tuple[str, ...] = (),
+    ) -> bool:
         if self.closed:
             scope.cancel()
             return False
         self.active_scopes.add(scope)
+        if bound_jtis:
+            with self.pending_lock:
+                sid = id(scope)
+                self.scope_jtis[sid] = tuple(bound_jtis)
+                self._scope_by_id[sid] = scope
         self.drained_event.clear()
         return True
 
     def exit_scope(self, scope: anyio.CancelScope) -> None:
         self.active_scopes.discard(scope)
+        with self.pending_lock:
+            sid = id(scope)
+            self.scope_jtis.pop(sid, None)
+            self._scope_by_id.pop(sid, None)
         if not self.active_scopes:
             self.drained_event.set()
 
+    def cancel_scopes_for_jti(self, revoked_jti: str) -> bool:
+        """Cancel active scopes bound to ``revoked_jti``. Returns True if any Legacy pinned binding matched."""
+        legacy_match = False
+        to_cancel: list[anyio.CancelScope] = []
+        with self.pending_lock:
+            if not self.is_modern and (
+                revoked_jti in self.pinned_jtis or revoked_jti in self.bound_jtis
+            ):
+                legacy_match = True
+                to_cancel.extend(self.active_scopes)
+            else:
+                for sid, jtis in list(self.scope_jtis.items()):
+                    if revoked_jti in jtis:
+                        sc = self._scope_by_id.get(sid)
+                        if sc is not None:
+                            to_cancel.append(sc)
+        if legacy_match:
+            self.revoked = True
+            self.closed = True
+            self.release_all_ingress_leases_sync()
+        for sc in to_cancel:
+            sc.cancel()
+        return legacy_match
+
+    def cancel_delegated_scopes(self) -> None:
+        to_cancel: list[anyio.CancelScope] = []
+        release_leases = False
+        with self.pending_lock:
+            if self.pinned_is_delegated or self.bound_jtis:
+                self.revoked = True
+                self.closed = True
+                release_leases = True
+                to_cancel.extend(self.active_scopes)
+            else:
+                for sid, jtis in list(self.scope_jtis.items()):
+                    if jtis:
+                        sc = self._scope_by_id.get(sid)
+                        if sc is not None:
+                            to_cancel.append(sc)
+        if release_leases:
+            self.release_all_ingress_leases_sync()
+        for sc in to_cancel:
+            sc.cancel()
+
     def cancel_active_scopes(self) -> None:
         self.closed = True
+        self.release_all_ingress_leases_sync()
         for scope in list(self.active_scopes):
             scope.cancel()
 
@@ -420,6 +722,123 @@ class SessionManager:
         self._principals: dict[str, SessionState] = {}
         self._active_streams: int = 0
         self.modern_catalog = SharedCatalogState()
+        self.taint_ledger = RootChainTaintLedger()
+        self.delegation_budget = DelegationBudgetTracker()
+        self.taint_barrier = RootIngressBarrier()
+        self.proof_replay_cache = ProofReplayCache()
+        self.revocation_store: RevocationStore | None = cfg.revocation_store
+        self._watcher_task: asyncio.Task[None] | None = None
+        self._watcher_holders: int = 0
+        self._lifespan_watcher: bool = False
+        if self.revocation_store is not None:
+            self.revocation_store.register_callback(self.on_jti_revoked)
+
+    def on_jti_revoked(self, revoked_jti: str) -> None:
+        """Immediately terminate active sessions/streams bound to a revoked jti."""
+        with self._lock:
+            all_states = list(self._sessions.values()) + list(self._principals.values())
+        for state in all_states:
+            state.cancel_scopes_for_jti(revoked_jti)
+
+    def cancel_all_delegated_scopes(self) -> None:
+        """Fail closed by cancelling all active delegated streams/requests."""
+        with self._lock:
+            all_states = list(self._sessions.values()) + list(self._principals.values())
+        for state in all_states:
+            state.cancel_delegated_scopes()
+
+    def are_jtis_revoked(self, jtis: tuple[str, ...]) -> bool:
+        """Return True (fail-closed on reload error) if any jti in ``jtis`` is revoked."""
+        if not jtis or self.revocation_store is None:
+            return False
+        try:
+            return self.revocation_store.first_revoked_jti(jtis) is not None
+        except DelegationError:
+            return True
+
+    def poll_revocations(self) -> None:
+        """Reload revocation file if modified; trigger revocation callbacks or fail-closed."""
+        if self.revocation_store is None or self.revocation_store.path is None:
+            return
+        try:
+            self.revocation_store.first_revoked_jti(())
+        except DelegationError as exc:
+            log.warning("Revocation store reload failed; failing closed: %s", exc)
+            self.cancel_all_delegated_scopes()
+
+    def _ensure_watcher_locked(self) -> None:
+        if self.revocation_store is None or self.revocation_store.path is None:
+            return
+        if self._watcher_task is not None and not self._watcher_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _watch_loop() -> None:
+            try:
+                while True:
+                    self.poll_revocations()
+                    await asyncio.sleep(self._cfg.revocation_poll_interval_s)
+            except asyncio.CancelledError:
+                return
+
+        self._watcher_task = loop.create_task(_watch_loop())
+
+    def acquire_watcher(self, *, lifespan: bool = False) -> None:
+        with self._lock:
+            if lifespan:
+                self._lifespan_watcher = True
+            else:
+                self._watcher_holders += 1
+            self._ensure_watcher_locked()
+
+    async def release_watcher(self, *, lifespan: bool = False) -> None:
+        task_to_stop: asyncio.Task[None] | None = None
+        with self._lock:
+            if lifespan:
+                self._lifespan_watcher = False
+            else:
+                self._watcher_holders = max(0, self._watcher_holders - 1)
+            if not self._lifespan_watcher and self._watcher_holders == 0 and self._watcher_task is not None:
+                task_to_stop = self._watcher_task
+                self._watcher_task = None
+        if task_to_stop is not None:
+            task_to_stop.cancel()
+            try:
+                await task_to_stop
+            except asyncio.CancelledError:
+                pass
+
+    def is_session_revoked(self, session: SessionState) -> bool:
+        """Check whether any Legacy-pinned jti bound to this session has been revoked."""
+        if session.revoked:
+            return True
+        if self.revocation_store is None:
+            return False
+        if session.is_modern:
+            return False
+        with session.pending_lock:
+            jtis = session.pinned_jtis or tuple(session.bound_jtis)
+        if not jtis:
+            return False
+        try:
+            revoked = self.revocation_store.first_revoked_jti(jtis) is not None
+        except DelegationError:
+            revoked = True
+        if revoked:
+            session.revoked = True
+            return True
+        return False
+
+    def is_session_id_revoked(self, session_id: str) -> bool:
+        """Check whether a Legacy session ID belongs to a revoked session."""
+        with self._lock:
+            state = self._sessions.get(session_id)
+        if state is None:
+            return False
+        return self.is_session_revoked(state)
 
     def _evict_expired_locked(self, now: float) -> None:
         ttl = self._cfg.session_ttl_s
@@ -458,6 +877,8 @@ class SessionManager:
                 audit_chain=self._audit_writer,
                 credentials=self._credentials,
                 events_path=self._cfg.events_path,
+                taint_ledger=self.taint_ledger,
+                delegation_budget=self.delegation_budget,
             )
             state = SessionState(proxy_session_id=proxy_sid, engine=engine, is_modern=False)
             self._sessions[proxy_sid] = state
@@ -488,6 +909,8 @@ class SessionManager:
                 credentials=self._credentials,
                 events_path=self._cfg.events_path,
                 catalog=self.modern_catalog,
+                taint_ledger=self.taint_ledger,
+                delegation_budget=self.delegation_budget,
             )
             state = SessionState(proxy_session_id=principal_sid, engine=engine, is_modern=True)
             self._principals[principal_key] = state
@@ -629,80 +1052,98 @@ def _inspect_upstream_jsonrpc_item(
         if pending is None:
             raise SSEInspectionError("Unmatched or duplicate upstream JSON-RPC response id")
 
-        if has_result and not has_error:
-            result = msg["result"]
-            if isinstance(result, dict):
-                raw_result_type = result.get("resultType")
-                if raw_result_type is not None and not isinstance(raw_result_type, str):
-                    raise SSEInspectionError("Invalid resultType in upstream result")
-                result_type = raw_result_type if raw_result_type is not None else "complete"
-                if result_type == "input_required":
-                    if pending.method not in _MRTR_SUPPORTED_METHODS:
-                        raise SSEInspectionError(
-                            f"Unsupported method {pending.method!r} returned resultType 'input_required'"
-                        )
-                    input_reqs = result.get("inputRequests")
-                    req_state = result.get("requestState")
-                    if input_reqs is None and req_state is None:
-                        raise SSEInspectionError("input_required result must carry inputRequests or requestState")
-                    if input_reqs is not None and not isinstance(input_reqs, dict):
-                        raise SSEInspectionError("Malformed inputRequests in input_required result")
-                    if req_state is not None and not isinstance(req_state, str):
-                        raise SSEInspectionError("Malformed requestState in input_required result")
-                    if (
-                        req_state is not None
-                        and session.engine.credentials
-                        and session.engine.redact_payload(req_state) != req_state
-                    ):
-                        raise SSEInspectionError(
-                            "Upstream requestState contains protected credential material"
-                        )
+        try:
+            if has_result and not has_error:
+                result = msg["result"]
+                if isinstance(result, dict):
+                    raw_result_type = result.get("resultType")
+                    if raw_result_type is not None and not isinstance(raw_result_type, str):
+                        raise SSEInspectionError("Invalid resultType in upstream result")
+                    result_type = raw_result_type if raw_result_type is not None else "complete"
+                    if result_type == "input_required":
+                        if pending.method not in _MRTR_SUPPORTED_METHODS:
+                            raise SSEInspectionError(
+                                f"Unsupported method {pending.method!r} returned resultType 'input_required'"
+                            )
+                        input_reqs = result.get("inputRequests")
+                        req_state = result.get("requestState")
+                        if input_reqs is None and req_state is None:
+                            raise SSEInspectionError("input_required result must carry inputRequests or requestState")
+                        if input_reqs is not None and not isinstance(input_reqs, dict):
+                            raise SSEInspectionError("Malformed inputRequests in input_required result")
+                        if req_state is not None and not isinstance(req_state, str):
+                            raise SSEInspectionError("Malformed requestState in input_required result")
+                        if (
+                            req_state is not None
+                            and (session.engine.credentials or pending.extra_credentials)
+                            and session.engine.redact_payload(req_state, extra_credentials=pending.extra_credentials) != req_state
+                        ):
+                            raise SSEInspectionError(
+                                "Upstream requestState contains protected credential material"
+                            )
+                        try:
+                            inspected_mrtr = session.engine.record_input_required_result(
+                                pending.method,
+                                pending.call,
+                                result,
+                                delegation=pending.delegation,
+                                extra_credentials=pending.extra_credentials,
+                            )
+                        except ValueError as exc:
+                            raise SSEInspectionError(str(exc)) from exc
+                        msg = {**msg, "result": inspected_mrtr}
+                        return session.engine.redact_payload(msg, extra_credentials=pending.extra_credentials)
+
+                if pending.method == "tools/list":
+                    if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+                        raise SSEInspectionError("Malformed upstream tools/list result")
+                    next_cursor = result.get("nextCursor")
+                    if next_cursor is not None and not isinstance(next_cursor, str):
+                        raise SSEInspectionError("Invalid nextCursor in upstream tools/list result")
+                    ttl_ms, cache_scope = _validate_caching_metadata(result)
                     try:
-                        inspected_mrtr = session.engine.record_input_required_result(
-                            pending.method, pending.call, result
+                        inspected_tools = session.engine.process_tools_list_page(
+                            result["tools"],
+                            cursor=pending.cursor,
+                            next_cursor=next_cursor,
+                            emit_audit=True,
+                            ttl_ms=ttl_ms,
+                            cache_scope=cache_scope,
+                            expected_generations=pending.expected_generations,
                         )
                     except ValueError as exc:
                         raise SSEInspectionError(str(exc)) from exc
-                    msg = {**msg, "result": inspected_mrtr}
-                    return session.engine.redact_payload(msg)
+                    updated_result = dict(result)
+                    updated_result["tools"] = inspected_tools
+                    msg = {**msg, "result": updated_result}
+                elif pending.method == "tools/call":
+                    if pending.call is None:
+                        raise SSEInspectionError("Missing call context for tools/call response")
+                    try:
+                        inspected_result = session.engine.record_tool_result(
+                            pending.call,
+                            result,
+                            delegation=pending.delegation,
+                            extra_credentials=pending.extra_credentials,
+                        )
+                    except ValueError as exc:
+                        raise SSEInspectionError(str(exc)) from exc
+                    msg = {**msg, "result": inspected_result}
+                elif pending.method == "server/discover":
+                    if not isinstance(result, dict):
+                        raise SSEInspectionError("Malformed upstream server/discover result")
+                    _validate_caching_metadata(result)
+                    supported_vers = result.get("supportedVersions")
+                    if supported_vers is not None and (
+                        not isinstance(supported_vers, list)
+                        or not all(isinstance(v, str) for v in supported_vers)
+                    ):
+                        raise SSEInspectionError("Malformed supportedVersions in upstream server/discover result")
 
-            if pending.method == "tools/list":
-                if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
-                    raise SSEInspectionError("Malformed upstream tools/list result")
-                next_cursor = result.get("nextCursor")
-                if next_cursor is not None and not isinstance(next_cursor, str):
-                    raise SSEInspectionError("Invalid nextCursor in upstream tools/list result")
-                ttl_ms, cache_scope = _validate_caching_metadata(result)
-                try:
-                    inspected_tools = session.engine.process_tools_list_page(
-                        result["tools"],
-                        cursor=pending.cursor,
-                        next_cursor=next_cursor,
-                        emit_audit=True,
-                        ttl_ms=ttl_ms,
-                        cache_scope=cache_scope,
-                        expected_generations=pending.expected_generations,
-                    )
-                except ValueError as exc:
-                    raise SSEInspectionError(str(exc)) from exc
-                updated_result = dict(result)
-                updated_result["tools"] = inspected_tools
-                msg = {**msg, "result": updated_result}
-            elif pending.method == "tools/call":
-                if pending.call is None:
-                    raise SSEInspectionError("Missing call context for tools/call response")
-                inspected_result = session.engine.record_tool_result(pending.call, result)
-                msg = {**msg, "result": inspected_result}
-            elif pending.method == "server/discover":
-                if not isinstance(result, dict):
-                    raise SSEInspectionError("Malformed upstream server/discover result")
-                _validate_caching_metadata(result)
-                supported_vers = result.get("supportedVersions")
-                if supported_vers is not None and (
-                    not isinstance(supported_vers, list)
-                    or not all(isinstance(v, str) for v in supported_vers)
-                ):
-                    raise SSEInspectionError("Malformed supportedVersions in upstream server/discover result")
+            return session.engine.redact_payload(msg, extra_credentials=pending.extra_credentials)
+        finally:
+            if pending.ingress_lease is not None:
+                session.stage_completed_lease(pending.ingress_lease)
 
     return session.engine.redact_payload(msg)
 
@@ -1255,8 +1696,18 @@ def _validate_modern_param_headers(
     return cat_gen, param_headers, None
 
 
-def _derive_modern_principal_key(request: Request) -> str:
-    """Derive a principal bucket key strictly from verified identity (Authorization hash or shared anonymous)."""
+def _derive_modern_principal_key(
+    request: Request,
+    delegation: VerifiedDelegation | None = None,
+) -> str:
+    """Derive a principal bucket key strictly from verified identity."""
+    if delegation is not None:
+        identity_bytes = json.dumps(
+            [delegation.sub, delegation.acting_agent, delegation.root_jti],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return f"deleg:{hashlib.sha256(identity_bytes).hexdigest()}"
     auth_header = request.headers.get("authorization")
     if auth_header and auth_header.strip():
         auth_hash = hashlib.sha256(auth_header.strip().encode("utf-8")).hexdigest()
@@ -1283,7 +1734,8 @@ def _build_upstream_headers(
         # Modern 2026-07-28: forward validated SEP-2243 headers; never forward Mcp-Session-Id or Last-Event-ID.
         if extra_headers:
             for k, v in extra_headers.items():
-                headers[k] = v
+                if k.lower() not in _STRIPPED_DELEGATION_HEADERS:
+                    headers[k] = v
     else:
         proto_ver = request.headers.get(MCP_PROTOCOL_VERSION_HEADER)
         if proto_ver and not _CONTROL_CHARS_RE.search(proto_ver):
@@ -1293,9 +1745,10 @@ def _build_upstream_headers(
             headers[LAST_EVENT_ID_HEADER] = last_event_id
         if session.upstream_session_id:
             headers[MCP_SESSION_ID_HEADER] = session.upstream_session_id
-    # Operator-configured upstream headers take precedence; never inherit client Authorization or Cookie.
+    # Operator-configured upstream headers take precedence; never inherit client Authorization, Cookie, or Mora delegation.
     for k, v in cfg.upstream_headers.items():
-        headers[k] = v
+        if k.lower() not in _STRIPPED_DELEGATION_HEADERS:
+            headers[k] = v
     return headers
 
 
@@ -1303,6 +1756,21 @@ def _check_upstream_content_encoding(upstream_resp: httpx.Response) -> bool:
     """Return True if upstream response Content-Encoding is safe (empty or identity)."""
     ce = (upstream_resp.headers.get("content-encoding") or "").strip().lower()
     return ce in ("", "identity")
+
+
+def _strip_delegation_meta_from_container(container: Any) -> None:
+    if isinstance(container, dict):
+        meta = container.get("_meta")
+        if isinstance(meta, dict):
+            for key in [k for k in meta if isinstance(k, str) and k.startswith(_DELEGATION_META_PREFIX)]:
+                del meta[key]
+
+
+def _strip_reserved_delegation_meta(item: dict[str, Any]) -> None:
+    """Remove all reserved ``io.mora/delegation*`` keys from every protocol metadata container."""
+    _strip_delegation_meta_from_container(item)
+    _strip_delegation_meta_from_container(item.get("params"))
+    _strip_delegation_meta_from_container(item.get("result"))
 
 
 def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
@@ -1338,9 +1806,11 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
 
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
+        sessions.acquire_watcher(lifespan=True)
         try:
             yield
         finally:
+            await sessions.release_watcher(lifespan=True)
             sessions.cancel_all_active_scopes()
             if owns_client:
                 await client.aclose()
@@ -1358,10 +1828,14 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         *,
         allow_streaming_response: bool,
         release_lock_on_return: bool,
+        delegation: VerifiedDelegation | None = None,
+        ingress_lease: _IngressBarrierLease | None = None,
         extra_headers: Mapping[str, str] | None = None,
+        extra_credentials: frozenset[str] = frozenset(),
         on_stream_close: Any | None = None,
     ) -> Response | dict[str, Any] | list[dict[str, Any]] | None:
         """Forward one validated JSON-RPC message upstream and inspect the response."""
+        _strip_reserved_delegation_meta(item)
         forward_bytes = json.dumps(item, ensure_ascii=False, allow_nan=False).encode("utf-8")
         upstream_headers = _build_upstream_headers(
             request,
@@ -1442,7 +1916,12 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 return Response(status_code=upstream_resp.status_code, headers=resp_headers)
 
             if content_type == "text/event-stream":
-                deadline = time.monotonic() + cfg.stream_timeout_s
+                stream_limit_s = cfg.stream_timeout_s
+                if delegation is not None:
+                    stream_limit_s = min(stream_limit_s, max(0.0, float(delegation.expires_at) - time.time()))
+                elif session.pinned_is_delegated and session.pinned_exp > 0:
+                    stream_limit_s = min(stream_limit_s, max(0.0, float(session.pinned_exp) - time.time()))
+                deadline = time.monotonic() + stream_limit_s
                 frame_iter = _iter_bounded_sse_frames(
                     upstream_resp.aiter_bytes(),
                     cfg.max_sse_frame_bytes,
@@ -1465,6 +1944,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                                 continue
                             parsed_evt = _strict_json_loads(raw_data.encode("utf-8"))
                             inspected_evt = _inspect_upstream_payload(parsed_evt, session, sessions=sessions)
+                            await session.flush_completed_leases()
                             if isinstance(inspected_evt, list):
                                 inspected_events.extend(inspected_evt)
                             elif isinstance(inspected_evt, dict):
@@ -1482,6 +1962,8 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                             status_code=502,
                             headers=resp_headers,
                         )
+                    finally:
+                        await session.flush_completed_leases()
                     return inspected_events[0] if len(inspected_events) == 1 else (inspected_events or None)
 
                 initial_chunks: list[bytes] = []
@@ -1493,6 +1975,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         with anyio.fail_after(remaining):
                             first_frame = await frame_iter.__anext__()
                         rendered = _render_inspected_sse_frame(first_frame, session, sessions=sessions)
+                        await session.flush_completed_leases()
                         if rendered is not None:
                             initial_chunks.append(rendered)
                             break
@@ -1511,14 +1994,66 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         headers=resp_headers,
                     )
 
+                stream_scope = anyio.CancelScope()
+                active_jtis = delegation.jtis if delegation is not None else session.pinned_jtis
+                sessions.acquire_watcher()
+                watcher_acquired = True
+                stream_finalized = False
+
+                async def _finalize_stream_once() -> None:
+                    nonlocal stream_finalized, watcher_acquired
+                    if stream_finalized:
+                        return
+                    stream_finalized = True
+                    with anyio.CancelScope(shield=True):
+                        if session.is_modern:
+                            _cleanup_pending()
+                        try:
+                            await stream_ctx.__aexit__(None, None, None)
+                        except Exception as exc:
+                            log.warning(
+                                "Upstream SSE stream close error: %s",
+                                redact_diagnostics(str(exc), credentials),
+                            )
+                        finally:
+                            try:
+                                await session.flush_completed_leases()
+                            except Exception:
+                                pass
+                            if ingress_lease is not None:
+                                try:
+                                    await ingress_lease.release_async()
+                                except Exception:
+                                    pass
+                            session.exit_scope(stream_scope)
+                            if watcher_acquired:
+                                watcher_acquired = False
+                                try:
+                                    await sessions.release_watcher()
+                                except Exception:
+                                    pass
+                            if release_lock_on_return and session.op_lock.locked():
+                                session.op_lock.release()
+                            if on_stream_close is not None:
+                                res = on_stream_close()
+                                if inspect.isawaitable(res):
+                                    await res
+
                 async def sse_generator() -> AsyncIterator[bytes]:
-                    stream_scope = anyio.CancelScope()
                     try:
                         with stream_scope:
-                            session.enter_scope(stream_scope)
+                            session.enter_scope(stream_scope, bound_jtis=active_jtis)
                             for chunk in initial_chunks:
+                                if sessions.is_session_revoked(session) or (
+                                    active_jtis and sessions.are_jtis_revoked(active_jtis)
+                                ):
+                                    raise SSEInspectionError("Delegation token revoked mid-stream")
                                 yield chunk
                             while True:
+                                if sessions.is_session_revoked(session) or (
+                                    active_jtis and sessions.are_jtis_revoked(active_jtis)
+                                ):
+                                    raise SSEInspectionError("Delegation token revoked mid-stream")
                                 remaining = deadline - time.monotonic()
                                 if remaining <= 0:
                                     raise TimeoutError("Upstream SSE stream exceeded deadline")
@@ -1527,9 +2062,21 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                                         frame = await frame_iter.__anext__()
                                     except StopAsyncIteration:
                                         break
+                                if sessions.is_session_revoked(session) or (
+                                    active_jtis and sessions.are_jtis_revoked(active_jtis)
+                                ):
+                                    raise SSEInspectionError("Delegation token revoked mid-stream")
                                 rendered_chunk = _render_inspected_sse_frame(frame, session, sessions=sessions)
+                                await session.flush_completed_leases()
                                 if rendered_chunk is not None:
                                     yield rendered_chunk
+                        if stream_scope.cancel_called and (
+                            sessions.is_session_revoked(session)
+                            or (active_jtis and sessions.are_jtis_revoked(active_jtis))
+                        ):
+                            _cleanup_pending()
+                            err_event = _jsonrpc_error_obj(None, -32000, "Delegation token revoked mid-stream")
+                            yield f"event: error\ndata: {json.dumps(err_event, ensure_ascii=False)}\n\n".encode("utf-8")
                     except TimeoutError:
                         _cleanup_pending()
                         err_event = _jsonrpc_error_obj(None, -32000, "Upstream SSE stream timed out")
@@ -1541,19 +2088,12 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         err_event = _jsonrpc_error_obj(None, -32000, f"SSE stream failed closed: {safe_err}")
                         yield f"event: error\ndata: {json.dumps(err_event, ensure_ascii=False)}\n\n".encode("utf-8")
                     finally:
-                        if session.is_modern:
-                            _cleanup_pending()
-                        session.exit_scope(stream_scope)
-                        with anyio.CancelScope(shield=True):
-                            await stream_ctx.__aexit__(None, None, None)
-                        if release_lock_on_return and session.op_lock.locked():
-                            session.op_lock.release()
-                        if on_stream_close is not None:
-                            on_stream_close()
+                        await _finalize_stream_once()
 
                 cleanup_needed = False
-                return StreamingResponse(
+                return _ManagedStreamingResponse(
                     sse_generator(),
+                    on_finalize=_finalize_stream_once,
                     status_code=upstream_resp.status_code,
                     media_type="text/event-stream",
                     headers=resp_headers,
@@ -1595,10 +2135,12 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     status_code=502,
                     headers=resp_headers,
                 )
+            finally:
+                await session.flush_completed_leases()
 
             if allow_streaming_response:
                 return JSONResponse(
-                    session.engine.redact_payload(inspected),
+                    session.engine.redact_payload(inspected, extra_credentials=extra_credentials),
                     status_code=upstream_resp.status_code,
                     headers=resp_headers,
                 )
@@ -1606,19 +2148,54 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         finally:
             if cleanup_needed:
                 with anyio.CancelScope(shield=True):
-                    await stream_ctx.__aexit__(None, None, None)
+                    try:
+                        await stream_ctx.__aexit__(None, None, None)
+                    except Exception as exc:
+                        log.warning(
+                            "Upstream POST stream cleanup error: %s",
+                            redact_diagnostics(str(exc), credentials),
+                        )
 
-    def _blocked_rpc_error(session: SessionState, req_id: Any, verdict: Verdict) -> dict[str, Any]:
+    def _blocked_rpc_error(
+        session: SessionState,
+        req_id: Any,
+        verdict: Verdict,
+        *,
+        extra_credentials: frozenset[str] = frozenset(),
+    ) -> dict[str, Any]:
+        safe_reason = session.engine.redact_payload(verdict.reason, extra_credentials=extra_credentials)
         return _jsonrpc_error_obj(
             req_id,
             -32003,
-            f"Error: tool call blocked by security policy ({verdict.detector}: {verdict.reason})",
+            f"Error: tool call blocked by security policy ({verdict.detector}: {safe_reason})",
             data={
                 "action": verdict.action,
                 "detector": verdict.detector,
-                "reason": session.engine.redact_payload(verdict.reason),
+                "reason": safe_reason,
             },
         )
+
+    def _item_requires_delegation_budget(item: Mapping[str, Any]) -> bool:
+        """Return True when dispatching ``item`` must consume a delegation max_calls slot."""
+        method = item.get("method")
+        if method == "tools/call":
+            return True
+        if method in ("prompts/get", "resources/read"):
+            params = item.get("params")
+            if isinstance(params, Mapping) and isinstance(params.get("inputResponses"), Mapping):
+                return True
+        return False
+
+    def _budget_audit_label(item: Mapping[str, Any]) -> str:
+        """Extract the target tool/prompt/resource label for dispatch-time budget audits."""
+        method = str(item.get("method") or "unknown")
+        params = item.get("params")
+        if isinstance(params, Mapping):
+            if method in ("tools/call", "prompts/get") and isinstance(params.get("name"), str) and params["name"]:
+                return params["name"]
+            if method == "resources/read" and isinstance(params.get("uri"), str) and params["uri"]:
+                return params["uri"]
+        return method
 
     def _prepare_item(
         session: SessionState,
@@ -1626,6 +2203,8 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         *,
         expected_catalog: SharedCatalogState | None = None,
         expected_generation: int | None = None,
+        delegation: VerifiedDelegation | None = None,
+        extra_credentials: frozenset[str] = frozenset(),
     ) -> tuple[dict[str, Any] | None, tuple[str, str | int] | None, dict[str, Any] | None]:
         """Run Stage 0A/0B/1A/1B/2 pre-forwarding checks for one validated JSON-RPC item."""
         method = item.get("method")
@@ -1645,6 +2224,8 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             else:
                 return _jsonrpc_error_obj(req_id, -32602, "tools/call arguments must be an object"), None, None
 
+            input_responses = params.get("inputResponses")
+            has_input_responses = isinstance(input_responses, Mapping)
             call = ToolCall(
                 name=params["name"],
                 args=tool_args,
@@ -1655,12 +2236,17 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 call,
                 expected_catalog=expected_catalog,
                 expected_generation=expected_generation,
+                delegation=delegation,
+                consume_delegation_budget=False,
+                extra_credentials=extra_credentials,
             )
             if not decision.should_forward:
-                return _blocked_rpc_error(session, req_id, decision.verdict), None, None
+                return _blocked_rpc_error(
+                    session, req_id, decision.verdict, extra_credentials=extra_credentials
+                ), None, None
 
-            input_responses = params.get("inputResponses")
-            if isinstance(input_responses, Mapping):
+            if has_input_responses:
+                assert isinstance(input_responses, Mapping)
                 try:
                     combined_bytes = len(
                         json.dumps({"arguments": tool_args, "inputResponses": dict(input_responses)}).encode("utf-8")
@@ -1671,13 +2257,26 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     "tools/call",
                     call.name,
                     input_responses,
+                    original_args=tool_args,
                     combined_args_bytes=combined_bytes,
+                    delegation=delegation,
+                    extra_credentials=extra_credentials,
                 )
                 if not ir_decision.should_forward:
-                    return _blocked_rpc_error(session, req_id, ir_decision.verdict), None, None
+                    return _blocked_rpc_error(
+                        session, req_id, ir_decision.verdict, extra_credentials=extra_credentials
+                    ), None, None
 
             assert pending_key is not None
-            if not session.register_pending(pending_key, PendingRequest(method="tools/call", call=call)):
+            if not session.register_pending(
+                pending_key,
+                PendingRequest(
+                    method="tools/call",
+                    call=call,
+                    delegation=delegation,
+                    extra_credentials=extra_credentials,
+                ),
+            ):
                 raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
             return None, pending_key, item
 
@@ -1691,9 +2290,13 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         method,
                         str(target_name or method),
                         input_responses,
+                        delegation=delegation,
+                        extra_credentials=extra_credentials,
                     )
                     if not ir_decision.should_forward:
-                        return _blocked_rpc_error(session, req_id, ir_decision.verdict), None, None
+                        return _blocked_rpc_error(
+                            session, req_id, ir_decision.verdict, extra_credentials=extra_credentials
+                        ), None, None
 
         if method == "tools/list":
             params = item.get("params")
@@ -1710,13 +2313,26 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             expected_gens = session.engine.snapshot_catalog_generations()
             if not session.register_pending(
                 pending_key,
-                PendingRequest(method="tools/list", cursor=cursor, expected_generations=expected_gens),
+                PendingRequest(
+                    method="tools/list",
+                    cursor=cursor,
+                    expected_generations=expected_gens,
+                    delegation=delegation,
+                    extra_credentials=extra_credentials,
+                ),
             ):
                 raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
             return None, pending_key, item
 
         if method and pending_key is not None:
-            if not session.register_pending(pending_key, PendingRequest(method=method)):
+            if not session.register_pending(
+                pending_key,
+                PendingRequest(
+                    method=method,
+                    delegation=delegation,
+                    extra_credentials=extra_credentials,
+                ),
+            ):
                 raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
         return None, pending_key, item
 
@@ -1727,6 +2343,8 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         *,
         is_batch: bool,
         parsed_modern_headers: _ParsedModernHeaders | None = None,
+        delegation: VerifiedDelegation | None = None,
+        extra_credentials: frozenset[str] = frozenset(),
     ) -> Response:
         resp_headers = {} if session.is_modern else {MCP_SESSION_ID_HEADER: session.proxy_session_id}
         post_scope = anyio.CancelScope()
@@ -1745,8 +2363,30 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 permit_released = True
                 sessions.release_stream_permit(session)
 
+        def _check_delegation_still_active(
+            active_del: VerifiedDelegation | None,
+            req_secrets: frozenset[str],
+            *,
+            resp_headers_arg: dict[str, str],
+        ) -> JSONResponse | None:
+            if active_del is None:
+                return None
+            try:
+                active_del.assert_active(revocation_store=sessions.revocation_store)
+            except (DelegationError, ValueError, TypeError) as exc:
+                safe_reason = redact_diagnostics(str(exc), credentials | req_secrets)
+                return JSONResponse(
+                    {"error": "Delegation forbidden", "reason": safe_reason},
+                    status_code=403,
+                    headers=resp_headers_arg,
+                )
+            return None
+
         with post_scope:
-            if not session.enter_scope(post_scope):
+            if not session.enter_scope(
+                post_scope,
+                bound_jtis=(delegation.jtis if delegation is not None else ()),
+            ):
                 return JSONResponse({"error": "Session not found"}, status_code=404)
             try:
                 if is_subscriptions_listen:
@@ -1784,6 +2424,40 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         if parsed_modern_headers is not None
                         else None
                     )
+                    if delegation is not None:
+                        p_obj = item.get("params") if isinstance(item.get("params"), Mapping) else {}
+                        m_name = item.get("method")
+                        should_wait_barrier = (
+                            m_name == "tools/call"
+                            and isinstance(p_obj, Mapping)
+                            and (
+                                isinstance(p_obj.get("inputResponses"), Mapping)
+                                or (
+                                    isinstance(p_obj.get("name"), str)
+                                    and session.engine.is_outbound_capable_call(
+                                        p_obj["name"],
+                                        p_obj.get("arguments") if isinstance(p_obj.get("arguments"), Mapping) else None,
+                                    )
+                                )
+                            )
+                        ) or (
+                            m_name in ("prompts/get", "resources/read")
+                            and isinstance(p_obj, Mapping)
+                            and isinstance(p_obj.get("inputResponses"), Mapping)
+                        )
+                        if should_wait_barrier:
+                            try:
+                                await sessions.taint_barrier.wait_for_ingress(
+                                    delegation.root_jti,
+                                    timeout=cfg.request_timeout_s,
+                                )
+                            except TimeoutError:
+                                return JSONResponse({"error": "upstream_timeout"}, status_code=504, headers=resp_headers)
+                        active_err = _check_delegation_still_active(
+                            delegation, extra_credentials, resp_headers_arg=resp_headers
+                        )
+                        if active_err is not None:
+                            return active_err
                     err_obj: dict[str, Any] | None = None
                     pending_key: tuple[str, str | int] | None = None
                     to_forward: dict[str, Any] | None = None
@@ -1804,6 +2478,8 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                                     item,
                                     expected_catalog=active_cat,
                                     expected_generation=cat_gen,
+                                    delegation=delegation,
+                                    extra_credentials=extra_credentials,
                                 )
                             except StaleCatalogError:
                                 continue
@@ -1823,7 +2499,12 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                             )
                     else:
                         try:
-                            err_obj, pending_key, to_forward = _prepare_item(session, item)
+                            err_obj, pending_key, to_forward = _prepare_item(
+                                session,
+                                item,
+                                delegation=delegation,
+                                extra_credentials=extra_credentials,
+                            )
                         except ValueError as exc:
                             return JSONResponse(
                                 _jsonrpc_error_obj(item.get("id"), -32600, str(exc)),
@@ -1833,36 +2514,135 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
 
                     if err_obj is not None:
                         return JSONResponse(
-                            session.engine.redact_payload(err_obj),
+                            session.engine.redact_payload(err_obj, extra_credentials=extra_credentials),
                             status_code=200,
                             headers=resp_headers,
                         )
                     assert to_forward is not None
-                    result = await _forward_single_upstream(
-                        request,
-                        session,
-                        to_forward,
-                        pending_key,
-                        allow_streaming_response=True,
-                        release_lock_on_return=lock_acquired,
-                        extra_headers=effective_extra_headers,
-                        on_stream_close=_release_permit_once if permit_acquired else None,
-                    )
-                    if isinstance(result, StreamingResponse):
-                        if lock_acquired:
-                            lock_handed_off = True
-                        if permit_acquired:
-                            permit_handed_off = True
+                    ingress_lease: _IngressBarrierLease | None = None
+                    if (
+                        delegation is not None
+                        and item.get("method") == "tools/call"
+                        and isinstance(item.get("params"), Mapping)
+                        and isinstance(item["params"].get("name"), str)
+                        and session.engine.is_ingress_capable_tool(item["params"]["name"])
+                    ):
+                        sessions.taint_barrier.begin_ingress(delegation.root_jti)
+                        ingress_lease = _IngressBarrierLease(sessions.taint_barrier, delegation.root_jti)
+                        if pending_key is not None:
+                            session.attach_ingress_lease(pending_key, ingress_lease)
+                    ingress_handed_off = False
+                    try:
+                        active_err = _check_delegation_still_active(
+                            delegation, extra_credentials, resp_headers_arg=resp_headers
+                        )
+                        if active_err is not None:
+                            if pending_key is not None:
+                                session.pop_pending(pending_key)
+                            return active_err
+                        if delegation is not None and _item_requires_delegation_budget(item):
+                            budget_verdict = session.engine.consume_delegation_budget(delegation)
+                            if budget_verdict is not None:
+                                if pending_key is not None:
+                                    session.pop_pending(pending_key)
+                                session.engine.emit_delegation_block_verdict(
+                                    _budget_audit_label(item),
+                                    budget_verdict,
+                                    delegation,
+                                    extra_credentials=extra_credentials,
+                                )
+                                return JSONResponse(
+                                    session.engine.redact_payload(
+                                        _blocked_rpc_error(
+                                            session,
+                                            item.get("id"),
+                                            budget_verdict,
+                                            extra_credentials=extra_credentials,
+                                        ),
+                                        extra_credentials=extra_credentials,
+                                    ),
+                                    status_code=200,
+                                    headers=resp_headers,
+                                )
+                        result = await _forward_single_upstream(
+                            request,
+                            session,
+                            to_forward,
+                            pending_key,
+                            allow_streaming_response=True,
+                            release_lock_on_return=lock_acquired,
+                            delegation=delegation,
+                            ingress_lease=ingress_lease,
+                            extra_headers=effective_extra_headers,
+                            extra_credentials=extra_credentials,
+                            on_stream_close=_release_permit_once if permit_acquired else None,
+                        )
+                        if isinstance(result, StreamingResponse):
+                            if lock_acquired:
+                                lock_handed_off = True
+                            if permit_acquired:
+                                permit_handed_off = True
+                            ingress_handed_off = True
+                            return result
+                        if (
+                            isinstance(result, Response)
+                            and result.status_code in (202, 204)
+                            and not session.is_modern
+                            and pending_key is not None
+                            and session.has_pending(pending_key)
+                        ):
+                            ingress_handed_off = True
+                        assert isinstance(result, Response)
                         return result
-                    assert isinstance(result, Response)
-                    return result
+                    finally:
+                        if ingress_lease is not None and not ingress_handed_off:
+                            await ingress_lease.release_async()
 
                 # Batch execution: strictly sequential under session.op_lock so Stage 1B taint
                 # and Stage 0A catalog updates apply before the next item is evaluated.
                 batch_responses: list[dict[str, Any]] = []
                 for item in items:
+                    if delegation is not None:
+                        p_obj = item.get("params") if isinstance(item.get("params"), Mapping) else {}
+                        m_name = item.get("method")
+                        should_wait_barrier = (
+                            m_name == "tools/call"
+                            and isinstance(p_obj, Mapping)
+                            and (
+                                isinstance(p_obj.get("inputResponses"), Mapping)
+                                or (
+                                    isinstance(p_obj.get("name"), str)
+                                    and session.engine.is_outbound_capable_call(
+                                        p_obj["name"],
+                                        p_obj.get("arguments") if isinstance(p_obj.get("arguments"), Mapping) else None,
+                                    )
+                                )
+                            )
+                        ) or (
+                            m_name in ("prompts/get", "resources/read")
+                            and isinstance(p_obj, Mapping)
+                            and isinstance(p_obj.get("inputResponses"), Mapping)
+                        )
+                        if should_wait_barrier:
+                            try:
+                                await sessions.taint_barrier.wait_for_ingress(
+                                    delegation.root_jti,
+                                    timeout=cfg.request_timeout_s,
+                                )
+                            except TimeoutError:
+                                return JSONResponse({"error": "upstream_timeout"}, status_code=504, headers=resp_headers)
+                        active_err = _check_delegation_still_active(
+                            delegation, extra_credentials, resp_headers_arg=resp_headers
+                        )
+                        if active_err is not None:
+                            return active_err
                     try:
-                        err_obj, pending_key, to_forward = _prepare_item(session, item)
+                        err_obj, pending_key, to_forward = _prepare_item(
+                            session,
+                            item,
+                            delegation=delegation,
+                            extra_credentials=extra_credentials,
+                        )
                     except ValueError as exc:
                         return JSONResponse(
                             _jsonrpc_error_obj(item.get("id"), -32600, str(exc)),
@@ -1873,14 +2653,69 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         batch_responses.append(err_obj)
                         continue
                     assert to_forward is not None
-                    outcome = await _forward_single_upstream(
-                        request,
-                        session,
-                        to_forward,
-                        pending_key,
-                        allow_streaming_response=False,
-                        release_lock_on_return=False,
-                    )
+                    batch_ingress_lease: _IngressBarrierLease | None = None
+                    if (
+                        delegation is not None
+                        and item.get("method") == "tools/call"
+                        and isinstance(item.get("params"), Mapping)
+                        and isinstance(item["params"].get("name"), str)
+                        and session.engine.is_ingress_capable_tool(item["params"]["name"])
+                    ):
+                        sessions.taint_barrier.begin_ingress(delegation.root_jti)
+                        batch_ingress_lease = _IngressBarrierLease(sessions.taint_barrier, delegation.root_jti)
+                        if pending_key is not None:
+                            session.attach_ingress_lease(pending_key, batch_ingress_lease)
+                    batch_lease_handed_off = False
+                    try:
+                        active_err = _check_delegation_still_active(
+                            delegation, extra_credentials, resp_headers_arg=resp_headers
+                        )
+                        if active_err is not None:
+                            if pending_key is not None:
+                                session.pop_pending(pending_key)
+                            return active_err
+                        if delegation is not None and _item_requires_delegation_budget(item):
+                            budget_verdict = session.engine.consume_delegation_budget(delegation)
+                            if budget_verdict is not None:
+                                if pending_key is not None:
+                                    session.pop_pending(pending_key)
+                                session.engine.emit_delegation_block_verdict(
+                                    _budget_audit_label(item),
+                                    budget_verdict,
+                                    delegation,
+                                    extra_credentials=extra_credentials,
+                                )
+                                batch_responses.append(
+                                    _blocked_rpc_error(
+                                        session,
+                                        item.get("id"),
+                                        budget_verdict,
+                                        extra_credentials=extra_credentials,
+                                    )
+                                )
+                                continue
+                        outcome = await _forward_single_upstream(
+                            request,
+                            session,
+                            to_forward,
+                            pending_key,
+                            allow_streaming_response=False,
+                            release_lock_on_return=False,
+                            delegation=delegation,
+                            ingress_lease=batch_ingress_lease,
+                            extra_credentials=extra_credentials,
+                        )
+                        if (
+                            isinstance(outcome, Response)
+                            and outcome.status_code in (202, 204)
+                            and not session.is_modern
+                            and pending_key is not None
+                            and session.has_pending(pending_key)
+                        ):
+                            batch_lease_handed_off = True
+                    finally:
+                        if batch_ingress_lease is not None and not batch_lease_handed_off:
+                            await batch_ingress_lease.release_async()
                     if isinstance(outcome, JSONResponse):
                         return outcome
                     if isinstance(outcome, Response):
@@ -1895,7 +2730,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 if not batch_responses:
                     return Response(status_code=202, headers=resp_headers)
                 return JSONResponse(
-                    session.engine.redact_payload(batch_responses),
+                    session.engine.redact_payload(batch_responses, extra_credentials=extra_credentials),
                     status_code=200,
                     headers=resp_headers,
                 )
@@ -1908,7 +2743,12 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
 
         return JSONResponse({"error": "Session terminated"}, status_code=499)
 
-    async def handle_mcp_get(request: Request, session: SessionState) -> Response:
+    async def handle_mcp_get(
+        request: Request,
+        session: SessionState,
+        *,
+        delegation: VerifiedDelegation | None = None,
+    ) -> Response:
         upstream_headers = _build_upstream_headers(
             request,
             cfg,
@@ -1916,10 +2756,11 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             accept="text/event-stream",
         )
         resp_headers = {MCP_SESSION_ID_HEADER: session.proxy_session_id}
+        active_jtis = delegation.jtis if delegation is not None else session.pinned_jtis
         get_scope = anyio.CancelScope()
 
         with get_scope:
-            if not session.enter_scope(get_scope):
+            if not session.enter_scope(get_scope, bound_jtis=active_jtis):
                 return JSONResponse({"error": "Session not found"}, status_code=404)
             try:
                 try:
@@ -1964,19 +2805,62 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                             headers=resp_headers,
                         )
 
-                    deadline = time.monotonic() + cfg.stream_timeout_s
+                    stream_limit_s = cfg.stream_timeout_s
+                    if delegation is not None:
+                        stream_limit_s = min(
+                            stream_limit_s, max(0.0, float(delegation.expires_at) - time.time())
+                        )
+                    elif session.pinned_is_delegated and session.pinned_exp > 0:
+                        stream_limit_s = min(
+                            stream_limit_s, max(0.0, float(session.pinned_exp) - time.time())
+                        )
+                    deadline = time.monotonic() + stream_limit_s
                     frame_iter = _iter_bounded_sse_frames(
                         upstream_resp.aiter_bytes(),
                         cfg.max_sse_frame_bytes,
                         deadline=deadline,
                     ).__aiter__()
 
+                    stream_scope = anyio.CancelScope()
+                    sessions.acquire_watcher()
+                    get_watcher_acquired = True
+                    get_stream_finalized = False
+
+                    async def _finalize_get_stream_once() -> None:
+                        nonlocal get_stream_finalized, get_watcher_acquired
+                        if get_stream_finalized:
+                            return
+                        get_stream_finalized = True
+                        with anyio.CancelScope(shield=True):
+                            try:
+                                await stream_ctx.__aexit__(None, None, None)
+                            except Exception as exc:
+                                log.warning(
+                                    "Upstream GET SSE stream close error: %s",
+                                    redact_diagnostics(str(exc), credentials),
+                                )
+                            finally:
+                                try:
+                                    await session.flush_completed_leases()
+                                except Exception:
+                                    pass
+                                session.exit_scope(stream_scope)
+                                if get_watcher_acquired:
+                                    get_watcher_acquired = False
+                                    try:
+                                        await sessions.release_watcher()
+                                    except Exception:
+                                        pass
+
                     async def sse_get_generator() -> AsyncIterator[bytes]:
-                        stream_scope = anyio.CancelScope()
                         try:
                             with stream_scope:
-                                session.enter_scope(stream_scope)
+                                session.enter_scope(stream_scope, bound_jtis=active_jtis)
                                 while True:
+                                    if sessions.is_session_revoked(session) or (
+                                        active_jtis and sessions.are_jtis_revoked(active_jtis)
+                                    ):
+                                        raise SSEInspectionError("Delegation token revoked mid-stream")
                                     remaining = deadline - time.monotonic()
                                     if remaining <= 0:
                                         raise TimeoutError("Upstream GET SSE stream exceeded deadline")
@@ -1985,9 +2869,24 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                                             frame = await frame_iter.__anext__()
                                         except StopAsyncIteration:
                                             break
+                                    if sessions.is_session_revoked(session) or (
+                                        active_jtis and sessions.are_jtis_revoked(active_jtis)
+                                    ):
+                                        raise SSEInspectionError("Delegation token revoked mid-stream")
                                     rendered = _render_inspected_sse_frame(frame, session, sessions=sessions)
+                                    await session.flush_completed_leases()
                                     if rendered is not None:
                                         yield rendered
+                            if stream_scope.cancel_called and (
+                                sessions.is_session_revoked(session)
+                                or (active_jtis and sessions.are_jtis_revoked(active_jtis))
+                            ):
+                                err_event = _jsonrpc_error_obj(
+                                    None, -32000, "Delegation token revoked mid-stream"
+                                )
+                                yield f"event: error\ndata: {json.dumps(err_event, ensure_ascii=False)}\n\n".encode(
+                                    "utf-8"
+                                )
                         except TimeoutError:
                             err_event = _jsonrpc_error_obj(None, -32000, "Upstream GET SSE stream timed out")
                             yield f"event: error\ndata: {json.dumps(err_event, ensure_ascii=False)}\n\n".encode("utf-8")
@@ -1997,13 +2896,12 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                             err_event = _jsonrpc_error_obj(None, -32000, f"SSE stream failed closed: {safe_err}")
                             yield f"event: error\ndata: {json.dumps(err_event, ensure_ascii=False)}\n\n".encode("utf-8")
                         finally:
-                            session.exit_scope(stream_scope)
-                            with anyio.CancelScope(shield=True):
-                                await stream_ctx.__aexit__(None, None, None)
+                            await _finalize_get_stream_once()
 
                     cleanup_needed = False
-                    return StreamingResponse(
+                    return _ManagedStreamingResponse(
                         sse_get_generator(),
+                        on_finalize=_finalize_get_stream_once,
                         status_code=upstream_resp.status_code,
                         media_type="text/event-stream",
                         headers=resp_headers,
@@ -2029,6 +2927,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             # Cancel active streams/tasks and wait for cleanup BEFORE releasing the session slot.
             with anyio.move_on_after(2.0):
                 await closing.drained_event.wait()
+            await closing.release_all_ingress_leases_async()
 
             if closing.upstream_session_id:
                 upstream_headers = _build_upstream_headers(
@@ -2068,6 +2967,115 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         finally:
             sessions.finish_delete_session(session_id)
 
+    async def _verify_request_delegation(
+        request: Request,
+        *,
+        body_bytes: bytes = b"",
+        force_require_delegation: bool = False,
+    ) -> tuple[VerifiedDelegation | None, frozenset[str], JSONResponse | None]:
+        raw_del_list = request.headers.getlist(DELEGATION_HEADER)
+        raw_proof_list = request.headers.getlist(DELEGATION_PROOF_HEADER)
+        req_secrets = frozenset(
+            val.strip()
+            for val in (*raw_del_list, *raw_proof_list)
+            if isinstance(val, str) and val.strip()
+        )
+        del_cfg = getattr(cfg.policy, "delegation", None) if cfg.policy is not None else None
+        if del_cfg is None or not del_cfg.enabled:
+            return None, req_secrets, None
+
+        if len(raw_del_list) > 1 or len(raw_proof_list) > 1:
+            return None, req_secrets, JSONResponse(
+                {"error": "Delegation forbidden", "reason": "Duplicate delegation header"},
+                status_code=403,
+            )
+
+        has_del_header = bool(raw_del_list)
+        has_proof_header = bool(raw_proof_list)
+        raw_del = raw_del_list[0].strip() if has_del_header and isinstance(raw_del_list[0], str) else ""
+        raw_proof = raw_proof_list[0].strip() if has_proof_header and isinstance(raw_proof_list[0], str) else ""
+
+        if has_del_header and not raw_del:
+            return None, req_secrets, JSONResponse(
+                {"error": "Delegation forbidden", "reason": "Empty X-Mora-Delegation header"},
+                status_code=403,
+            )
+        if has_proof_header and not has_del_header:
+            return None, req_secrets, JSONResponse(
+                {
+                    "error": "Delegation proof forbidden",
+                    "reason": "Orphan X-Mora-Delegation-Proof header without X-Mora-Delegation",
+                },
+                status_code=403,
+            )
+        if has_proof_header and not raw_proof:
+            return None, req_secrets, JSONResponse(
+                {"error": "Delegation proof forbidden", "reason": "Empty X-Mora-Delegation-Proof header"},
+                status_code=403,
+            )
+
+        if not has_del_header:
+            if del_cfg.required or force_require_delegation:
+                return None, req_secrets, JSONResponse(
+                    {"error": "Delegation required"},
+                    status_code=401,
+                )
+            return None, req_secrets, None
+
+        assert cfg.delegation_root_public_key is not None
+        assert del_cfg.audience is not None
+        root_pub_key = cfg.delegation_root_public_key
+        expected_aud = del_cfg.audience
+        max_depth = del_cfg.max_depth
+        try:
+            verified = await anyio.to_thread.run_sync(
+                lambda: verify_delegation_chain(
+                    raw_del,
+                    root_public_key=root_pub_key,
+                    audience=expected_aud,
+                    revocation_store=sessions.revocation_store,
+                    max_depth=max_depth,
+                    root_key_validated=True,
+                )
+            )
+        except (DelegationError, ValueError, TypeError) as exc:
+            safe_reason = redact_diagnostics(str(exc), credentials | req_secrets)
+            return None, req_secrets, JSONResponse(
+                {"error": "Delegation forbidden", "reason": safe_reason},
+                status_code=403,
+            )
+
+        if del_cfg.require_holder_proof and not raw_proof:
+            return None, req_secrets, JSONResponse(
+                {"error": "Delegation holder proof required"},
+                status_code=401,
+            )
+
+        if raw_proof:
+            body_sha256 = hashlib.sha256(body_bytes).hexdigest()
+            try:
+                await anyio.to_thread.run_sync(
+                    lambda: verify_holder_proof(
+                        raw_proof,
+                        verified.leaf_cnf,
+                        method=request.method,
+                        aud=expected_aud,
+                        leaf_jti=verified.leaf_jti,
+                        leaf_digest=verified.leaf_digest,
+                        body_sha256=body_sha256,
+                        replay_cache=sessions.proof_replay_cache,
+                        cnf_validated=True,
+                    )
+                )
+            except (DelegationError, ValueError, TypeError) as exc:
+                safe_reason = redact_diagnostics(str(exc), credentials | req_secrets)
+                return None, req_secrets, JSONResponse(
+                    {"error": "Delegation proof forbidden", "reason": safe_reason},
+                    status_code=403,
+                )
+
+        return verified, req_secrets, None
+
     async def mcp_endpoint(request: Request) -> Response:
         denied = _check_security_headers(request, cfg)
         if denied is not None:
@@ -2083,6 +3091,29 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 )
             if not req_session_id:
                 return JSONResponse({"error": f"{MCP_SESSION_ID_HEADER} header is required"}, status_code=400)
+            try:
+                session = sessions.get_session(req_session_id)
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+            if session is None:
+                if sessions.is_session_id_revoked(req_session_id):
+                    return JSONResponse({"error": "Delegation revoked"}, status_code=403)
+                return JSONResponse({"error": "Session not found"}, status_code=404)
+            if sessions.is_session_revoked(session):
+                session.cancel_active_scopes()
+                return JSONResponse({"error": "Delegation revoked"}, status_code=403)
+            verified_del, _req_secrets, del_err = await _verify_request_delegation(
+                request,
+                body_bytes=b"",
+                force_require_delegation=session.pinned_is_delegated,
+            )
+            if del_err is not None:
+                return del_err
+            if not session.matches_pinned_delegation(verified_del):
+                return JSONResponse(
+                    {"error": "Delegation forbidden", "reason": "Delegation chain does not match session binding"},
+                    status_code=403,
+                )
             return await handle_mcp_delete(request, req_session_id)
 
         if request.method == "GET":
@@ -2098,8 +3129,25 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             except ValueError as exc:
                 return JSONResponse({"error": str(exc)}, status_code=400)
             if session is None:
+                if sessions.is_session_id_revoked(req_session_id):
+                    return JSONResponse({"error": "Delegation revoked"}, status_code=403)
                 return JSONResponse({"error": "Session not found"}, status_code=404)
-            return await handle_mcp_get(request, session)
+            if sessions.is_session_revoked(session):
+                session.cancel_active_scopes()
+                return JSONResponse({"error": "Delegation revoked"}, status_code=403)
+            verified_del, _req_secrets, del_err = await _verify_request_delegation(
+                request,
+                body_bytes=b"",
+                force_require_delegation=session.pinned_is_delegated,
+            )
+            if del_err is not None:
+                return del_err
+            if not session.matches_pinned_delegation(verified_del):
+                return JSONResponse(
+                    {"error": "Delegation forbidden", "reason": "Delegation chain does not match session binding"},
+                    status_code=403,
+                )
+            return await handle_mcp_get(request, session, delegation=verified_del)
 
         if request.method == "POST":
             # Validate Content-Encoding, body size, JSON syntax, and JSON-RPC envelopes
@@ -2124,6 +3172,12 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     status_code=400,
                 )
 
+            verified_del, req_secrets, del_err = await _verify_request_delegation(
+                request, body_bytes=raw_body
+            )
+            if del_err is not None:
+                return del_err
+
             if not raw_body.strip():
                 return JSONResponse(
                     _jsonrpc_error_obj(None, -32700, "Empty request body"),
@@ -2134,7 +3188,11 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 parsed = _strict_json_loads(raw_body)
             except ValueError as exc:
                 return JSONResponse(
-                    _jsonrpc_error_obj(None, -32700, f"Malformed JSON: {redact_diagnostics(str(exc), credentials)}"),
+                    _jsonrpc_error_obj(
+                        None,
+                        -32700,
+                        f"Malformed JSON: {redact_diagnostics(str(exc), credentials | req_secrets)}",
+                    ),
                     status_code=400,
                 )
 
@@ -2165,6 +3223,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         ),
                         status_code=400,
                     )
+                _strip_reserved_delegation_meta(item)
 
             if _is_modern_request(request, items):
                 if req_session_id is not None:
@@ -2189,11 +3248,13 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 if mismatch_resp is not None:
                     return mismatch_resp
                 assert parsed_modern is not None
-                principal_key = _derive_modern_principal_key(request)
+                principal_key = _derive_modern_principal_key(request, verified_del)
                 try:
                     session, created_new = sessions.get_or_create_principal(principal_key)
                 except SessionCapacityError as exc:
                     return JSONResponse({"error": str(exc)}, status_code=503)
+                if verified_del is not None and sessions.are_jtis_revoked(verified_del.jtis):
+                    return JSONResponse({"error": "Delegation revoked"}, status_code=403)
 
                 response = await handle_mcp_post_with_session(
                     request,
@@ -2201,6 +3262,8 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     items,
                     is_batch=False,
                     parsed_modern_headers=parsed_modern,
+                    delegation=verified_del,
+                    extra_credentials=req_secrets,
                 )
                 if created_new and response.status_code >= 400:
                     sessions.release_principal(principal_key)
@@ -2213,15 +3276,38 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 except ValueError as exc:
                     return JSONResponse({"error": str(exc)}, status_code=400)
                 if session is None:
+                    if sessions.is_session_id_revoked(req_session_id):
+                        return JSONResponse({"error": "Delegation revoked"}, status_code=403)
                     return JSONResponse({"error": "Session not found"}, status_code=404)
+                if sessions.is_session_revoked(session):
+                    session.cancel_active_scopes()
+                    return JSONResponse({"error": "Delegation revoked"}, status_code=403)
+                if session.pinned_is_delegated and verified_del is None:
+                    return JSONResponse({"error": "Delegation required"}, status_code=401)
+                if not session.matches_pinned_delegation(verified_del):
+                    return JSONResponse(
+                        {
+                            "error": "Delegation forbidden",
+                            "reason": "Delegation chain does not match session binding",
+                        },
+                        status_code=403,
+                    )
             else:
                 try:
                     session = sessions.create_session()
                     created_new = True
                 except SessionCapacityError as exc:
                     return JSONResponse({"error": str(exc)}, status_code=503)
+                session.pin_legacy_delegation(verified_del)
 
-            response = await handle_mcp_post_with_session(request, session, items, is_batch=is_batch)
+            response = await handle_mcp_post_with_session(
+                request,
+                session,
+                items,
+                is_batch=is_batch,
+                delegation=verified_del,
+                extra_credentials=req_secrets,
+            )
             if created_new and response.status_code >= 400:
                 sessions.release_session(session.proxy_session_id)
             return response
@@ -2236,4 +3322,5 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         lifespan=lifespan,
     )
     app.state.sessions = sessions
+    app.state.revocation_store = sessions.revocation_store
     return app

@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import config
+from tripwire.delegation import generate_ed25519_keypair
 from tripwire.policy import PolicyError, load_policy
 
 
@@ -158,3 +159,54 @@ def test_load_policy_performs_no_process_or_shell_io(tmp_path: Path, monkeypatch
     monkeypatch.setattr(subprocess, "call", forbidden)
     monkeypatch.setattr(os, "system", forbidden)
     assert load_policy(path).downstream_command == ["python"]
+
+
+def test_load_policy_requires_root_key_and_audience_when_delegation_enabled(tmp_path: Path) -> None:
+    """Enabled delegation sections fail closed in load_policy() without root key and audience."""
+    priv_path = tmp_path / "root.key"
+    pub_path = tmp_path / "root.pub"
+    generate_ed25519_keypair(private_key_path=priv_path, public_key_path=pub_path)
+
+    p_no_key = _write(
+        tmp_path,
+        '[downstream]\ncommand = ["python", "tools_server.py"]\n'
+        '[delegation]\nenabled = true\naudience = "https://mcp.example.com/mcp"\n',
+        "no_key.toml",
+    )
+    with pytest.raises(PolicyError, match="root_public_key_path"):
+        load_policy(p_no_key)
+
+    p_no_aud = _write(
+        tmp_path,
+        '[downstream]\ncommand = ["python", "tools_server.py"]\n'
+        '[delegation]\nenabled = true\nroot_public_key_path = "root.pub"\n',
+        "no_aud.toml",
+    )
+    with pytest.raises(PolicyError, match="audience"):
+        load_policy(p_no_aud)
+
+    p_req_disabled = _write(
+        tmp_path,
+        '[downstream]\ncommand = ["python", "tools_server.py"]\n'
+        '[delegation]\nenabled = false\nrequired = true\n',
+        "req_disabled.toml",
+    )
+    with pytest.raises(PolicyError, match="required"):
+        load_policy(p_req_disabled)
+
+    p_ok = _write(
+        tmp_path,
+        '[downstream]\ncommand = ["python", "tools_server.py"]\n'
+        '[delegation]\nenabled = true\nrequired = true\nrequire_holder_proof = true\n'
+        'root_public_key_path = "root.pub"\naudience = "https://mcp.example.com/mcp"\n'
+        'revocations_path = "revocations.jsonl"\nmax_depth = 4\n',
+        "ok.toml",
+    )
+    pol = load_policy(p_ok)
+    assert pol.delegation.enabled is True
+    assert pol.delegation.required is True
+    assert pol.delegation.require_holder_proof is True
+    assert pol.delegation.root_public_key_path == str(pub_path)
+    assert pol.delegation.audience == "https://mcp.example.com/mcp"
+    assert pol.delegation.revocations_path == str(tmp_path / "revocations.jsonl")
+    assert pol.delegation.max_depth == 4

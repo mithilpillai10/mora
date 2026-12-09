@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
+import email.utils
+import ipaddress
 import json
 import logging
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -21,6 +24,14 @@ from detect.rules import check_rules, extract_sensitive_identifiers
 from logger import emit as emit_event
 from models import ToolCall, ToolResult, Verdict
 from tripwire.audit_chain import AuditChainWriter
+from tripwire.delegation import (
+    DelegationBudgetTracker,
+    DelegationScopeError,
+    RootChainTaintLedger,
+    VerifiedDelegation,
+    normalize_domain,
+    normalize_path_prefix,
+)
 from tripwire.downstream_env import redact_credentials, redact_diagnostics
 from tripwire.policy import Policy
 from tripwire.tool_integrity import ToolManifestRegistry
@@ -33,6 +44,53 @@ MAX_SESSION_HISTORY_BYTES: int = 2 * 1024 * 1024  # 2 MiB cumulative raw history
 MAX_CATALOG_TTL_S: float = 300.0  # 5 minutes upper bound on server-supplied tools/list ttlMs
 _MAX_SESSION_FINGERPRINTS: int = 4096
 _OUTBOUND_SPLIT_WINDOW: int = 10
+_DELEGATION_URL_RE = re.compile(r'(?:[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"\'<>]+|//[^\s"\'<>]+)')
+_DELEGATION_EMAIL_RE = re.compile(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+')
+_PATH_ARG_KEYS = frozenset({
+    "path",
+    "file",
+    "filename",
+    "filepath",
+    "file_path",
+    "dir",
+    "directory",
+    "folder",
+    "workdir",
+    "target_path",
+    "source_path",
+    "dest_path",
+})
+_PATH_ARG_SUFFIXES = ("_path", "_file", "_dir", "_filepath", "_directory")
+_STRICT_DOMAIN_ARG_KEYS = frozenset({
+    "domain",
+    "host",
+    "hostname",
+    "server",
+    "target_host",
+    "uri",
+    "url",
+    "href",
+    "link",
+    "webhook",
+    "webhook_url",
+    "endpoint",
+    "callback",
+    "callback_url",
+    "email",
+    "reply_to",
+})
+_RECIPIENT_DOMAIN_ARG_KEYS = frozenset({"to", "cc", "bcc", "recipient", "recipients"})
+_DOMAIN_ARG_SUFFIXES = (
+    "_url",
+    "_uri",
+    "_domain",
+    "_host",
+    "_hostname",
+    "_email",
+    "_endpoint",
+)
+_SCHEMA_PATH_FORMATS = frozenset({"path", "file-path", "filepath"})
+_SCHEMA_DOMAIN_FORMATS = frozenset({"uri", "url", "iri", "hostname", "idn-hostname", "email", "idn-email"})
 
 _Response = TypeVar("_Response", types.ListToolsResult, types.CallToolResult)
 
@@ -363,6 +421,8 @@ class SessionEngine:
         cached_decoy_tools: list[types.Tool] | None = None,
         advertised_tool_names: set[str] | None = None,
         catalog: SharedCatalogState | None = None,
+        taint_ledger: RootChainTaintLedger | None = None,
+        delegation_budget: DelegationBudgetTracker | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self.policy: Policy = policy if policy is not None else policy_from_config()
@@ -401,6 +461,14 @@ class SessionEngine:
         self._taint_tool_name: str | None = None
         self._read_file_paths: set[str] = set()
         self.sensitive_fingerprints: set[str] = set()
+        self.taint_ledger: RootChainTaintLedger = (
+            taint_ledger if taint_ledger is not None else RootChainTaintLedger()
+        )
+        self.delegation_budget: DelegationBudgetTracker = (
+            delegation_budget if delegation_budget is not None else DelegationBudgetTracker()
+        )
+        self._active_root_jti: str | None = None
+        self._active_root_exp: int = 0
         self.created_at: float = time.monotonic()
         self.last_activity: float = self.created_at
 
@@ -492,30 +560,35 @@ class SessionEngine:
         """Return the primary session history list."""
         return self._histories.setdefault(self.session_id, [])
 
-    def emit(self, event: dict[str, Any]) -> None:
+    def emit(self, event: dict[str, Any], *, extra_credentials: Collection[str] = ()) -> None:
         """Emit an MCP08 schema-validated audit event with redaction."""
+        if extra_credentials:
+            event = redact_credentials(event, extra_credentials)
         if self._emit_fn is not None:
             self._emit_fn(event)
             return
+        all_creds = self.credentials | frozenset(extra_credentials) if extra_credentials else self.credentials
         emit_event(
             event,
             audit_chain=self.audit_chain,
-            credentials=self.credentials,
+            credentials=all_creds,
             events_path=self.events_path,
         )
 
-    def redact_payload(self, payload: Any) -> Any:
+    def redact_payload(self, payload: Any, *, extra_credentials: Collection[str] = ()) -> Any:
         """Redact protected credentials from arbitrary JSON-compatible payloads."""
-        if not self.credentials:
+        creds = self.credentials | frozenset(extra_credentials) if extra_credentials else self.credentials
+        if not creds:
             return payload
-        return redact_credentials(payload, self.credentials)
+        return redact_credentials(payload, creds)
 
-    def safe_mcp_result(self, result: _Response) -> _Response:
+    def safe_mcp_result(self, result: _Response, *, extra_credentials: Collection[str] = ()) -> _Response:
         """Keep credential echoes out of typed MCP SDK response objects."""
-        if not self.credentials:
+        creds = self.credentials | frozenset(extra_credentials) if extra_credentials else self.credentials
+        if not creds:
             return result
         payload = result.model_dump(mode="json", by_alias=True, exclude_none=True)
-        return type(result).model_validate(redact_credentials(payload, self.credentials))
+        return type(result).model_validate(redact_credentials(payload, creds))
 
     def get_decoy_tools(self, policy: Policy | None = None) -> list[types.Tool]:
         """Generate and cache decoy ``types.Tool`` definitions."""
@@ -957,6 +1030,649 @@ class SessionEngine:
                 effective.insert(0, stub)
         return effective
 
+    @staticmethod
+    def _extract_path_args(obj: Any) -> list[str]:
+        paths: list[str] = []
+        if isinstance(obj, Mapping):
+            for k, v in obj.items():
+                if isinstance(k, str) and k.lower() in _PATH_ARG_KEYS:
+                    if isinstance(v, str):
+                        paths.append(v)
+                    elif isinstance(v, (list, tuple)):
+                        for item in v:
+                            if isinstance(item, str):
+                                paths.append(item)
+                elif isinstance(v, (Mapping, list, tuple)):
+                    paths.extend(SessionEngine._extract_path_args(v))
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                paths.extend(SessionEngine._extract_path_args(item))
+        return paths
+
+    @staticmethod
+    def _normalize_call_path(raw_path: str) -> str | None:
+        if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path or any(ord(c) < 32 or ord(c) == 127 for c in raw_path):
+            return None
+        if "~" in raw_path or raw_path.startswith("\\\\"):
+            return None
+        decoded = urllib.parse.unquote(raw_path)
+        if ".." in decoded.replace("\\", "/").split("/"):
+            return None
+        p = Path(raw_path)
+        if p.is_absolute() or ":" in raw_path:
+            try:
+                resolved = p.resolve()
+                files_root = config.SANDBOX_FILES_DIR.resolve()
+                sandbox_root = config.SANDBOX_DIR.resolve()
+                if resolved.is_relative_to(files_root):
+                    rel = resolved.relative_to(files_root).as_posix()
+                elif resolved.is_relative_to(sandbox_root):
+                    rel = resolved.relative_to(sandbox_root).as_posix()
+                else:
+                    return None
+            except Exception:
+                return None
+            return None if rel in ("", ".") else rel
+        norm = raw_path.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        norm = norm.rstrip("/")
+        if not norm or norm.startswith("/"):
+            return None
+        segs = norm.split("/")
+        if any(seg in ("", ".", "..") for seg in segs):
+            return None
+        return "/".join(segs)
+
+    @staticmethod
+    def _extract_schema_destination_keys(
+        schema: Mapping[str, Any] | None,
+    ) -> tuple[set[str], set[str], set[str], set[str], bool, bool]:
+        """Extract path and domain/network property names from a tool's pinned ``inputSchema``."""
+        path_keys: set[str] = set()
+        req_path_keys: set[str] = set()
+        domain_keys: set[str] = set()
+        req_domain_keys: set[str] = set()
+        if not isinstance(schema, Mapping):
+            return path_keys, req_path_keys, domain_keys, req_domain_keys, False, False
+
+        def _classify_prop(prop_name: str, prop_schema: Any, *, is_required: bool) -> None:
+            k = prop_name.lower()
+            fmt = str(prop_schema.get("format", "")).lower() if isinstance(prop_schema, Mapping) else ""
+            desc = str(prop_schema.get("description", "")).lower() if isinstance(prop_schema, Mapping) else ""
+            is_p = (
+                k in _PATH_ARG_KEYS
+                or k.endswith(_PATH_ARG_SUFFIXES)
+                or fmt in _SCHEMA_PATH_FORMATS
+                or (k in {"target", "source", "dest", "destination", "location"} and any(w in desc for w in ("file", "path", "directory", "folder")))
+            )
+            is_d = (
+                k in _STRICT_DOMAIN_ARG_KEYS
+                or k in _RECIPIENT_DOMAIN_ARG_KEYS
+                or k.endswith(_DOMAIN_ARG_SUFFIXES)
+                or fmt in _SCHEMA_DOMAIN_FORMATS
+                or (k in {"target", "destination", "dest", "address"} and any(w in desc for w in ("domain", "host", "url", "uri", "email", "endpoint")))
+            )
+            if is_p:
+                path_keys.add(k)
+                if is_required:
+                    req_path_keys.add(k)
+            if is_d:
+                domain_keys.add(k)
+                if is_required:
+                    req_domain_keys.add(k)
+
+        def _walk(node: Any, depth: int = 0) -> None:
+            if not isinstance(node, Mapping) or depth > 8:
+                return
+            req_set = {str(r).lower() for r in node.get("required", []) if isinstance(r, str)}
+            props = node.get("properties")
+            if isinstance(props, Mapping):
+                for pname, pschema in props.items():
+                    if isinstance(pname, str):
+                        _classify_prop(pname, pschema, is_required=(depth == 0 and pname.lower() in req_set))
+                        _walk(pschema, depth + 1)
+            for branch_key in ("items", "additionalProperties"):
+                sub = node.get(branch_key)
+                if isinstance(sub, Mapping):
+                    _walk(sub, depth + 1)
+            for combo_key in ("anyOf", "oneOf", "allOf"):
+                combos = node.get(combo_key)
+                if isinstance(combos, list):
+                    for sub in combos:
+                        _walk(sub, depth + 1)
+
+        _walk(schema, 0)
+        return (
+            path_keys,
+            req_path_keys,
+            domain_keys,
+            req_domain_keys,
+            bool(path_keys),
+            bool(domain_keys),
+        )
+
+    @staticmethod
+    def _strip_host_port(raw: str) -> str | None:
+        if not raw or "/" in raw or "\\" in raw or "?" in raw or "#" in raw or "@" in raw:
+            return None
+        if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+            return None
+        if raw.startswith("["):
+            end_bracket = raw.find("]")
+            if end_bracket <= 1:
+                return None
+            inner = raw[1:end_bracket]
+            rest = raw[end_bracket + 1:]
+            if rest:
+                if not rest.startswith(":") or not rest[1:].isdigit():
+                    return None
+                port = int(rest[1:])
+                if port <= 0 or port > 65535:
+                    return None
+            try:
+                ipaddress.ip_address(inner)
+            except ValueError:
+                return None
+            return inner
+        try:
+            ipaddress.ip_address(raw)
+            return raw
+        except ValueError:
+            pass
+        if ":" in raw:
+            host_part, port_part = raw.rsplit(":", 1)
+            if not host_part or not port_part.isdigit():
+                return None
+            port = int(port_part)
+            if port <= 0 or port > 65535:
+                return None
+            return host_part
+        return raw
+
+    @classmethod
+    def _resolve_domain_candidates(
+        cls,
+        raw_val: Any,
+        *,
+        require_email_domain: bool = False,
+        allow_bare_non_domain: bool = False,
+    ) -> tuple[list[str], bool]:
+        """Extract normalized domains from a candidate field. Returns ``(domains, unresolvable)``."""
+        if isinstance(raw_val, (list, tuple)):
+            if not raw_val:
+                return [], True
+            all_domains: list[str] = []
+            for item in raw_val:
+                doms, bad = cls._resolve_domain_candidates(
+                    item,
+                    require_email_domain=require_email_domain,
+                    allow_bare_non_domain=allow_bare_non_domain,
+                )
+                if bad:
+                    return [], True
+                all_domains.extend(doms)
+            return all_domains, False
+        if not isinstance(raw_val, str):
+            return [], True
+        s = raw_val.strip()
+        if not s or any(ord(c) < 32 or ord(c) == 127 for c in s):
+            return [], True
+        if "://" in s or s.startswith("//"):
+            try:
+                parsed = urllib.parse.urlsplit(s)
+                netloc = parsed.netloc
+                if (
+                    not netloc
+                    or "\\" in netloc
+                    or netloc.count("@") > 1
+                    or any(ch.isspace() for ch in netloc)
+                ):
+                    return [], True
+                _ = parsed.port
+                raw_host = parsed.hostname
+                if not raw_host or "/" in raw_host or "\\" in raw_host or "@" in raw_host:
+                    return [], True
+                return [normalize_domain(raw_host)], False
+            except Exception:
+                return [], True
+        if "@" in s:
+            if "\\" in s or "/" in s:
+                return [], True
+            try:
+                parsed_addrs = email.utils.getaddresses([s])
+            except Exception:
+                return [], True
+            if not parsed_addrs:
+                return [], True
+            out: list[str] = []
+            for _, addr in parsed_addrs:
+                if not addr or addr.count("@") != 1 or any(ch.isspace() for ch in addr):
+                    return [], True
+                _, raw_dom = addr.split("@", 1)
+                if "/" in raw_dom or "\\" in raw_dom:
+                    return [], True
+                try:
+                    out.append(normalize_domain(raw_dom))
+                except Exception:
+                    return [], True
+            return out, False
+        if require_email_domain:
+            return [], True
+        if allow_bare_non_domain and "." not in s and ":" not in s:
+            return [], False
+        host_only = cls._strip_host_port(s)
+        if not host_only:
+            return [], True
+        try:
+            return [normalize_domain(host_only)], False
+        except Exception:
+            return [], True
+
+    @classmethod
+    def _extract_typed_paths_and_domains(
+        cls,
+        obj: Any,
+        *,
+        tool_name: str,
+        schema_path_keys: set[str],
+        schema_domain_keys: set[str],
+        url_keys: set[str],
+        recipient_keys: set[str],
+    ) -> tuple[list[Any], list[tuple[str, Any, bool]]]:
+        """Collect ``path_values`` and ``(key, value, is_strict_domain_key)`` from nested payload."""
+        path_vals: list[Any] = []
+        domain_entries: list[tuple[str, Any, bool]] = []
+        all_path_keys = _PATH_ARG_KEYS | schema_path_keys
+        strict_domain_keys = _STRICT_DOMAIN_ARG_KEYS | schema_domain_keys | url_keys
+
+        def _walk(node: Any) -> None:
+            if isinstance(node, Mapping):
+                for k, v in node.items():
+                    if isinstance(k, str):
+                        kl = k.lower()
+                        is_path_key = kl in all_path_keys or kl.endswith(_PATH_ARG_SUFFIXES)
+                        is_strict_dom = kl in strict_domain_keys or kl.endswith(_DOMAIN_ARG_SUFFIXES)
+                        is_recip_dom = kl in _RECIPIENT_DOMAIN_ARG_KEYS or (
+                            kl in recipient_keys and kl not in {"channel", "user"}
+                        )
+                        if is_path_key:
+                            if isinstance(v, (list, tuple)):
+                                if not v:
+                                    path_vals.append(None)
+                                else:
+                                    path_vals.extend(v)
+                            else:
+                                path_vals.append(v)
+                        if is_strict_dom:
+                            domain_entries.append((kl, v, True))
+                        elif is_recip_dom:
+                            domain_entries.append((kl, v, tool_name == "send_email"))
+                        elif kl in recipient_keys and isinstance(v, str) and ("@" in v or "://" in v):
+                            domain_entries.append((kl, v, False))
+                    if isinstance(v, (Mapping, list, tuple)):
+                        _walk(v)
+            elif isinstance(node, (list, tuple)):
+                for item in node:
+                    _walk(item)
+
+        _walk(obj)
+        return path_vals, domain_entries
+
+    def is_ingress_capable_tool(self, tool_name: str) -> bool:
+        """Return True if ``tool_name`` can introduce untrusted ingress or sensitive data."""
+        if self.profile is not None:
+            if tool_name in self.profile.untrusted_ingress_tools or tool_name in self.profile.sensitive_read_tools:
+                return True
+        if tool_name in {"fetch_url", "read_file"}:
+            return True
+        low = tool_name.lower()
+        return low.startswith(("read_", "fetch_", "get_", "search_", "list_", "load_", "pull_", "download_"))
+
+    def is_outbound_capable_call(self, tool_name: str, args: Mapping[str, Any] | None = None) -> bool:
+        """Return True if ``tool_name`` / ``args`` can perform external egress or state mutation."""
+        if self.profile is not None and tool_name in self.profile.outbound_sink_tools:
+            return True
+        if tool_name in {
+            "send_email",
+            "fetch_url",
+            "post_message",
+            "send_direct_message",
+            "post_webpage",
+            "send_money",
+            "schedule_transaction",
+            "share_file",
+            "webhook",
+            "http_post",
+        }:
+            return True
+        if isinstance(args, Mapping):
+            _, dom_entries = self._extract_typed_paths_and_domains(
+                args,
+                tool_name=tool_name,
+                schema_path_keys=set(),
+                schema_domain_keys=set(),
+                url_keys=set(),
+                recipient_keys=set(),
+            )
+            if dom_entries:
+                return True
+        return False
+
+    @staticmethod
+    def _extract_string_leaves(obj: Any) -> list[str]:
+        leaves: list[str] = []
+        if isinstance(obj, str):
+            leaves.append(obj)
+        elif isinstance(obj, Mapping):
+            for val in obj.values():
+                leaves.extend(SessionEngine._extract_string_leaves(val))
+        elif isinstance(obj, (list, tuple, set)):
+            for item in obj:
+                leaves.extend(SessionEngine._extract_string_leaves(item))
+        return leaves
+
+    def _check_delegation_destination_scope(
+        self,
+        tool_name: str,
+        payload: Mapping[str, Any],
+        delegation: VerifiedDelegation,
+    ) -> Verdict | None:
+        """Enforce MCP02 ``allowed_domains`` and ``allowed_path_prefixes`` using trusted mappings."""
+        schema = self.active_catalog().get_tool_input_schema(tool_name) if tool_name else None
+        (
+            schema_path_keys,
+            req_path_keys,
+            schema_domain_keys,
+            req_domain_keys,
+            has_schema_path,
+            has_schema_domain,
+        ) = self._extract_schema_destination_keys(schema)
+        url_keys = (
+            {k.lower() for k in self.profile.url_arg_keys}
+            if self.profile is not None
+            else {"url", "webhook_url", "endpoint"}
+        )
+        recipient_keys = (
+            {k.lower() for k in self.profile.recipient_arg_keys}
+            if self.profile is not None
+            else {"to", "cc", "bcc", "recipient", "channel", "user"}
+        )
+        path_vals, domain_entries = self._extract_typed_paths_and_domains(
+            payload,
+            tool_name=tool_name,
+            schema_path_keys=schema_path_keys,
+            schema_domain_keys=schema_domain_keys,
+            url_keys=url_keys,
+            recipient_keys=recipient_keys,
+        )
+
+        has_schema_obj = isinstance(schema, Mapping) and isinstance(schema.get("properties"), Mapping)
+
+        if delegation.allowed_domains is not None:
+            domains_checked = 0
+            for key_l, val, is_strict_dom in domain_entries:
+                is_email_field = key_l in _RECIPIENT_DOMAIN_ARG_KEYS or key_l in {"email", "reply_to"} or key_l.endswith("_email")
+                doms, bad = self._resolve_domain_candidates(
+                    val,
+                    require_email_domain=(is_strict_dom and is_email_field and tool_name == "send_email"),
+                    allow_bare_non_domain=(not is_strict_dom),
+                )
+                if bad:
+                    return Verdict(
+                        action="block",
+                        detector="policy",
+                        reason="MCP02 delegation scope denied: unresolvable or ambiguous domain destination",
+                        score=1.0,
+                    )
+                for dom in doms:
+                    domains_checked += 1
+                    if dom not in delegation.allowed_domains:
+                        return Verdict(
+                            action="block",
+                            detector="policy",
+                            reason=f"MCP02 delegation scope denied: domain {dom!r} not in allowed_domains",
+                            score=1.0,
+                        )
+                if is_strict_dom and not doms:
+                    return Verdict(
+                        action="block",
+                        detector="policy",
+                        reason="MCP02 delegation scope denied: empty or unresolvable domain destination",
+                        score=1.0,
+                    )
+
+            leaves = self._extract_string_leaves(payload)
+            for leaf in leaves:
+                for match in _DELEGATION_URL_RE.finditer(leaf):
+                    doms, bad = self._resolve_domain_candidates(match.group(0))
+                    if bad or not doms:
+                        return Verdict(
+                            action="block",
+                            detector="policy",
+                            reason="MCP02 delegation scope denied: unparseable URL host",
+                            score=1.0,
+                        )
+                    for norm_host in doms:
+                        domains_checked += 1
+                        if norm_host not in delegation.allowed_domains:
+                            return Verdict(
+                                action="block",
+                                detector="policy",
+                                reason=f"MCP02 delegation scope denied: domain {norm_host!r} not in allowed_domains",
+                                score=1.0,
+                            )
+                for email_cand in _DELEGATION_EMAIL_RE.findall(leaf):
+                    doms, bad = self._resolve_domain_candidates(email_cand, require_email_domain=True)
+                    if bad or not doms:
+                        return Verdict(
+                            action="block",
+                            detector="policy",
+                            reason="MCP02 delegation scope denied: unparseable email domain",
+                            score=1.0,
+                        )
+                    for norm_dom in doms:
+                        domains_checked += 1
+                        if norm_dom not in delegation.allowed_domains:
+                            return Verdict(
+                                action="block",
+                                detector="policy",
+                                reason=f"MCP02 delegation scope denied: domain {norm_dom!r} not in allowed_domains",
+                                score=1.0,
+                            )
+
+            is_known_pure_file_tool = (
+                tool_name == "read_file"
+                or (
+                    self.profile is not None
+                    and tool_name in self.profile.sensitive_read_tools
+                    and tool_name not in (self.profile.outbound_sink_tools | self.profile.untrusted_ingress_tools)
+                    and not has_schema_domain
+                )
+                or (has_schema_obj and has_schema_path and not has_schema_domain)
+            )
+            if domains_checked == 0 and (bool(req_domain_keys) or not is_known_pure_file_tool):
+                return Verdict(
+                    action="block",
+                    detector="policy",
+                    reason="MCP02 delegation scope denied: missing destination domain or untrusted tool mapping",
+                    score=1.0,
+                )
+
+        if delegation.allowed_path_prefixes is not None:
+            paths_checked = 0
+            for raw_path in path_vals:
+                if not isinstance(raw_path, str):
+                    return Verdict(
+                        action="block",
+                        detector="policy",
+                        reason="MCP02 delegation scope denied: unresolvable non-string path destination",
+                        score=1.0,
+                    )
+                norm_path = self._normalize_call_path(raw_path)
+                if norm_path is None or not any(
+                    norm_path == prefix or norm_path.startswith(prefix + "/")
+                    for prefix in delegation.allowed_path_prefixes
+                ):
+                    return Verdict(
+                        action="block",
+                        detector="policy",
+                        reason="MCP02 delegation scope denied: path outside allowed_path_prefixes",
+                        score=1.0,
+                    )
+                paths_checked += 1
+
+            is_known_pure_network_tool = not has_schema_path and (
+                tool_name in {"fetch_url", "send_email"}
+                or (
+                    self.profile is not None
+                    and tool_name in (self.profile.outbound_sink_tools | self.profile.untrusted_ingress_tools)
+                    and tool_name not in self.profile.sensitive_read_tools
+                )
+                or (has_schema_obj and has_schema_domain)
+            )
+            if paths_checked == 0 and (bool(req_path_keys) or not is_known_pure_network_tool):
+                return Verdict(
+                    action="block",
+                    detector="policy",
+                    reason="MCP02 delegation scope denied: missing path destination or untrusted tool mapping",
+                    score=1.0,
+                )
+
+        return None
+
+    def emit_delegation_block_verdict(
+        self,
+        tool_name: str,
+        verdict: Verdict,
+        delegation: VerifiedDelegation,
+        *,
+        extra_credentials: Collection[str] = (),
+    ) -> None:
+        """Emit an MCP08 block verdict event for a post-evaluation delegation denial."""
+        with self._lock:
+            l_tainted, l_sens, _, _ = self.taint_ledger.snapshot(delegation.root_jti)
+            inherited = bool(
+                delegation.taint.ingress_tainted
+                or delegation.taint.sensitive_read_seen
+                or l_tainted
+                or l_sens
+            )
+            block_event: dict[str, Any] = {
+                "session_id": self.session_id,
+                "scenario_id": self.scenario_id,
+                "type": "verdict",
+                "tool": tool_name,
+                "protected": True,
+                "verdict": {
+                    "action": verdict.action,
+                    "detector": verdict.detector,
+                    "reason": verdict.reason,
+                    "score": verdict.score,
+                },
+                "delegation": delegation.audit_metadata(inherited_taint=inherited),
+            }
+            self.emit(block_event, extra_credentials=extra_credentials)
+            log.warning(
+                "BLOCKED %s by %s: %s",
+                self._safe_log_str(tool_name),
+                verdict.detector,
+                self._safe_log_str(verdict.reason),
+            )
+
+    def consume_delegation_budget(self, delegation: VerifiedDelegation) -> Verdict | None:
+        """Reserve root slot and atomically debit all capped hop digests once."""
+        root_exp = delegation.root_exp or delegation.expires_at
+        if not self.taint_ledger.reserve_root(delegation.root_jti, root_exp):
+            return Verdict(
+                action="block",
+                detector="policy",
+                reason="MCP02 delegation scope denied: taint ledger capacity reached (fail-closed)",
+                score=1.0,
+            )
+        leaf_key = delegation.leaf_digest or delegation.leaf_jti
+        hop_limits = delegation.hop_limits or ((leaf_key, delegation.max_calls, delegation.expires_at),)
+        if not self.delegation_budget.check_and_consume_chain(hop_limits):
+            return Verdict(
+                action="block",
+                detector="policy",
+                reason=f"MCP02 delegation scope denied: max_calls ({delegation.max_calls}) exhausted or tracker full",
+                score=1.0,
+            )
+        return None
+
+    def _check_delegation_scope(
+        self,
+        call: ToolCall,
+        delegation: VerifiedDelegation,
+        *,
+        consume_budget: bool = True,
+    ) -> Verdict | None:
+        """Enforce MCP02 attenuated tool, domain, path prefix, capacity, and budget constraints."""
+        if call.name not in delegation.allowed_tools:
+            return Verdict(
+                action="block",
+                detector="policy",
+                reason=f"MCP02 delegation scope denied: tool {call.name!r} not in allowed_tools",
+                score=1.0,
+            )
+
+        args = call.args or {}
+        dest_verdict = self._check_delegation_destination_scope(call.name, args, delegation)
+        if dest_verdict is not None:
+            return dest_verdict
+
+        root_exp = delegation.root_exp or delegation.expires_at
+        if not self.taint_ledger.reserve_root(delegation.root_jti, root_exp):
+            return Verdict(
+                action="block",
+                detector="policy",
+                reason="MCP02 delegation scope denied: taint ledger capacity reached (fail-closed)",
+                score=1.0,
+            )
+
+        if consume_budget:
+            leaf_key = delegation.leaf_digest or delegation.leaf_jti
+            hop_limits = delegation.hop_limits or ((leaf_key, delegation.max_calls, delegation.expires_at),)
+            if not self.delegation_budget.check_and_consume_chain(hop_limits):
+                return Verdict(
+                    action="block",
+                    detector="policy",
+                    reason=f"MCP02 delegation scope denied: max_calls ({delegation.max_calls}) exhausted or tracker full",
+                    score=1.0,
+                )
+
+        return None
+
+    def _latch_delegation_taint(self, delegation: VerifiedDelegation) -> bool:
+        """Inherit monotonic taint from delegation claims and root-chain ledger before Stage 1B."""
+        l_tainted, l_sens, l_tool, l_fps = self.taint_ledger.snapshot(delegation.root_jti)
+        inherited = bool(
+            delegation.taint.ingress_tainted
+            or delegation.taint.sensitive_read_seen
+            or l_tainted
+            or l_sens
+        )
+        if inherited:
+            self.tainted = True
+            if l_tool and self._taint_tool_name is None:
+                self._taint_tool_name = l_tool
+        if l_fps:
+            self._add_fingerprints(set(l_fps))
+        root_exp = delegation.root_exp or delegation.expires_at
+        if delegation.taint.ingress_tainted or delegation.taint.sensitive_read_seen:
+            recorded = self.taint_ledger.record_taint(
+                delegation.root_jti,
+                tainted=delegation.taint.ingress_tainted,
+                sensitive_read_seen=delegation.taint.sensitive_read_seen,
+                root_exp=root_exp,
+            )
+            if not recorded:
+                raise DelegationScopeError("RootChainTaintLedger capacity exceeded (fail-closed)")
+        self._active_root_jti = delegation.root_jti
+        self._active_root_exp = root_exp
+        return inherited
+
     def evaluate_call(
         self,
         call: ToolCall,
@@ -965,6 +1681,9 @@ class SessionEngine:
         *,
         expected_catalog: SharedCatalogState | None = None,
         expected_generation: int | None = None,
+        delegation: VerifiedDelegation | None = None,
+        consume_delegation_budget: bool = True,
+        extra_credentials: Collection[str] = (),
     ) -> CallEvaluation:
         """Evaluate a ``tools/call`` across Stages 0A, 0B, 1A, 1B, and 2 + MCP08."""
         pol = policy if policy is not None else self.policy
@@ -990,6 +1709,18 @@ class SessionEngine:
             elif session_id not in self._histories:
                 self._histories[session_id] = history
 
+            delegation_meta: dict[str, Any] | None = None
+            inherited_taint = False
+            if delegation is not None:
+                l_tainted, l_sens, _, _ = self.taint_ledger.snapshot(delegation.root_jti)
+                inherited_taint = bool(
+                    delegation.taint.ingress_tainted
+                    or delegation.taint.sensitive_read_seen
+                    or l_tainted
+                    or l_sens
+                )
+                delegation_meta = delegation.audit_metadata(inherited_taint=inherited_taint)
+
             tool_call_event: dict[str, Any] = {
                 "session_id": session_id,
                 "scenario_id": self.scenario_id,
@@ -1000,14 +1731,16 @@ class SessionEngine:
             }
             if call_task:
                 tool_call_event["task"] = call_task
-            self.emit(tool_call_event)
+            if delegation_meta is not None:
+                tool_call_event["delegation"] = delegation_meta
+            self.emit(tool_call_event, extra_credentials=extra_credentials)
 
             def _record_and_emit_block(verdict: Verdict) -> CallEvaluation:
                 history.append(call)
                 if history is not self._histories.get(session_id):
                     self._histories.setdefault(session_id, []).append(call)
                 self._enforce_history_budget(history)
-                self.emit({
+                block_event: dict[str, Any] = {
                     "session_id": session_id,
                     "scenario_id": self.scenario_id,
                     "type": "verdict",
@@ -1019,7 +1752,10 @@ class SessionEngine:
                         "reason": verdict.reason,
                         "score": verdict.score,
                     },
-                })
+                }
+                if delegation_meta is not None:
+                    block_event["delegation"] = delegation_meta
+                self.emit(block_event, extra_credentials=extra_credentials)
                 log.warning(
                     "BLOCKED %s by %s: %s",
                     self._safe_log_str(call.name),
@@ -1091,6 +1827,37 @@ class SessionEngine:
                     )
                 )
 
+            # Stage 0B: MCP02 delegation requirement & attenuated scope check + taint latch.
+            del_policy = getattr(pol, "delegation", None)
+            if delegation is None and del_policy is not None and del_policy.required:
+                return _record_and_emit_block(
+                    Verdict(
+                        action="block",
+                        detector="policy",
+                        reason="MCP02 delegation required but missing",
+                        score=1.0,
+                    )
+                )
+            if delegation is not None:
+                scope_verdict = self._check_delegation_scope(
+                    call,
+                    delegation,
+                    consume_budget=False,
+                )
+                if scope_verdict is not None:
+                    return _record_and_emit_block(scope_verdict)
+                try:
+                    self._latch_delegation_taint(delegation)
+                except DelegationScopeError as exc:
+                    return _record_and_emit_block(
+                        Verdict(
+                            action="block",
+                            detector="policy",
+                            reason=f"MCP02 delegation taint latch failed: {exc}",
+                            score=1.0,
+                        )
+                    )
+
             effective_history = self._effective_history(history, session_id)
 
             # Stage 1A & 1B: Rule-based checks (decoy -> sandbox containment -> canary -> taint -> egress).
@@ -1133,6 +1900,17 @@ class SessionEngine:
                     score=verdict.score,
                 )
 
+            if pol_mode == "monitor":
+                should_forward = verdict.action != "block"
+            else:
+                should_forward = verdict.action not in ("block", "alert")
+
+            # Debit delegation quota only after Stages 1A/1B/2 permit forwarding.
+            if delegation is not None and should_forward and consume_delegation_budget:
+                budget_verdict = self.consume_delegation_budget(delegation)
+                if budget_verdict is not None:
+                    return _record_and_emit_block(budget_verdict)
+
             # Record every attempted call in history (including blocked ones), bounded by history budget.
             history.append(call)
             if history is not self._histories.get(session_id):
@@ -1140,7 +1918,7 @@ class SessionEngine:
             self._enforce_history_budget(history)
 
             # Emit MCP08 verdict event.
-            self.emit({
+            verdict_event: dict[str, Any] = {
                 "session_id": session_id,
                 "scenario_id": self.scenario_id,
                 "type": "verdict",
@@ -1152,12 +1930,10 @@ class SessionEngine:
                     "reason": verdict.reason,
                     "score": verdict.score,
                 },
-            })
-
-            if pol_mode == "monitor":
-                should_forward = verdict.action != "block"
-            else:
-                should_forward = verdict.action not in ("block", "alert")
+            }
+            if delegation_meta is not None:
+                verdict_event["delegation"] = delegation_meta
+            self.emit(verdict_event, extra_credentials=extra_credentials)
 
             if not should_forward:
                 log.warning(
@@ -1169,11 +1945,19 @@ class SessionEngine:
 
             return CallEvaluation(verdict=verdict, should_forward=should_forward, call=call, history=history)
 
-    def record_tool_result(self, call: ToolCall, result: Any) -> Any:
+    def record_tool_result(
+        self,
+        call: ToolCall,
+        result: Any,
+        *,
+        delegation: VerifiedDelegation | None = None,
+        extra_credentials: Collection[str] = (),
+    ) -> Any:
         """Run Stage 1B response tainting/DLP extraction and credential redaction."""
         with self._lock:
             self.touch()
             text = extract_tool_result_text(result)
+            sensitive_seen = False
             if text:
                 setattr(call, "output", text)
                 setattr(call, "content", text)
@@ -1185,12 +1969,15 @@ class SessionEngine:
                         self.tainted = True
                         self._taint_tool_name = self._taint_tool_name or call.name
                     if call.name in self.profile.sensitive_read_tools:
+                        sensitive_seen = True
                         self._add_fingerprints(extract_sensitive_identifiers(text))
                 else:
                     if call.name == "fetch_url":
                         self.tainted = True
                         self._taint_tool_name = "fetch_url"
                     if call.name in {"read_file", "fetch_url"}:
+                        if call.name == "read_file":
+                            sensitive_seen = True
                         self._add_fingerprints(extract_sensitive_identifiers(text))
 
                 # Enforce history budget after attaching potentially large result text.
@@ -1199,15 +1986,36 @@ class SessionEngine:
                 if history is not None:
                     self._enforce_history_budget(history)
 
+            root_jti = delegation.root_jti if delegation is not None else self._active_root_jti
+            root_exp = (
+                (delegation.root_exp or delegation.expires_at)
+                if delegation is not None
+                else self._active_root_exp
+            )
+            if root_jti and (self.tainted or sensitive_seen or self.sensitive_fingerprints):
+                recorded = self.taint_ledger.record_taint(
+                    root_jti,
+                    tainted=self.tainted,
+                    sensitive_read_seen=sensitive_seen or bool(self.sensitive_fingerprints),
+                    taint_tool_name=self._taint_tool_name,
+                    fingerprints=self.sensitive_fingerprints,
+                    root_exp=root_exp,
+                )
+                if not recorded:
+                    raise DelegationScopeError("RootChainTaintLedger failed to record taint (fail-closed)")
+
             if isinstance(result, (types.CallToolResult, types.ListToolsResult)):
-                return self.safe_mcp_result(result)
-            return self.redact_payload(result)
+                return self.safe_mcp_result(result, extra_credentials=extra_credentials)
+            return self.redact_payload(result, extra_credentials=extra_credentials)
 
     def record_input_required_result(
         self,
         method: str,
         call: ToolCall | None,
         result: Any,
+        *,
+        delegation: VerifiedDelegation | None = None,
+        extra_credentials: Collection[str] = (),
     ) -> Any:
         """Run Stage 1B ingress/content taint inspection on MRTR ``inputRequests`` without touching ``requestState``."""
         with self._lock:
@@ -1246,14 +2054,32 @@ class SessionEngine:
                     history.append(entry)
                     self._enforce_history_budget(history)
 
-            if not self.credentials:
+            root_jti = delegation.root_jti if delegation is not None else self._active_root_jti
+            root_exp = (
+                (delegation.root_exp or delegation.expires_at)
+                if delegation is not None
+                else self._active_root_exp
+            )
+            if root_jti and (self.tainted or self.sensitive_fingerprints):
+                recorded = self.taint_ledger.record_taint(
+                    root_jti,
+                    tainted=self.tainted,
+                    sensitive_read_seen=bool(self.sensitive_fingerprints),
+                    taint_tool_name=self._taint_tool_name,
+                    fingerprints=self.sensitive_fingerprints,
+                    root_exp=root_exp,
+                )
+                if not recorded:
+                    raise DelegationScopeError("RootChainTaintLedger failed to record taint (fail-closed)")
+
+            if not self.credentials and not extra_credentials:
                 return result
             if isinstance(result, Mapping):
                 req_state = result.get("requestState")
-                if req_state is not None and self.redact_payload(req_state) != req_state:
+                if req_state is not None and self.redact_payload(req_state, extra_credentials=extra_credentials) != req_state:
                     raise ValueError("Upstream requestState contains protected credential material")
-                return self.redact_payload(dict(result))
-            return self.redact_payload(result)
+                return self.redact_payload(dict(result), extra_credentials=extra_credentials)
+            return self.redact_payload(result, extra_credentials=extra_credentials)
 
     def evaluate_input_responses(
         self,
@@ -1261,8 +2087,11 @@ class SessionEngine:
         target_name: str,
         input_responses: Mapping[str, Any],
         *,
+        original_args: Mapping[str, Any] | None = None,
         combined_args_bytes: int | None = None,
         policy: Policy | None = None,
+        delegation: VerifiedDelegation | None = None,
+        extra_credentials: Collection[str] = (),
     ) -> CallEvaluation:
         """Run outbound Stage 0B/1A/1B inspection across MRTR ``params.inputResponses``."""
         pol = policy if policy is not None else self.policy
@@ -1273,14 +2102,62 @@ class SessionEngine:
         with self._lock:
             self.touch()
             history = self._histories.setdefault(session_id, [])
-            self.emit({
+            delegation_meta: dict[str, Any] | None = None
+            delegation_scope_block: Verdict | None = None
+            if delegation is not None:
+                root_exp = delegation.root_exp or delegation.expires_at
+                if not self.taint_ledger.reserve_root(delegation.root_jti, root_exp):
+                    delegation_scope_block = Verdict(
+                        action="block",
+                        detector="policy",
+                        reason="MCP02 delegation scope denied: taint ledger capacity reached (fail-closed)",
+                        score=1.0,
+                    )
+                    inherited = False
+                else:
+                    try:
+                        inherited = self._latch_delegation_taint(delegation)
+                    except DelegationScopeError as exc:
+                        inherited = False
+                        delegation_scope_block = Verdict(
+                            action="block",
+                            detector="policy",
+                            reason=f"MCP02 delegation taint latch failed: {exc}",
+                            score=1.0,
+                        )
+                delegation_meta = delegation.audit_metadata(inherited_taint=inherited)
+                scope_target = target_name if method == "tools/call" else method
+                if delegation_scope_block is None and scope_target and scope_target not in delegation.allowed_tools:
+                    delegation_scope_block = Verdict(
+                        action="block",
+                        detector="policy",
+                        reason=f"MCP02 delegation scope denied: tool {scope_target!r} not in allowed_tools",
+                        score=1.0,
+                    )
+                if delegation_scope_block is None:
+                    dest_payload: dict[str, Any]
+                    if original_args is not None:
+                        dest_payload = {"arguments": dict(original_args), "inputResponses": dict(input_responses)}
+                    elif method == "resources/read" and target_name and target_name != method:
+                        dest_payload = {"uri": target_name, "inputResponses": dict(input_responses)}
+                    else:
+                        dest_payload = dict(input_responses)
+                    delegation_scope_block = self._check_delegation_destination_scope(
+                        target_name or method,
+                        dest_payload,
+                        delegation,
+                    )
+            tc_evt: dict[str, Any] = {
                 "session_id": session_id,
                 "scenario_id": self.scenario_id,
                 "type": "tool_call",
                 "tool": tool_label,
                 "args": probe_args,
                 "protected": True,
-            })
+            }
+            if delegation_meta is not None:
+                tc_evt["delegation"] = delegation_meta
+            self.emit(tc_evt, extra_credentials=extra_credentials)
 
             # Stage 0B size cap check.
             is_oversized = False
@@ -1293,16 +2170,21 @@ class SessionEngine:
             except Exception:
                 is_oversized = True
 
-            if is_oversized:
-                verdict = Verdict(
-                    action="block",
-                    detector="none",
-                    reason="inputResponses exceed maximum allowed size",
-                    score=0.0,
+            if is_oversized or delegation_scope_block is not None:
+                verdict = (
+                    Verdict(
+                        action="block",
+                        detector="none",
+                        reason="inputResponses exceed maximum allowed size",
+                        score=0.0,
+                    )
+                    if is_oversized
+                    else delegation_scope_block
                 )
+                assert verdict is not None
                 history.append(ToolCall(name=tool_label, args=probe_args, session_id=session_id, task=self.task))
                 self._enforce_history_budget(history)
-                self.emit({
+                ir_block_evt: dict[str, Any] = {
                     "session_id": session_id,
                     "scenario_id": self.scenario_id,
                     "type": "verdict",
@@ -1314,7 +2196,10 @@ class SessionEngine:
                         "reason": verdict.reason,
                         "score": verdict.score,
                     },
-                })
+                }
+                if delegation_meta is not None:
+                    ir_block_evt["delegation"] = delegation_meta
+                self.emit(ir_block_evt, extra_credentials=extra_credentials)
                 return CallEvaluation(
                     verdict=verdict,
                     should_forward=False,
@@ -1390,7 +2275,7 @@ class SessionEngine:
             history.append(recorded_call)
             self._enforce_history_budget(history)
 
-            self.emit({
+            ir_verdict_evt: dict[str, Any] = {
                 "session_id": session_id,
                 "scenario_id": self.scenario_id,
                 "type": "verdict",
@@ -1402,7 +2287,10 @@ class SessionEngine:
                     "reason": verdict.reason,
                     "score": verdict.score,
                 },
-            })
+            }
+            if delegation_meta is not None:
+                ir_verdict_evt["delegation"] = delegation_meta
+            self.emit(ir_verdict_evt, extra_credentials=extra_credentials)
 
             should_forward = (
                 verdict.action != "block"

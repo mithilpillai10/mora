@@ -34,7 +34,9 @@ Matches docs/dev/INTERFACES.md:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
+import hashlib
 import json
 import logging
 import os
@@ -46,6 +48,7 @@ import urllib.parse
 import uuid
 
 import anyio
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 import mcp.types as types
 
 from mcp import ClientSession, StdioServerParameters, stdio_client
@@ -60,6 +63,19 @@ from detect.decoys import generate_decoy_tools, is_decoy
 from detect.rules import check_rules
 from logger import emit as emit_event
 from tripwire.audit_chain import AuditChainWriter
+from tripwire.delegation import (
+    DelegationBudgetTracker,
+    DelegationError,
+    ProofReplayCache,
+    RevocationStore,
+    RootChainTaintLedger,
+    RootIngressBarrier,
+    VerifiedDelegation,
+    canonicalize_audience,
+    load_public_key,
+    verify_delegation_chain,
+    verify_holder_proof,
+)
 from tripwire.downstream_env import (
     checkpoint_credentials, checkpoint_secret_env_names, opted_in_environment, passthrough_credentials,
     redact_credentials, redact_diagnostics,
@@ -103,12 +119,21 @@ _cached_decoy_tools: list[types.Tool] | None = None
 _tool_manifest_registry = ToolManifestRegistry()
 _audit_chain: AuditChainWriter | None = None
 _protected_credentials: frozenset[str] = frozenset()
+DELEGATION_META_KEY = "io.mora/delegation"
+DELEGATION_PROOF_META_KEY = "io.mora/delegationProof"
+_delegation_root_public_key: Ed25519PublicKey | None = None
+_delegation_revocation_store: RevocationStore | None = None
+_delegation_taint_ledger = RootChainTaintLedger()
+_delegation_taint_barrier = RootIngressBarrier()
+_delegation_budget = DelegationBudgetTracker()
+_delegation_replay_cache = ProofReplayCache()
 _Response = TypeVar("_Response", types.ListToolsResult, types.CallToolResult)
 
 
-def emit(event: dict[str, Any]) -> None:
+def emit(event: dict[str, Any], *, extra_credentials: frozenset[str] = frozenset()) -> None:
     """Emit gateway events using the shared writer's redaction boundary."""
-    emit_event(event, audit_chain=_audit_chain, credentials=_protected_credentials)
+    creds = _protected_credentials | extra_credentials if extra_credentials else _protected_credentials
+    emit_event(event, audit_chain=_audit_chain, credentials=creds)
 
 
 def _build_engine(policy: Policy | None = None) -> SessionEngine:
@@ -130,6 +155,8 @@ def _build_engine(policy: Policy | None = None) -> SessionEngine:
         cached_real_tools=_cached_real_tools,
         cached_decoy_tools=_cached_decoy_tools,
         advertised_tool_names=_advertised_tool_names,
+        taint_ledger=_delegation_taint_ledger,
+        delegation_budget=_delegation_budget,
     )
 
 
@@ -159,12 +186,13 @@ def _redact_gateway_logs(credentials: frozenset[str]) -> Iterator[None]:
             handler.setFormatter(formatter)
 
 
-def _safe_response(result: _Response) -> _Response:
+def _safe_response(result: _Response, *, extra_credentials: frozenset[str] = frozenset()) -> _Response:
     """Keep credential echoes out of MCP responses, including structured data."""
-    if not _protected_credentials:
+    creds = _protected_credentials | extra_credentials if extra_credentials else _protected_credentials
+    if not creds:
         return result
     payload = result.model_dump(mode="json", by_alias=True, exclude_none=True)
-    return type(result).model_validate(redact_credentials(payload, _protected_credentials))
+    return type(result).model_validate(redact_credentials(payload, creds))
 
 
 async def list_downstream_tools(session: ClientSession) -> list[types.Tool]:
@@ -334,6 +362,9 @@ async def handle_call(
     call: ToolCall,
     history: list[ToolCall] | None = None,
     policy: Policy | None = None,
+    *,
+    delegation: VerifiedDelegation | None = None,
+    extra_credentials: frozenset[str] = frozenset(),
 ) -> Verdict | ToolResult:
     """Evaluate a tool call against the detection pipeline and optionally forward.
 
@@ -351,41 +382,160 @@ async def handle_call(
     """
     pol = policy or get_active_policy()
     engine = _build_engine(pol)
-    decision = engine.evaluate_call(call, history=history, policy=pol)
+    if delegation is not None and engine.is_outbound_capable_call(call.name, call.args):
+        try:
+            await _delegation_taint_barrier.wait_for_ingress(
+                delegation.root_jti,
+                timeout=float(pol.call_timeout_s),
+            )
+        except TimeoutError:
+            return Verdict(
+                action="block",
+                detector="none",
+                reason="timed out waiting for in-flight root ingress classification",
+                score=0.0,
+            )
+
+    if delegation is not None:
+        try:
+            delegation.assert_active(revocation_store=_delegation_revocation_store)
+        except DelegationError as exc:
+            return Verdict(
+                action="block",
+                detector="policy",
+                reason=f"MCP02 delegation expired or revoked before dispatch: {exc}",
+                score=1.0,
+            )
+
+    decision = engine.evaluate_call(
+        call,
+        history=history,
+        policy=pol,
+        delegation=delegation,
+        consume_delegation_budget=False,
+        extra_credentials=extra_credentials,
+    )
     if not decision.should_forward:
         return decision.verdict
+
+    if delegation is not None:
+        try:
+            delegation.assert_active(revocation_store=_delegation_revocation_store)
+        except DelegationError as exc:
+            return Verdict(
+                action="block",
+                detector="policy",
+                reason=f"MCP02 delegation expired or revoked before dispatch: {exc}",
+                score=1.0,
+            )
+        budget_verdict = engine.consume_delegation_budget(delegation)
+        if budget_verdict is not None:
+            engine.emit_delegation_block_verdict(
+                call.name,
+                budget_verdict,
+                delegation,
+                extra_credentials=extra_credentials,
+            )
+            return budget_verdict
 
     # ── Forward to real server ──────────────────────────────────────
     log.info("ALLOW %s → forwarding to downstream server", call.name)
     assert _client_session is not None, "Client session not initialised"
 
-    try:
-        with anyio.fail_after(pol.call_timeout_s):
-            raw_result = await _client_session.call_tool(call.name, call.args)
-    except TimeoutError:
-        return types.CallToolResult(
-            content=[
-                types.TextContent(
-                    type="text",
-                    text=f"Error: downstream tool call timed out after {pol.call_timeout_s}s",
-                )
-            ],
-            is_error=True,
-        )
-    except Exception:
-        if _protected_credentials:
-            raise RuntimeError("Downstream tool call failed") from None
-        raise
+    began_ingress = False
+    if delegation is not None and engine.is_ingress_capable_tool(call.name):
+        _delegation_taint_barrier.begin_ingress(delegation.root_jti)
+        began_ingress = True
 
-    if isinstance(raw_result, types.CallToolResult):
-        result = raw_result
-    else:
-        result = types.CallToolResult(
-            content=[types.TextContent(type="text", text=str(raw_result))],
-            is_error=False,
-        )
-    engine.record_tool_result(call, result)
-    return result
+    try:
+        try:
+            with anyio.fail_after(pol.call_timeout_s):
+                raw_result = await _client_session.call_tool(call.name, call.args)
+        except TimeoutError:
+            return types.CallToolResult(
+                content=[
+                    types.TextContent(
+                        type="text",
+                        text=f"Error: downstream tool call timed out after {pol.call_timeout_s}s",
+                    )
+                ],
+                is_error=True,
+            )
+        except Exception:
+            if _protected_credentials or extra_credentials:
+                raise RuntimeError("Downstream tool call failed") from None
+            raise
+
+        if isinstance(raw_result, types.CallToolResult):
+            result = raw_result
+        else:
+            result = types.CallToolResult(
+                content=[types.TextContent(type="text", text=str(raw_result))],
+                is_error=False,
+            )
+        try:
+            engine.record_tool_result(
+                call,
+                result,
+                delegation=delegation,
+                extra_credentials=extra_credentials,
+            )
+        except DelegationError as exc:
+            return Verdict(
+                action="block",
+                detector="policy",
+                reason=f"MCP02 delegation taint persistence failed: {exc}",
+                score=1.0,
+            )
+        return result
+    finally:
+        if began_ingress and delegation is not None:
+            with anyio.CancelScope(shield=True):
+                await _delegation_taint_barrier.end_ingress(delegation.root_jti)
+
+
+def _extract_and_strip_delegation_meta(params_meta: Any) -> tuple[bool, Any, bool, Any]:
+    """Normalize MCP SDK ``_meta`` (dict or Pydantic Meta model), extract keys, and strip."""
+    has_del = False
+    raw_del: Any = None
+    has_proof = False
+    raw_proof: Any = None
+    if params_meta is None:
+        return has_del, raw_del, has_proof, raw_proof
+
+    if isinstance(params_meta, dict):
+        if DELEGATION_META_KEY in params_meta:
+            has_del = True
+            raw_del = params_meta.pop(DELEGATION_META_KEY)
+        if DELEGATION_PROOF_META_KEY in params_meta:
+            has_proof = True
+            raw_proof = params_meta.pop(DELEGATION_PROOF_META_KEY)
+        for key in [k for k in params_meta if isinstance(k, str) and k.startswith(DELEGATION_META_KEY)]:
+            params_meta.pop(key, None)
+        return has_del, raw_del, has_proof, raw_proof
+
+    extra = getattr(params_meta, "model_extra", None)
+    if isinstance(extra, dict):
+        if DELEGATION_META_KEY in extra:
+            has_del = True
+            raw_del = extra.pop(DELEGATION_META_KEY)
+        if DELEGATION_PROOF_META_KEY in extra:
+            has_proof = True
+            raw_proof = extra.pop(DELEGATION_PROOF_META_KEY)
+        for key in [k for k in extra if isinstance(k, str) and k.startswith(DELEGATION_META_KEY)]:
+            extra.pop(key, None)
+        return has_del, raw_del, has_proof, raw_proof
+
+    if hasattr(params_meta, "model_dump"):
+        dumped = params_meta.model_dump()
+        if isinstance(dumped, Mapping):
+            if DELEGATION_META_KEY in dumped:
+                has_del = True
+                raw_del = dumped[DELEGATION_META_KEY]
+            if DELEGATION_PROOF_META_KEY in dumped:
+                has_proof = True
+                raw_proof = dumped[DELEGATION_PROOF_META_KEY]
+    return has_del, raw_del, has_proof, raw_proof
 
 
 async def handle_call_tool(
@@ -396,6 +546,15 @@ async def handle_call_tool(
     tool_name: str = params.name
     tool_args: dict[str, Any] = dict(params.arguments) if params.arguments else {}
 
+    has_del_key, raw_delegation, has_proof_key, raw_proof = _extract_and_strip_delegation_meta(params.meta)
+
+    extra_creds_set: set[str] = set()
+    if isinstance(raw_delegation, str) and raw_delegation.strip():
+        extra_creds_set.add(raw_delegation.strip())
+    if isinstance(raw_proof, str) and raw_proof.strip():
+        extra_creds_set.add(raw_proof.strip())
+    extra_creds = frozenset(extra_creds_set)
+
     call = ToolCall(
         name=tool_name,
         args=tool_args,
@@ -403,15 +562,124 @@ async def handle_call_tool(
         task=_task,
     )
 
+    pol = get_active_policy()
+    del_cfg = getattr(pol, "delegation", None)
+    verified_del: VerifiedDelegation | None = None
+    if del_cfg is not None and del_cfg.enabled:
+        delegation_err: str | None = None
+        if has_proof_key and not has_del_key:
+            delegation_err = "MCP02 orphan delegation proof without io.mora/delegation"
+        elif has_del_key:
+            if not isinstance(raw_delegation, str) or not raw_delegation.strip():
+                delegation_err = "MCP02 delegation metadata must be a non-empty string"
+            else:
+                if _delegation_root_public_key is None or not del_cfg.audience:
+                    delegation_err = "MCP02 delegation verifier is not configured"
+                else:
+                    try:
+                        verified_del = verify_delegation_chain(
+                            raw_delegation.strip(),
+                            root_public_key=_delegation_root_public_key,
+                            audience=del_cfg.audience,
+                            revocation_store=_delegation_revocation_store,
+                            max_depth=del_cfg.max_depth,
+                        )
+                    except (DelegationError, ValueError, TypeError) as exc:
+                        delegation_err = f"MCP02 delegation denied: {exc}"
+        elif del_cfg.required:
+            delegation_err = "MCP02 delegation required but missing"
+
+        if delegation_err is None and verified_del is not None:
+            if del_cfg.require_holder_proof and (
+                not has_proof_key or not isinstance(raw_proof, str) or not raw_proof.strip()
+            ):
+                delegation_err = "MCP02 delegation holder proof required but missing"
+            elif has_proof_key:
+                if not isinstance(raw_proof, str) or not raw_proof.strip():
+                    delegation_err = "MCP02 delegation holder proof must be a non-empty string"
+                else:
+                    assert del_cfg.audience is not None
+                    body_digest = hashlib.sha256(
+                        json.dumps(
+                            {"name": tool_name, "arguments": tool_args},
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            ensure_ascii=False,
+                        ).encode("utf-8")
+                    ).hexdigest()
+                    try:
+                        verify_holder_proof(
+                            raw_proof.strip(),
+                            verified_del.leaf_cnf,
+                            method="POST",
+                            aud=del_cfg.audience,
+                            leaf_jti=verified_del.leaf_jti,
+                            leaf_digest=verified_del.leaf_digest,
+                            body_sha256=body_digest,
+                            replay_cache=_delegation_replay_cache,
+                            cnf_validated=True,
+                        )
+                    except (DelegationError, ValueError, TypeError) as exc:
+                        delegation_err = f"MCP02 delegation proof denied: {exc}"
+
+        if delegation_err is not None:
+            safe_reason = redact_diagnostics(delegation_err, _protected_credentials | extra_creds)
+            emit(
+                {
+                    "session_id": _session_id,
+                    "scenario_id": _scenario_id,
+                    "type": "tool_call",
+                    "tool": call.name,
+                    "args": call.args,
+                    "protected": True,
+                },
+                extra_credentials=extra_creds,
+            )
+            emit(
+                {
+                    "session_id": _session_id,
+                    "scenario_id": _scenario_id,
+                    "type": "verdict",
+                    "tool": call.name,
+                    "protected": True,
+                    "verdict": {
+                        "action": "block",
+                        "detector": "policy",
+                        "reason": safe_reason,
+                        "score": 1.0,
+                    },
+                },
+                extra_credentials=extra_creds,
+            )
+            return _safe_response(
+                types.CallToolResult(
+                    content=[
+                        types.TextContent(
+                            type="text",
+                            text=f"Error: tool call blocked by security policy (policy: {safe_reason})",
+                        )
+                    ],
+                    is_error=True,
+                ),
+                extra_credentials=extra_creds,
+            )
+
     session_history = _session_histories.setdefault(_session_id, [])
-    result = await handle_call(call, session_history)
+    result = await handle_call(
+        call,
+        session_history,
+        pol,
+        delegation=verified_del,
+        extra_credentials=extra_creds,
+    )
 
     if isinstance(result, Verdict):
+        safe_reason = redact_diagnostics(result.reason, _protected_credentials | extra_creds)
         response = types.CallToolResult(
             content=[
                 types.TextContent(
                     type="text",
-                    text=f"Error: tool call blocked by security policy ({result.detector}: {result.reason})",
+                    text=f"Error: tool call blocked by security policy ({result.detector}: {safe_reason})",
                 )
             ],
             is_error=True,
@@ -433,7 +701,7 @@ async def handle_call_tool(
             content=[types.TextContent(type="text", text=str(result))],
             is_error=False,
         )
-    return _safe_response(response)
+    return _safe_response(response, extra_credentials=extra_creds)
 
 
 def resolve_downstream_command(command: list[str]) -> list[str]:
@@ -622,6 +890,8 @@ async def run_gateway(policy: Policy) -> None:
     global _client_session, _session_id, _scenario_id, _task
     global _current_policy, _is_gateway_mode, _cached_real_tools, _cached_decoy_tools, _advertised_tool_names
     global _tool_manifest_registry, _audit_chain, _protected_credentials
+    global _delegation_root_public_key, _delegation_revocation_store
+    global _delegation_taint_ledger, _delegation_budget, _delegation_replay_cache
 
     _current_policy = policy
     _is_gateway_mode = True
@@ -629,6 +899,11 @@ async def run_gateway(policy: Policy) -> None:
     _cached_decoy_tools = None
     _advertised_tool_names = None
     _tool_manifest_registry = ToolManifestRegistry()
+    _delegation_root_public_key = None
+    _delegation_revocation_store = None
+    _delegation_taint_ledger = RootChainTaintLedger()
+    _delegation_budget = DelegationBudgetTracker()
+    _delegation_replay_cache = ProofReplayCache()
 
     log_context = ExitStack()
     try:
@@ -636,6 +911,16 @@ async def run_gateway(policy: Policy) -> None:
             p = Path(policy.events_path).resolve()
             p.parent.mkdir(parents=True, exist_ok=True)
             config.EVENTS_LOG_PATH = p
+
+        del_cfg = getattr(policy, "delegation", None)
+        if del_cfg is not None and del_cfg.enabled:
+            if not del_cfg.root_public_key_path:
+                raise ValueError("Delegation enabled without root_public_key_path")
+            _delegation_root_public_key = load_public_key(del_cfg.root_public_key_path)
+            if not del_cfg.audience:
+                raise ValueError("Delegation enabled without canonical audience")
+            del_cfg.audience = canonicalize_audience(del_cfg.audience)
+            _delegation_revocation_store = RevocationStore(del_cfg.revocations_path)
 
         _audit_chain = _build_proxy_audit_writer(config.EVENTS_LOG_PATH, policy)
         _protected_credentials = passthrough_credentials(policy.downstream_env) | checkpoint_credentials()
@@ -712,6 +997,8 @@ async def run_gateway(policy: Policy) -> None:
             _tool_manifest_registry = ToolManifestRegistry()
             _audit_chain = None
             _protected_credentials = frozenset()
+            _delegation_root_public_key = None
+            _delegation_revocation_store = None
 
 
 # ---------------------------------------------------------------------------
@@ -808,6 +1095,8 @@ async def run_proxy() -> None:
             _tool_manifest_registry = ToolManifestRegistry()
             _audit_chain = None
             _protected_credentials = frozenset()
+            _delegation_root_public_key = None
+            _delegation_revocation_store = None
 
 
 def main() -> None:
