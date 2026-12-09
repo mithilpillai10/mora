@@ -258,3 +258,16 @@ Key flags:
 > `/mcp` validates supplied `Origin` headers and requires a shared bearer token when configured. Session IDs isolate protocol state per session, not individual end users.
 > Catalog and result enforcement require fresh session state and strict request-ID correlation; multi-call tool batches are serialized or rejected to prevent taint races.
 > The operator controls upstream trust and downstream-facing TLS termination.
+
+### MCP Compatibility Matrix (`Dual-Era Streamable HTTP`)
+
+`mora proxy-http` detects Legacy (`<= 2025-11-25`) vs Modern (`>= 2026-07-28`) per request (`MCP-Protocol-Version` header or `params._meta["io.modelcontextprotocol/protocolVersion"]`):
+
+| Feature | Legacy (`2025-03-26` / `2025-11-25`) | Modern (`2026-07-28`) |
+|---|---|---|
+| Session & Lifecycle | `initialize` mints `Mcp-Session-Id`; `GET /mcp` and `DELETE /mcp` supported | Stateless `POST /mcp`; never mints/echoes `Mcp-Session-Id`; ignores `Last-Event-ID` |
+| SEP-2243 Header Enforcement | Passes through `MCP-Protocol-Version` and `Last-Event-ID` | Requires `MCP-Protocol-Version` (matching `_meta` when present), `Mcp-Method`, `Mcp-Name` (`tools/call`, `resources/read`, `prompts/get`), and validated `Mcp-Param-*` with `=?base64?...?=` decoding; fails closed with HTTP `400` / `-32020` (`HeaderMismatch`) |
+| Stage 0A Pinning | Session-scoped `tools/list` pinning + `MCP03` checks | Server-scoped pinned catalog with `ttlMs`/`cacheScope`, `x-mcp-header` validation (rejecting control chars and non-primitive types), and immediate `list_changed` invalidation |
+| Stage 1A/1B Isolation | Per-session `SessionEngine` serialized under `op_lock` | Bounded principal buckets (`Authorization` hash + `clientInfo`) with `session_ttl_s` and `max_sessions`, serialized per principal under `op_lock` |
+| Discovery & Subscriptions | `GET /mcp` SSE stream for server notifications | `server/discover` allowed pre-list; `POST /mcp` `subscriptions/listen` SSE runs without holding `op_lock`, ignores `:` SSE keepalive comments, and strips inline `list_changed` payloads |
+| MRTR (`resultType: "input_required"`) | Absent `resultType` defaults to `"complete"` | Runs Stage 1B taint/DLP inspection across `inputRequests` before forwarding (`tools/call`, `prompts/get`, `resources/read`); rejects `input_required` on unsupported methods; preserves opaque `requestState` |

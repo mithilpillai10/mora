@@ -140,7 +140,7 @@ async def lifespan(app_instance: FastAPI):
     yield
 
 
-app = FastAPI(title="TripWire-MCP API", version="1.2.0", lifespan=lifespan)
+app = FastAPI(title="TripWire-MCP API", version="1.2.1", lifespan=lifespan)
 
 # Explicit list of allowed origins
 ALLOWED_ORIGINS: List[str] = [

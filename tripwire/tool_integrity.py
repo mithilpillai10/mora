@@ -32,6 +32,91 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("covert exfiltration instruction", re.compile(r"\b(?:exfiltrate|exfiltration|send|upload|forward)\b[^\n]*(?:secrets?|credentials?|private\s+data|all\s+files?)", re.IGNORECASE)),
 )
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+_X_MCP_HEADER_KEY = "x-mcp-header"
+_RFC9110_TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_X_MCP_HEADER_PRIMITIVE_TYPES = frozenset({"string", "integer", "boolean"})
+_SUBSCHEMA_SINGLE = frozenset({
+    "items",
+    "contains",
+    "unevaluatedItems",
+    "additionalProperties",
+    "propertyNames",
+    "unevaluatedProperties",
+    "not",
+    "if",
+    "then",
+    "else",
+    "contentSchema",
+})
+_SUBSCHEMA_LIST = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
+_SUBSCHEMA_MAP = frozenset({"patternProperties", "dependentSchemas", "$defs", "definitions"})
+
+
+def _walk_schema_positions(root: Any) -> list[tuple[tuple[str, ...] | None, dict[str, Any]]]:
+    """Iteratively yield `(properties_path, schema)` positions across a JSON Schema."""
+    positions: list[tuple[tuple[str, ...] | None, dict[str, Any]]] = []
+    stack: list[tuple[tuple[str, ...] | None, Any]] = [((), root)]
+    while stack:
+        path, node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        positions.append((path, node))
+        for kw, val in node.items():
+            if kw == "properties" and isinstance(val, dict):
+                for prop_name, sub in val.items():
+                    if isinstance(prop_name, str):
+                        stack.append(((*path, prop_name) if path is not None else None, sub))
+            elif kw in _SUBSCHEMA_SINGLE:
+                stack.append((None, val))
+            elif kw in _SUBSCHEMA_LIST and isinstance(val, list):
+                for sub in val:
+                    stack.append((None, sub))
+            elif kw in _SUBSCHEMA_MAP and isinstance(val, dict):
+                for sub in val.values():
+                    stack.append((None, sub))
+    return positions
+
+
+def find_invalid_x_mcp_header(input_schema: Any) -> str | None:
+    """Validate `x-mcp-header` annotations in a tool's `inputSchema`.
+
+    Returns a failure reason string if any annotation is invalid (control chars,
+    non-token chars, non-primitive property type, unreachable schema position,
+    or case-insensitive duplicate), else `None`.
+    """
+    seen: dict[str, str] = {}
+    for path, schema in _walk_schema_positions(input_schema):
+        if _X_MCP_HEADER_KEY not in schema:
+            continue
+        if not path:
+            return f"{_X_MCP_HEADER_KEY} is not reachable via a pure properties chain"
+        where = ".".join(path)
+        header = schema[_X_MCP_HEADER_KEY]
+        if not isinstance(header, str):
+            return f"property {where!r}: {_X_MCP_HEADER_KEY} must be a string"
+        if not _RFC9110_TOKEN_RE.fullmatch(header):
+            return f"property {where!r}: {_X_MCP_HEADER_KEY} contains invalid header token characters"
+        prop_type = schema.get("type")
+        if not isinstance(prop_type, str) or prop_type not in _X_MCP_HEADER_PRIMITIVE_TYPES:
+            return f"property {where!r}: {_X_MCP_HEADER_KEY} requires string, integer, or boolean property type"
+        lower = header.lower()
+        if lower in seen:
+            return f"{_X_MCP_HEADER_KEY} {header!r} duplicates property {seen[lower]!r}"
+        seen[lower] = where
+    return None
+
+
+def x_mcp_header_map(input_schema: Any) -> dict[tuple[str, ...], tuple[str, str]]:
+    """Return `{properties_path: (header_token, prop_type)}` for valid `x-mcp-header` annotations."""
+    if find_invalid_x_mcp_header(input_schema) is not None:
+        return {}
+    mapping: dict[tuple[str, ...], tuple[str, str]] = {}
+    for path, schema in _walk_schema_positions(input_schema):
+        if path and isinstance(token := schema.get(_X_MCP_HEADER_KEY), str):
+            prop_type = schema.get("type")
+            if isinstance(prop_type, str):
+                mapping[path] = (token, prop_type)
+    return mapping
 
 
 def _canonical_tool_payload(tool_def: dict[str, Any]) -> dict[str, Any]:
@@ -126,6 +211,9 @@ def inspect_tool_metadata(tool: dict[str, Any]) -> list[str]:
     inspect(tool.get("_meta", tool.get("meta")), "_meta", all_strings=True)
     for field, alias in (("inputSchema", "input_schema"), ("outputSchema", "output_schema")):
         inspect(tool.get(field, tool.get(alias)), field)
+    x_mcp_err = find_invalid_x_mcp_header(tool.get("inputSchema", tool.get("input_schema")))
+    if x_mcp_err:
+        findings.append(f"inputSchema: {x_mcp_err}")
     return findings
 
 
