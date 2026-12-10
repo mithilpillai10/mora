@@ -41,11 +41,24 @@ export function classifyFrameStage(frame: EventFrame): [string, string] {
     .trim()
     .toLowerCase();
   const reason = reasonOf(frame);
+  const tool = frame.tool || "";
+  const action = actionOf(frame) || "";
+  const policyFlag = ["", "none", "policy", "boundary"].includes(detector) &&
+    ["block", "alert"].includes(action);
+  if (
+    detector === "sep-2663" ||
+    /\bSEP-2663\b/i.test(reason) ||
+    (policyFlag && (/^(?:tasks\/|notifications\/(?:tasks\/|cancelled$))/.test(tool) || /task-shaped/.test(reason)))
+  ) {
+    return ["0B", "SEP-2663"];
+  }
   if (
     detector === "mcp03" ||
-    /rug.pull|metadata poisoning|tool quarantined|definition mutated/i.test(reason)
+    (policyFlag && /^(?:skills\/|skill:)/.test(tool)) ||
+    /\bMCP03\b|rug.pull|metadata poisoning|tool quarantined|definition mutated/i.test(reason)
   ) {
-    return ["0A", "MCP03"];
+    const boundary = /\bstage\s*0b\b|extension disabled|(?:invalid|undeclared) skill (?:directory|resource|uri)|not advertised/i.test(reason);
+    return [boundary ? "0B" : "0A", "MCP03"];
   }
   if (
     ["boundary", "tool not advertised"].includes(detector) ||
@@ -58,7 +71,6 @@ export function classifyFrameStage(frame: EventFrame): [string, string] {
   if (/detector error/i.test(reason)) {
     return ["", "detector error"];
   }
-  const action = actionOf(frame) || "";
   if (["", "none", "policy"].includes(detector) && ["block", "alert"].includes(action)) {
     return ["0B", "boundary"];
   }

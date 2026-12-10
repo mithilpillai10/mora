@@ -1,4 +1,4 @@
-# Mora v1.3.0 — Behavior-Based Security Gateway for MCP Agents
+# Mora v1.4.0 — Behavior-Based Security Gateway for MCP Agents
 
 Powered by `tripwire-mcp` and licensed under [Apache-2.0](LICENSE).
 
@@ -14,11 +14,11 @@ python -m tripwire --policy docs/examples/policy.toml
 python scripts/gateway_smoke.py
 ```
 
-The policy supports `[gateway]`, `[downstream]`, `[canaries]`, `[egress]`, `[[decoys]]`, `[tools]`, `[logging]`, `[limits]`, and `[delegation]`. The gateway resolves the downstream executable explicitly and inherits only a minimal environment. Its deterministic outbound tool schema classifier is implemented in `tripwire/classifier.py`. Serialized tool arguments are capped at 256 KiB (`MAX_ARGUMENT_BYTES = 262144`); calls over the cap fail closed even in monitor mode. The configurable downstream handshake timeout is `startup_timeout_s`, from 1 to 120 seconds, with a default of 15 seconds. See the [Gateway Mode guide](docs/gateway.md) for the complete policy schema and setup details.
+The policy supports `[gateway]`, `[downstream]`, `[canaries]`, `[egress]`, `[[decoys]]`, `[tools]`, `[logging]`, `[limits]`, `[delegation]`, `[skills]`, and `[tasks]`. The gateway resolves the downstream executable explicitly and inherits only a minimal environment. Its deterministic outbound tool schema classifier is implemented in `tripwire/classifier.py`. Serialized tool arguments are capped at 256 KiB (`MAX_ARGUMENT_BYTES = 262144`); calls over the cap fail closed even in monitor mode. The configurable downstream handshake timeout is `startup_timeout_s`, from 1 to 120 seconds, with a default of 15 seconds. See the [Gateway Mode guide](docs/gateway.md) for the complete policy schema and setup details.
 
 ## Multi-Agent Scoped Delegation (`MCP02:2025`)
 
-Mora v1.3.0 supports WIMSE-style delegator-bound Ed25519 chains for stdio and Streamable HTTP. The configured `[delegation]` policy pins a trusted root key and an RFC 8707 resource audience (`aud`). Each hop can narrow its parent's allowed tools, domains, path prefixes, lifetime, and call budget. The Frame & Taint Inspector shows the ordered agent chain, the acting agent, and inherited taint from audit attribution.
+Mora supports WIMSE-style delegator-bound Ed25519 chains for stdio and Streamable HTTP. The configured `[delegation]` policy pins a trusted root key and an RFC 8707 resource audience (`aud`). Each hop can narrow its parent's allowed tools, domains, path prefixes, lifetime, and call budget. The Frame & Taint Inspector shows the ordered agent chain, the acting agent, and inherited taint from audit attribution.
 
 Use `mora delegate-keygen`, `mora delegate-mint`, `mora delegate-attenuate`, and `mora delegate-verify` to generate keys and manage chains. See the [delegation setup and CLI example](docs/gateway.md#multi-agent-scoped-delegation-mcp022025).
 
@@ -45,6 +45,13 @@ mora proxy-http --upstream-url http://127.0.0.1:9000/mcp --auth-token-env TRIPWI
 | SEP-2243 Headers | Optional `MCP-Protocol-Version` forwarding | Strict `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, `Mcp-Param-*` (`=?base64?...?=`) -> HTTP `400` (`-32020 HeaderMismatch`) |
 | Discovery & Subscriptions | `tools/list` + `GET /mcp` SSE | `server/discover` + `POST /mcp` `subscriptions/listen` SSE (no `op_lock` deadlock; `:` comments ignored) |
 | MRTR (`input_required`) | Absent `resultType` treated as `"complete"` | Stage 1B taint inspection on `inputRequests` (`tools/call`, `prompts/get`, `resources/read`); `requestState` preserved verbatim |
+
+## MCP 2026-07-28 Extensions Firewall
+
+- **Skills (`io.modelcontextprotocol/skills`, SEP-2640).** Mora pins skill manifests, quarantines poisoned or changed metadata, and checks `skill://` resources against declared byte sizes and SHA-256 digests. It checks `SKILL.md` frontmatter against the pinned metadata and inspects delivered skill content for hidden directives. The `[skills]` policy blocks dynamic skills by default and bounds manifest count and file size.
+- **Tasks (`io.modelcontextprotocol/tasks`, SEP-2663).** Mora binds tasks to the originating principal and delegation, holds an ingress barrier while a deferred read is pending, and attributes taint from inspected task responses. The `[tasks]` policy bounds active tasks, TTL, and `tasks/update` input-required rounds. A `tasks/cancel` response must explicitly confirm the bound task ID and `cancelled` status before the barrier can clear.
+
+Use `mora audit-skills` to check saved manifests and local skill packages in CI. The Workbench shows both firewall policies in Ledger and labels extension decisions in Interceptor. [Extensions Firewall setup and audit examples](docs/gateway.md#mcp-2026-07-28-extensions-firewall)
 
 ## Security Pipeline
 
@@ -258,7 +265,7 @@ The v1.1.0 test suite includes strict audit verification, checkpoint signing and
 | `GET /overview/live` | Return live overview data. |
 | `GET /lab/templates` | List Attack Lab templates. |
 | `GET /agents` | List configured agents. |
-| `GET /policy` | Return the read-only policy view, including `auth_required`. |
+| `GET /policy` | Return the read-only policy view, including `auth_required` and the skills and tasks firewall settings. |
 | `POST /run/{id}` | Run a scenario by ID. |
 | `POST /lab/run` | Run an Attack Lab configuration. |
 | `POST /policy/mode` | Change between Enforce and Monitor mode. |

@@ -166,6 +166,46 @@ The v1.3.0 release run recorded 0 blocks across 50 workflows, or **0.0% FPR** (t
 
 The Markdown report and `--json` output include per-domain and overall p50 and p95 policy enforcement latency (PEL) in milliseconds. The release workstation measured **15.78 ms p50** and **17.90 ms p95** overall. PEL times each `evaluate_call` decision, including the audit writes. Catalog setup, cryptographic chain verification, and tool response handling occur outside the timed call. Values vary with the host and its file system.
 
+## MCP 2026-07-28 Extensions Firewall
+
+Mora v1.4.0 applies the Skills and Tasks firewalls on stdio and Streamable HTTP.
+
+The Skills firewall (`io.modelcontextprotocol/skills`, SEP-2640) pins catalog metadata and declared `skill://` files. It quarantines poisoned or changed descriptors, verifies resource size and SHA-256, and compares parsed `SKILL.md` frontmatter with the pin. The content scan checks for covert directives, Unicode TAG characters, bidirectional controls, and zero-width characters. [MCP Skills specification](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills)
+
+The Tasks firewall (`io.modelcontextprotocol/tasks`, SEP-2663) binds each task to its principal, origin, and delegation. A deferred ingress task holds the outbound barrier until Mora inspects the task response or safely terminates the binding. Mora applies deferred taint before clearing the barrier when inspection produces a taint signal. It caps input-required rounds for `tasks/update` and releases the barrier on `tasks/cancel` only after an acknowledgement explicitly names the bound `taskId` and confirms `status = "cancelled"`. [MCP Tasks extension](https://tasks.extensions.modelcontextprotocol.io/seps/2663-tasks-extension)
+
+These TOML values illustrate the gateway defaults.
+
+```toml
+[skills]
+enabled = true
+allow_dynamic = false
+max_skill_bytes = 262144
+max_manifest_skills = 256
+max_catalog_ttl_s = 300
+
+[tasks]
+enabled = true
+max_active_tasks = 256
+max_tasks_per_principal = 32
+max_input_required_rounds = 5
+max_task_ttl_s = 300
+reject_deprecated_cancelled = true
+```
+
+`reject_deprecated_cancelled` controls the guard against legacy `notifications/cancelled` for active tasks. When you run the Workbench API separately, set `TRIPWIRE_POLICY_PATH` on the API process to the same gateway policy file and restart it. Ledger reads the Skills and Tasks summaries from `GET /policy`. The API shows the gateway defaults when the variable is unset.
+
+### Offline skill audit
+
+```sh
+mora audit-skills --manifest skills.json --policy policy.toml --json
+mora audit-skills --skill-dir ./skills/review-notes
+```
+
+`--manifest` accepts a saved `skills/list` result, a JSON-RPC response containing that result, or a JSON array of descriptors. It checks the supplied metadata and file pins offline. Use `--skill-dir` to inspect the local file bytes and generate SHA-256 pins. The directory must contain a UTF-8 `SKILL.md` with valid YAML frontmatter whose `name` matches the directory and whose `description` describes the skill. Declare companion paths relative to the skill root using the frontmatter `files` list. For example, use `files: [references/notes.md]`.
+
+The audit applies `allow_dynamic`, `max_skill_bytes` and `max_manifest_skills` from the optional policy. CI can supply a TOML file containing only `[skills]`. The command exits with `0` for a clean audit, `1` for quarantined skills or unreadable or invalid input, and `2` for invalid command syntax. JSON output includes the totals, file pins, and reasons for any quarantine.
+
 ## TOML Reference
 
 Every setting in the policy file is strictly validated against the gateway schema. Unknown keys and sections are rejected at startup. Maximum policy file size is capped at 256 KiB.

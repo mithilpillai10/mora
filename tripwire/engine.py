@@ -12,7 +12,6 @@ import hmac
 import ipaddress
 import json
 import logging
-import math
 from pathlib import Path
 import re
 import sys
@@ -54,6 +53,7 @@ from tripwire.tasks_guard import (
     TaskBinding,
     TaskRegistry,
     is_valid_rfc3339_timestamp,
+    is_valid_task_duration,
     sanitize_task_list_entry,
     validate_task_id,
 )
@@ -384,7 +384,7 @@ class SharedCatalogState:
             self.cache_scope = cache_scope
             if ttl_ms is not None and ttl_ms > 0:
                 current = time.monotonic() if now is None else now
-                bounded_s = min(ttl_ms / 1000.0, MAX_CATALOG_TTL_S)
+                bounded_s = min(ttl_ms, MAX_CATALOG_TTL_S * 1000) / 1000.0
                 self.expires_at = current + bounded_s
             else:
                 self.expires_at = None
@@ -1371,20 +1371,19 @@ class SessionEngine:
     @staticmethod
     def is_task_shaped_payload(result: Any) -> bool:
         """Return True if ``result`` carries any task-creation or task-reference structure."""
-        if SessionEngine.extract_task_creation_info(result)[0]:
-            return True
         if hasattr(result, "model_dump"):
-            dumped = result.model_dump(mode="json", by_alias=True, exclude_none=True)
-        elif isinstance(result, Mapping):
-            dumped = dict(result)
-        else:
-            return False
-        if dumped.get("resultType") == "task":
-            return True
-        if "taskId" in dumped and dumped.get("taskId") is not None:
-            return True
-        if "task" in dumped and dumped.get("task") is not None:
-            return True
+            result = result.model_dump(mode="json", by_alias=True, exclude_none=True)
+        # Follow result envelopes only. Listing arrays can contain arbitrary entry metadata.
+        for _ in range(5):
+            if not isinstance(result, Mapping):
+                break
+            if (
+                result.get("resultType") == "task"
+                or result.get("taskId") is not None
+                or result.get("task") is not None
+            ):
+                return True
+            result = result.get("result")
         return False
 
     def bind_task_result(
@@ -1545,12 +1544,7 @@ class SessionEngine:
         canonical["resultType"] = "task"
         for src in sources:
             raw_ttl_ms = src.get("ttlMs")
-            if (
-                raw_ttl_ms is not None
-                and not isinstance(raw_ttl_ms, bool)
-                and isinstance(raw_ttl_ms, (int, float))
-                and math.isfinite(raw_ttl_ms)
-            ):
+            if is_valid_task_duration(raw_ttl_ms):
                 canonical["ttlMs"] = raw_ttl_ms
                 break
         if embedded_ir is not None:
@@ -1690,12 +1684,7 @@ class SessionEngine:
             for src in sources:
                 if isinstance(src, Mapping):
                     val = src.get(key)
-                    if (
-                        val is not None
-                        and not isinstance(val, bool)
-                        and isinstance(val, (int, float))
-                        and math.isfinite(val)
-                    ):
+                    if is_valid_task_duration(val):
                         out[key] = val
                         break
         return out
@@ -2158,25 +2147,26 @@ class SessionEngine:
 
         if (
             task_obj is not result
-            and result.get("taskId") is not None
-            and task_obj.get("taskId") is not None
+            and "taskId" in result
+            and "taskId" in task_obj
             and result.get("taskId") != task_obj.get("taskId")
         ):
             raise TaskSecurityError("Conflicting taskId in upstream tasks/cancel result")
         resp_tid = task_obj.get("taskId", result.get("taskId"))
-        if resp_tid is not None and (not isinstance(resp_tid, str) or resp_tid != binding.task_id):
+        if not isinstance(resp_tid, str) or not resp_tid or resp_tid != binding.task_id:
             raise TaskSecurityError("Upstream tasks/cancel response taskId mismatch")
 
-        if task_obj is not result and result.get("status") is not None and task_obj.get("status") is not None:
-            if not isinstance(result["status"], str) or not isinstance(task_obj["status"], str):
-                raise TaskSecurityError("Malformed status in upstream tasks/cancel result")
-            if result["status"].strip().lower() != task_obj["status"].strip().lower():
-                raise TaskSecurityError("Conflicting status values in upstream tasks/cancel result")
+        if (
+            task_obj is not result
+            and "status" in result
+            and "status" in task_obj
+            and result["status"] != task_obj["status"]
+        ):
+            raise TaskSecurityError("Conflicting status values in upstream tasks/cancel result")
 
         raw_status = task_obj.get("status", result.get("status"))
-        if raw_status is not None:
-            if not isinstance(raw_status, str) or raw_status.strip().lower() != "cancelled":
-                raise TaskSecurityError("Upstream tasks/cancel response did not confirm 'cancelled' status")
+        if not isinstance(raw_status, str) or raw_status != "cancelled":
+            raise TaskSecurityError("Upstream tasks/cancel response did not confirm 'cancelled' status")
 
         out_cancel = self._rebuild_allowlisted_task_envelope(
             task_obj, result, task_id=binding.task_id, status="cancelled"

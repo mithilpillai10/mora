@@ -54,6 +54,16 @@ def is_valid_rfc3339_timestamp(value: Any) -> bool:
     return True
 
 
+def is_valid_task_duration(value: Any) -> bool:
+    """Check wire durations in milliseconds within the JSON safe integer range."""
+    max_duration_ms = (1 << 53) - 1
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return 0 <= value <= max_duration_ms
+    return isinstance(value, float) and math.isfinite(value) and 0 <= value <= max_duration_ms
+
+
 def sanitize_task_list_entry(entry: Mapping[str, Any]) -> dict[str, Any] | None:
     """Rebuild a ``tasks/list`` entry strictly from validated SEP-2663 status metadata fields."""
     tid, err = validate_task_id(entry.get("taskId"))
@@ -75,7 +85,7 @@ def sanitize_task_list_entry(entry: Mapping[str, Any]) -> dict[str, Any] | None:
             out[key] = val
     for key in ("ttl", "pollInterval"):
         val = entry.get(key)
-        if val is not None and not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val):
+        if is_valid_task_duration(val):
             out[key] = val
     return out
 
@@ -337,7 +347,7 @@ class TaskRegistry:
         eff_max_ttl = float(max_task_ttl_s) if max_task_ttl_s is not None else self._max_task_ttl_s
 
         if requested_ttl_ms is not None:
-            if isinstance(requested_ttl_ms, bool) or not isinstance(requested_ttl_ms, (int, float)) or requested_ttl_ms <= 0:
+            if not is_valid_task_duration(requested_ttl_ms) or requested_ttl_ms <= 0:
                 return None, "invalid task ttl value"
             bounded_ttl = min(float(requested_ttl_ms) / 1000.0, eff_max_ttl)
         else:

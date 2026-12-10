@@ -29,6 +29,46 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     return TestClient(api_main.app)
 
 
+def test_policy_exposes_extension_defaults(client: TestClient) -> None:
+    response = client.get("/policy")
+    assert response.status_code == 200
+    policy = response.json()
+    assert {"mode", "auth_required", "tools", "detectors", "egress", "canaries", "ml", "limits"} <= policy.keys()
+    assert policy["skills"] == {
+        "enabled": True, "allow_dynamic": False, "max_skill_bytes": 262144, "max_manifest_skills": 256,
+    }
+    assert policy["tasks"] == {
+        "enabled": True, "max_active_tasks": 256, "max_tasks_per_principal": 32,
+        "max_input_required_rounds": 5, "max_task_ttl_s": 300.0, "reject_deprecated_cancelled": True,
+    }
+
+
+def test_policy_exposes_configured_extension_settings(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    policy_file = tmp_path / "policy.toml"
+    policy_file.write_text(
+        '[downstream]\ncommand = ["python", "tools_server.py"]\n'
+        '[downstream.env]\nTOKEN = "private-test-value"\n'
+        '[skills]\nenabled = false\nallow_dynamic = true\nmax_skill_bytes = 1024\nmax_manifest_skills = 12\n'
+        '[tasks]\nenabled = false\nmax_active_tasks = 8\nmax_tasks_per_principal = 2\n'
+        'max_input_required_rounds = 3\nmax_task_ttl_s = 30\nreject_deprecated_cancelled = false\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TRIPWIRE_POLICY_PATH", str(policy_file))
+    with TestClient(api_main.app) as configured_client:
+        response = configured_client.get("/policy")
+    assert response.status_code == 200 and "private-test-value" not in response.text
+    policy = response.json()
+    assert policy["skills"] == {
+        "enabled": False, "allow_dynamic": True, "max_skill_bytes": 1024, "max_manifest_skills": 12,
+    }
+    assert policy["tasks"] == {
+        "enabled": False, "max_active_tasks": 8, "max_tasks_per_principal": 2,
+        "max_input_required_rounds": 3, "max_task_ttl_s": 30.0, "reject_deprecated_cancelled": False,
+    }
+
+
 def test_manifest_returns_trifecta_columns_and_copyable_profile(client: TestClient) -> None:
     tools = [{"name": name} for name in ("fetch_url", "read_file", "send_email")]
     tools[-1]["inputSchema"] = {"properties": {"to": {"type": "string"}}}

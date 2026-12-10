@@ -41,6 +41,7 @@ from tripwire.audit_chain import (
 )
 from tripwire.checkpoints import DEFAULT_LOG_ID, verify_audit_checkpoints
 from tripwire.delegation import MAX_DELEGATION_DEPTH
+from tripwire.policy import Policy, load_policy
 from tripwire.trifecta_audit import analyze_tool_manifest, serialize_audit_report
 
 logger = logging.getLogger("tripwire.api")
@@ -138,10 +139,16 @@ async def lifespan(app_instance: FastAPI):
     reset_active_mode()
     reset_agent_counters()
     SERVER_START_TIME = datetime.now(timezone.utc).isoformat()
-    yield
+    policy_path = os.getenv("TRIPWIRE_POLICY_PATH")
+    app_instance.state.gateway_policy = load_policy(policy_path) if policy_path else Policy()
+    try:
+        yield
+    finally:
+        app_instance.state.gateway_policy = Policy()
 
 
-app = FastAPI(title="TripWire-MCP API", version="1.3.0", lifespan=lifespan)
+app = FastAPI(title="TripWire-MCP API", version="1.4.0", lifespan=lifespan)
+app.state.gateway_policy = Policy()
 
 # Explicit list of allowed origins
 ALLOWED_ORIGINS: List[str] = [
@@ -531,10 +538,12 @@ async def list_agents_endpoint() -> Dict[str, Any]:
 
 
 @app.get("/policy")
-async def get_policy_endpoint() -> Dict[str, Any]:
+async def get_policy_endpoint(request: Request) -> Dict[str, Any]:
     """Return active policy configuration, detector states, egress rules, and limits."""
     current_mode = get_active_mode()
     action_val = "alert" if current_mode == "monitor" else "block"
+    skills = request.app.state.gateway_policy.skills
+    tasks = request.app.state.gateway_policy.tasks
 
     detectors = [
         {
@@ -607,6 +616,20 @@ async def get_policy_endpoint() -> Dict[str, Any]:
             "note": "statistical signal; can be wrong",
         },
         "limits": limits,
+        "skills": {
+            "enabled": skills.enabled,
+            "allow_dynamic": skills.allow_dynamic,
+            "max_skill_bytes": skills.max_skill_bytes,
+            "max_manifest_skills": skills.max_manifest_skills,
+        },
+        "tasks": {
+            "enabled": tasks.enabled,
+            "max_active_tasks": tasks.max_active_tasks,
+            "max_tasks_per_principal": tasks.max_tasks_per_principal,
+            "max_input_required_rounds": tasks.max_input_required_rounds,
+            "max_task_ttl_s": tasks.max_task_ttl_s,
+            "reject_deprecated_cancelled": tasks.reject_deprecated_cancelled,
+        },
     }
 
 

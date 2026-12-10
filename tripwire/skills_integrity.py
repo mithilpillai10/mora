@@ -8,6 +8,7 @@ import copy
 from dataclasses import dataclass, field
 import hashlib
 import hmac
+from pathlib import Path
 import re
 import threading
 import time
@@ -16,6 +17,7 @@ import unicodedata
 import urllib.parse
 
 from detect.canaries import _CONFUSABLES_TABLE
+from tripwire.policy import SkillsPolicy
 from tripwire.tool_integrity import (
     _DIRECTIVE_BLOCK,
     _DIRECTIVE_TAG,
@@ -1011,7 +1013,7 @@ class SharedSkillCatalogState:
             self.cache_scope = cache_scope
             if ttl_ms is not None and ttl_ms > 0:
                 current = time.monotonic() if now is None else now
-                bounded_s = min(ttl_ms / 1000.0, float(max_ttl_s))
+                bounded_s = min(ttl_ms, max_ttl_s * 1000) / 1000.0
                 self.expires_at = current + bounded_s
             else:
                 self.expires_at = None
@@ -1086,3 +1088,149 @@ def verify_skill_file_content(
                 return None, [], f"MCP03 SKILL.md frontmatter description drift for {pinned_skill.name!r}"
 
     return decoded_text, [], ""
+
+
+def _audit_skill_descriptor(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Translate SEP-2640 resource arrays to the firewall's pinning format."""
+    descriptor = dict(raw)
+    frontmatter = descriptor.get("frontmatter")
+    if isinstance(frontmatter, Mapping):
+        for field in ("name", "description"):
+            if field in frontmatter:
+                if field in descriptor and not strict_frontmatter_equal(descriptor[field], frontmatter[field]):
+                    raise SkillIntegrityError(f"SKILL.md frontmatter {field} drift")
+                descriptor.setdefault(field, frontmatter[field])
+    resources = descriptor.get("resources")
+    if isinstance(resources, list):
+        if "files" in descriptor or "sha256" in descriptor or "size" in descriptor:
+            raise SkillIntegrityError("Conflicting skill file declarations")
+        uri = descriptor.get("uri")
+        if not isinstance(uri, str) or not uri.endswith("/SKILL.md"):
+            raise SkillIntegrityError("Static resource manifest requires a SKILL.md URI")
+        files = []
+        for resource in resources:
+            if not isinstance(resource, Mapping):
+                raise SkillIntegrityError("Skill resource entries must be objects")
+            digest = resource.get("digest")
+            if not isinstance(digest, str) or not digest.startswith("sha256:") or "sha256" in resource:
+                raise SkillIntegrityError("Skill resource requires a sha256: digest")
+            files.append({k: v for k, v in resource.items() if k != "digest"} | {"sha256": digest[7:]})
+        if not any(file.get("uri") == uri for file in files):
+            raise SkillIntegrityError("Static resource manifest must declare SKILL.md")
+        descriptor.update(resources="static", files=files)
+    elif resources is not None and resources not in ("static", "dynamic"):
+        raise SkillIntegrityError("Invalid skill resources mode")
+    return descriptor
+
+
+def audit_skill_manifest(payload: Any, policy: SkillsPolicy) -> list[dict[str, Any]]:
+    """Audit saved descriptor metadata and file pins without fetching skill contents."""
+    if isinstance(payload, Mapping):
+        payload = payload.get("result", payload)
+    if isinstance(payload, Mapping):
+        payload = payload.get("skills")
+    if not isinstance(payload, list):
+        raise SkillIntegrityError("Manifest must contain a skills list")
+    if len(payload) > policy.max_manifest_skills:
+        raise SkillIntegrityError(
+            f"Skill catalog size {len(payload)} exceeds max_manifest_skills ({policy.max_manifest_skills})"
+        )
+
+    records = []
+    for index, raw in enumerate(payload, 1):
+        if not isinstance(raw, Mapping):
+            records.append({"name": f"Skill #{index}", "reason": "Skill descriptor must be an object", "findings": []})
+            continue
+        label = f"Skill #{index}"
+        try:
+            descriptor = _audit_skill_descriptor(raw)
+            name = descriptor.get("name")
+            if isinstance(name, str) and _SKILL_NAME_RE.fullmatch(name):
+                label = name
+            pinned, reason, findings = _parse_and_validate_skill_entry(
+                descriptor,
+                allow_dynamic=policy.allow_dynamic,
+                max_skill_bytes=policy.max_skill_bytes,
+                allow_summary_without_files=True,
+            )
+        except (SkillIntegrityError, UnicodeError) as exc:
+            records.append({"name": label, "reason": str(exc), "findings": []})
+            continue
+        records.append({
+            "name": label,
+            "reason": reason,
+            "findings": findings,
+            "files": [file.to_sanitized_dict() for file in pinned.files.values()] if pinned else [],
+        })
+    names = Counter(skill_name_key(record["name"]) for record in records)
+    for record in records:
+        if not record["reason"] and names[skill_name_key(record["name"])] > 1:
+            record["reason"] = "Duplicate or shadowed skill identifier"
+    return records
+
+
+def audit_skill_directory(directory: Path, policy: SkillsPolicy) -> list[dict[str, Any]]:
+    """Build pins and inspect SKILL.md and its frontmatter-declared companion files."""
+    directory = directory.resolve(strict=True)
+    name = directory.name
+    base_uri, error = validate_skill_uri(f"skill://{name}", expected_skill_name=name)
+    if base_uri is None:
+        raise SkillIntegrityError(error)
+
+    def read_file(relative_path: str) -> bytes:
+        candidate = (directory / relative_path).resolve(strict=True)
+        if not candidate.is_relative_to(directory) or not candidate.is_file():
+            raise SkillIntegrityError(f"Expected a regular file inside the skill directory: {relative_path!r}")
+        with candidate.open("rb") as stream:
+            data = stream.read(policy.max_skill_bytes + 1)
+        if len(data) > policy.max_skill_bytes:
+            raise SkillIntegrityError(f"{relative_path!r} exceeds max_skill_bytes")
+        return data
+
+    try:
+        main = read_file("SKILL.md")
+        text = main.decode("utf-8")
+        findings = scan_skill_text(text)
+        if findings:
+            return [{"name": name, "reason": "MCP03 poisoned SKILL.md", "findings": findings}]
+        frontmatter, _, error = parse_yaml_frontmatter(text)
+        if error or frontmatter is None:
+            raise SkillIntegrityError(f"Invalid SKILL.md frontmatter: {error}")
+        if frontmatter.get("name") != name:
+            raise SkillIntegrityError("SKILL.md frontmatter name drift from directory name")
+        if not isinstance(frontmatter.get("description"), str) or not frontmatter["description"].strip():
+            raise SkillIntegrityError("SKILL.md frontmatter requires a non-empty description")
+        companions = frontmatter.get("files", [])
+        if not isinstance(companions, list) or not all(isinstance(path, str) for path in companions):
+            raise SkillIntegrityError("SKILL.md frontmatter files must be a list of relative paths")
+        if len(companions) != len(set(companions)) or "SKILL.md" in companions:
+            raise SkillIntegrityError("Duplicate declared skill file")
+    except (OSError, SkillIntegrityError, UnicodeError) as exc:
+        return [{"name": name, "reason": str(exc), "findings": []}]
+
+    descriptor = {
+        "name": name, "frontmatter": frontmatter, "resources": frontmatter.get("resources", "static"),
+    }
+    files = []
+    findings = []
+    for relative_path in ["SKILL.md", *companions]:
+        uri, error = validate_skill_uri(f"{base_uri}/{relative_path}", expected_skill_name=name, require_file_path=True)
+        if uri is None or ":" in relative_path:
+            findings.append(f"{relative_path!r}: {error or 'expected a relative file path'}")
+            continue
+        try:
+            raw = main if relative_path == "SKILL.md" else read_file(relative_path)
+        except (OSError, SkillIntegrityError) as exc:
+            findings.append(str(exc))
+            continue
+        files.append({"uri": uri, "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()})
+        if relative_path != "SKILL.md":
+            findings.extend(
+                f"{relative_path!r}: {issue}"
+                for issue in scan_skill_text(raw.decode("utf-8", errors="replace"))
+            )
+    records = audit_skill_manifest([descriptor | {"files": files}], policy)
+    if findings:
+        records[0]["findings"].extend(findings)
+        records[0]["reason"] = records[0]["reason"] or "Declared skill files failed inspection"
+    return records

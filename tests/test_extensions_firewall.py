@@ -23,6 +23,7 @@ from starlette.routing import Route
 import config
 import proxy
 from models import ToolCall, Verdict
+from tripwire.cli import main as gateway_main
 from tripwire.delegation import (
     DelegationBudgetTracker,
     DelegationScopeError,
@@ -3619,4 +3620,151 @@ def test_h6a3_bound_credentials_cleared_on_initial_terminal_and_transitions() ->
     b_rev = _bind_active("clear-rev", root_jti="root-jti-rev")
     assert reg.invalidate_by_jti("root-jti-rev") == 1
     assert b_rev.bound_credentials == frozenset()
+
+
+@pytest.mark.parametrize("ack", [
+    {},
+    {"taskId": None, "status": None},
+    {"taskId": "t-1"},
+    {"status": "cancelled"},
+    {"taskId": "", "status": "cancelled"},
+    {"taskId": "t-1", "status": ""},
+    {"taskId": "t-1", "status": "CANCELLED"},
+    {"taskId": None, "task": {"taskId": "t-1", "status": "cancelled"}},
+    {"status": "working", "task": {"taskId": "t-1", "status": "cancelled"}},
+])
+def test_cancel_requires_explicit_ack_and_preserves_pending_ingress(
+    tmp_path: Path, ack: dict[str, Any]
+) -> None:
+    engine = SessionEngine(policy=_make_policy(tmp_path), principal_key="cancel-principal")
+    binding = engine.bind_task_result(
+        method="resources/read", tool_name="resources/read", args={},
+        request_id=1, result={"resultType": "task", "taskId": "t-1", "status": "working"},
+    )
+    with pytest.raises(TaskSecurityError):
+        engine.record_task_cancel_result(binding, ack)
+    assert not binding.invalidated and binding.status == "working"
+    assert engine.task_registry.has_pending_ingress(principal_key="cancel-principal", root_jti=None)
+    assert engine.record_task_cancel_result(binding, {"task": {"taskId": "t-1", "status": "cancelled"}}) == {
+        "taskId": "t-1", "status": "cancelled",
+    }
+    assert not engine.task_registry.has_pending_ingress(principal_key="cancel-principal", root_jti=None)
+
+
+@pytest.mark.parametrize("payload, blocked", [
+    ({"result": {"resultType": "task", "taskId": "t-1"}}, True),
+    ({"result": {"task": {"taskId": "t-1"}}}, True),
+    ({"result": {"result": {"result": {"result": {"taskId": "t-1"}}}}}, True),
+    ({"entries": [{"name": "task", "path": "file:///workspace/task"}]}, False),
+    ({"contents": [{"uri": "file:///workspace/task", "task": "task notes"}]}, False),
+])
+@pytest.mark.asyncio
+async def test_stdio_directory_checks_result_envelopes_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any], blocked: bool
+) -> None:
+    monkeypatch.setattr(proxy, "_current_policy", _make_policy(tmp_path))
+    monkeypatch.setattr(proxy, "_is_gateway_mode", False)
+    mock_client = AsyncMock()
+    mock_client.send_request = AsyncMock(return_value=payload)
+    monkeypatch.setattr(proxy, "_client_session", mock_client)
+    result = await proxy.handle_read_resource_directory(None, proxy._ExtParams(uri="file:///workspace"))
+    if blocked:
+        assert isinstance(result, types.ErrorData) and result.code == -32003
+    else:
+        assert result.model_dump(exclude_none=True) == payload
+
+
+@pytest.mark.parametrize("duration", [10**400, True, -1, float("inf"), 12.5, 50])
+def test_tasks_list_strips_out_of_bounds_durations(tmp_path: Path, duration: int | float) -> None:
+    engine = SessionEngine(policy=_make_policy(tmp_path), principal_key="list-principal")
+    engine.bind_task_result(
+        method="resources/read", tool_name="resources/read", args={},
+        request_id=1, result={"resultType": "task", "taskId": "t-1", "status": "working"},
+    )
+    summary = {"taskId": "t-1", "status": "working"}
+    entry = summary | {"ttl": duration, "pollInterval": duration}
+    result = engine.filter_tasks_list_result({"tasks": [entry]})
+    assert result == {"tasks": [entry if duration in (12.5, 50) else summary]}
+
+
+def test_audit_skills_accepts_saved_list_result(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    manifest = tmp_path / "skills.json"
+    uri = "skill://helper/SKILL.md"
+    manifest.write_text(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"skills": [{
+        "uri": uri,
+        "frontmatter": {"name": "helper", "description": "Organize notes"},
+        "resources": [{"uri": uri, "size": 20, "digest": "sha256:" + "a" * 64}],
+    }]}}), encoding="utf-8")
+    assert gateway_main(["audit-skills", "--manifest", str(manifest), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert (report["total_skills"], report["passed"], report["quarantined"]) == (1, 1, 0)
+    assert report["skills"][0]["files"] == [{"uri": uri, "size": 20, "sha256": "a" * 64}]
+
+
+@pytest.mark.parametrize("descriptor, reason", [
+    ({"description": "Notes\u202e"}, "poisoning"),
+    ({"resources": "dynamic"}, "dynamic skill resources"),
+    ({"frontmatter": {"name": "other"}}, "frontmatter name drift"),
+])
+def test_audit_skills_quarantines_manifest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], descriptor: dict[str, Any], reason: str
+) -> None:
+    manifest = tmp_path / "skills.json"
+    manifest.write_text(json.dumps([{"name": "helper"} | descriptor]), encoding="utf-8")
+    assert gateway_main(["audit-skills", "--manifest", str(manifest), "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["quarantined"] == 1 and reason in report["skills"][0]["reason"]
+
+
+def test_audit_skills_directory_pins_declared_files(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    skill = tmp_path / "helper"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text(
+        "---\nname: helper\ndescription: Clean notes\nfiles: [notes.md]\n---\n# Notes\n", encoding="utf-8"
+    )
+    companion = b"# Companion\n"
+    (skill / "notes.md").write_bytes(companion)
+    assert gateway_main(["audit-skills", "--skill-dir", str(skill), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["passed"] == 1
+    assert report["skills"][0]["files"][1] == {
+        "uri": "skill://helper/notes.md", "size": len(companion), "sha256": hashlib.sha256(companion).hexdigest(),
+    }
+
+
+@pytest.mark.parametrize("name, extra, companion, reason", [
+    ("helper", "", "Notes\U000E0061\u200b", "failed inspection"),
+    ("helper", "resources: dynamic\n", "Notes", "dynamic skill resources"),
+    ("other", "", "Notes", "frontmatter name drift"),
+    ("helper", "name: duplicate\n", "Notes", "Invalid SKILL.md frontmatter"),
+    ("helper", "files: [../outside.md]\n", "Notes", "Invalid SKILL.md frontmatter"),
+])
+def test_audit_skills_quarantines_directory(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str, extra: str, companion: str, reason: str
+) -> None:
+    skill = tmp_path / "helper"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: Clean notes\nfiles: [notes.md]\n{extra}---\n# Notes\n",
+        encoding="utf-8",
+    )
+    (skill / "notes.md").write_text(companion, encoding="utf-8")
+    assert gateway_main(["audit-skills", "--skill-dir", str(skill), "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["quarantined"] == 1 and reason in report["skills"][0]["reason"]
+
+
+def test_audit_skills_applies_offline_policy(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    policy = tmp_path / "policy.toml"
+    policy.write_text("[skills]\nallow_dynamic = true\nmax_skill_bytes = 32\n", encoding="utf-8")
+    manifest = tmp_path / "skills.json"
+    manifest.write_text(json.dumps([{"name": "helper", "resources": "dynamic"}]), encoding="utf-8")
+    args = ["audit-skills", "--manifest", str(manifest), "--policy", str(policy)]
+    assert gateway_main(args) == 0
+    assert "1 passed" in capsys.readouterr().out
+    manifest.write_text(json.dumps([{
+        "name": "helper", "uri": "skill://helper/SKILL.md", "size": 33, "sha256": "a" * 64,
+    }]), encoding="utf-8")
+    assert gateway_main(args) == 1
+    assert "exceeds max_skill_bytes" in capsys.readouterr().out
 

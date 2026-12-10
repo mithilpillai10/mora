@@ -5554,3 +5554,66 @@ async def test_h6a3_http_canonical_creation_directory_task_rejection_and_cancel_
         c_res = r_ok_c.json()["result"]
         assert set(c_res.keys()) == {"taskId", "status", "statusMessage"}
         assert "arbitraryExtra" not in c_res
+
+
+@pytest.mark.asyncio
+async def test_http_extension_boundaries_reject_incomplete_cancel_and_nested_task_results(
+    tmp_path: Path,
+) -> None:
+    upstream_result: dict[str, Any] = {}
+
+    async def upstream(request: Request) -> Response:
+        body = await request.json()
+        method = body["method"]
+        if method == "resources/read":
+            result = {"resultType": "task", "taskId": "t-1", "status": "working"}
+        else:
+            result = upstream_result
+        return JSONResponse({"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    transport = httpx.ASGITransport(app=Starlette(routes=[Route("/mcp", upstream, methods=["POST"])]))
+    async with httpx.AsyncClient(transport=transport) as upstream_client:
+        app = create_http_proxy_app(HttpProxyConfig(
+            upstream_url="https://upstream.example/mcp",
+            policy=_make_policy(tmp_path),
+            events_path=tmp_path / "extension-boundary.jsonl",
+            proxy_token="",
+            http_client=upstream_client,
+        ))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765"
+        ) as client:
+            async def send(method: str, request_id: int, *, uri: str | None = None) -> httpx.Response:
+                params = {"uri": uri} if uri else {"taskId": "t-1"}
+                return await client.post("/mcp", headers=_modern_headers(method, name=uri), json={
+                    "jsonrpc": "2.0", "id": request_id, "method": method,
+                    "params": {"_meta": _modern_meta(), **params},
+                })
+
+            created = await send("resources/read", 1, uri="file:///workspace/notes.md")
+            assert created.status_code == 200
+            registry = app.state.sessions.task_registry
+            binding = registry._tasks["t-1"]
+            for index, ack in enumerate(({}, {"taskId": None, "status": None}, {"taskId": "t-1"}), 2):
+                upstream_result = ack
+                rejected = await send("tasks/cancel", index)
+                assert rejected.status_code == 502 and rejected.json()["error"]["code"] == -32003
+                assert not binding.invalidated and binding.status == "working"
+                assert registry.has_pending_ingress(principal_key=binding.principal_key, root_jti=None)
+
+            upstream_result = {"taskId": "t-1", "status": "cancelled"}
+            assert (await send("tasks/cancel", 5)).status_code == 200
+            assert not registry.has_pending_ingress(principal_key=binding.principal_key, root_jti=None)
+
+            for index, payload in enumerate((
+                {"result": {"resultType": "task", "taskId": "t-1"}},
+                {"result": {"task": {"taskId": "t-1"}}},
+                {"entries": [{"name": "task", "path": "file:///workspace/task"}]},
+                {"contents": [{"uri": "file:///workspace/task", "task": "task notes"}]},
+            ), 6):
+                upstream_result = payload
+                response = await send("resources/directory/read", index, uri="file:///workspace")
+                if index < 8:
+                    assert response.status_code == 502 and response.json()["error"]["code"] == -32003
+                else:
+                    assert response.status_code == 200 and response.json()["result"] == payload
