@@ -17,7 +17,7 @@ from tripwire.downstream_env import (
     checkpoint_credentials, passthrough_credentials, redact_credentials, redact_diagnostics,
 )
 from tripwire.engine import policy_from_config
-from tripwire.policy import Policy, PolicyError, load_policy
+from tripwire.policy import Policy, PolicyError, SkillsPolicy, load_policy, load_skills_policy
 
 
 class GatewayArgumentParser(argparse.ArgumentParser):
@@ -34,7 +34,7 @@ def get_parser() -> GatewayArgumentParser:
         prog="tripwire",
         description="TripWire MCP security gateway proxy.",
         epilog=(
-            "Subcommands: proxy-http, audit-tools, verify-audit, "
+            "Subcommands: proxy-http, audit-tools, audit-skills, verify-audit, "
             "checkpoint-keygen, checkpoint-create, delegate-keygen, "
             "delegate-mint, delegate-attenuate, delegate-verify."
         ),
@@ -956,11 +956,64 @@ def _run_proxy_http(argv: list[str]) -> int:
                 )
 
 
+def _run_audit_skills(argv: Sequence[str]) -> int:
+    from tripwire.audit_chain import _MAX_JSONL_RECORD_BYTES, _strict_json_loads
+    from tripwire.skills_integrity import audit_skill_directory, audit_skill_manifest
+
+    parser = GatewayArgumentParser(prog="mora audit-skills", description="Audit MCP skills offline.")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--manifest", type=Path, help="Saved skills/list result or JSON array of skill descriptors.")
+    source.add_argument("--skill-dir", type=Path, help="Directory containing SKILL.md and declared companion files.")
+    parser.add_argument("--policy", type=Path, help="Optional TOML policy with skills settings.")
+    parser.add_argument("--json", action="store_true", help="Print a machine-readable report.")
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return exc.code
+
+    skills = []
+    errors = []
+    try:
+        policy = load_skills_policy(args.policy) if args.policy else SkillsPolicy()
+        if args.manifest is not None:
+            with args.manifest.open("rb") as stream:
+                payload = _strict_json_loads(stream.read(_MAX_JSONL_RECORD_BYTES + 1))
+            skills = audit_skill_manifest(payload, policy)
+        else:
+            skills = audit_skill_directory(args.skill_dir, policy)
+    except (OSError, ValueError, PolicyError) as exc:
+        errors.append(str(exc))
+
+    quarantined = sum(bool(skill["reason"]) for skill in skills)
+    credentials = checkpoint_credentials()
+    if args.json:
+        report = {
+            "total_skills": len(skills),
+            "passed": len(skills) - quarantined,
+            "quarantined": quarantined,
+            "skills": skills,
+            "errors": errors,
+        }
+        print(json.dumps(redact_credentials(report, credentials), indent=2))
+    else:
+        print(f"Skills: {len(skills)} total, {len(skills) - quarantined} passed, {quarantined} quarantined")
+        for error in errors:
+            print(f"  Error: {ascii(redact_diagnostics(error, credentials))}")
+        for skill in skills:
+            if skill["reason"]:
+                reason = ascii(redact_diagnostics(skill["reason"], credentials))
+                print(f"  {skill['name']}: {reason}")
+                for finding in skill["findings"]:
+                    print(f"    {ascii(redact_diagnostics(finding, credentials))}")
+    return 1 if quarantined or errors else 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Main CLI entry point for the TripWire gateway.
 
     Exit codes:
       0: Succeeded (check mode or clean shutdown).
+      1: Skills audit failed.
       2: Usage or configuration error.
       3: Downstream process failed to start.
     """
@@ -975,6 +1028,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         except SystemExit as exc:
             return exc.code if isinstance(exc.code, int) else 2
         return run_trifecta_audit_cli(audit_args.manifest, output_json=audit_args.output_json)
+
+    if argv_items and argv_items[0] == "audit-skills":
+        return _run_audit_skills(argv_items[1:])
 
     if argv_items and argv_items[0] == "verify-audit":
         return _run_verify_audit(argv_items[1:])

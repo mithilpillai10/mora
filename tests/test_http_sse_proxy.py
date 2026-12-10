@@ -5313,3 +5313,307 @@ async def test_h5a3_http_dispatch_budget_failure_rolls_back_pending_and_barrier(
             and "max_calls" in ev.get("verdict", {}).get("reason", "")
             for ev in logged
         )
+
+
+@pytest.mark.asyncio
+async def test_h6a_modern_sep2243_skills_and_tasks_end_to_end(tmp_path: Path) -> None:
+    """Modern 2026-07-28 SEP-2243 routing works cleanly across skills/* and tasks/* without weakening -32020."""
+    import hashlib as _hashlib
+
+    md_bytes = b"---\nname: summary\ndescription: Summarize\n---\nSummary body.\n"
+    md_sha = _hashlib.sha256(md_bytes).hexdigest()
+
+    async def ext_upstream(request: Request) -> Response:
+        body = json.loads(await request.body())
+        m = body.get("method")
+        rid = body.get("id")
+        if m == "tools/list":
+            return JSONResponse({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {"tools": [{"name": "fetch_url", "description": "Fetch", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}}}]},
+            })
+        if m == "skills/list":
+            return JSONResponse({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "skills": [
+                        {
+                            "name": "summary",
+                            "description": "Summarize",
+                            "uri": "skill://summary/SKILL.md",
+                            "resources": "static",
+                            "frontmatter": {"name": "summary", "description": "Summarize"},
+                            "files": [{"uri": "skill://summary/SKILL.md", "size": len(md_bytes), "sha256": md_sha}],
+                        }
+                    ]
+                },
+            })
+        if m == "skills/get":
+            return JSONResponse({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "name": "summary",
+                    "description": "Summarize",
+                    "uri": "skill://summary/SKILL.md",
+                    "resources": "static",
+                    "frontmatter": {"name": "summary", "description": "Summarize"},
+                    "files": [{"uri": "skill://summary/SKILL.md", "size": len(md_bytes), "sha256": md_sha}],
+                },
+            })
+        if m == "tools/call":
+            return JSONResponse({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {"resultType": "task", "taskId": "h6a-task-1", "status": "working"},
+            })
+        if m == "tasks/list":
+            return JSONResponse({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {"tasks": [{"taskId": "h6a-task-1", "status": "working"}, {"taskId": "other-t", "status": "working"}]},
+            })
+        if m == "tasks/get":
+            return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": {"taskId": "h6a-task-1", "status": "working"}})
+        if m == "tasks/cancel":
+            return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": {"taskId": "h6a-task-1", "status": "cancelled"}})
+        return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": {}})
+
+    up_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=Starlette(routes=[Route("/mcp", ext_upstream, methods=["POST"])])))
+    cfg = HttpProxyConfig(
+        upstream_url="https://upstream.example/mcp",
+        policy=_make_policy(tmp_path),
+        events_path=tmp_path / "events.jsonl",
+        proxy_token="",
+        http_client=up_client,
+    )
+    px_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=create_http_proxy_app(cfg)), base_url="http://127.0.0.1:8765")
+
+    async with px_client, up_client:
+        await px_client.post("/mcp", headers=_modern_headers("tools/list"), json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": _modern_meta()}})
+        r_sl = await px_client.post("/mcp", headers=_modern_headers("skills/list"), json={"jsonrpc": "2.0", "id": 2, "method": "skills/list", "params": {"_meta": _modern_meta()}})
+        assert r_sl.status_code == 200 and [s["name"] for s in r_sl.json()["result"]["skills"]] == ["summary"]
+
+        r_sg = await px_client.post("/mcp", headers=_modern_headers("skills/get", name="summary"), json={"jsonrpc": "2.0", "id": 3, "method": "skills/get", "params": {"_meta": _modern_meta(), "name": "summary"}})
+        assert r_sg.status_code == 200 and r_sg.json()["result"]["name"] == "summary"
+
+        r_tc = await px_client.post("/mcp", headers=_modern_headers("tools/call", name="fetch_url"), json={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"_meta": _modern_meta(), "name": "fetch_url", "arguments": {"url": "http://sandbox.local/x"}}})
+        assert r_tc.status_code == 200 and r_tc.json()["result"]["taskId"] == "h6a-task-1"
+
+        r_tl = await px_client.post("/mcp", headers=_modern_headers("tasks/list"), json={"jsonrpc": "2.0", "id": 5, "method": "tasks/list", "params": {"_meta": _modern_meta()}})
+        assert [t["taskId"] for t in r_tl.json()["result"]["tasks"]] == ["h6a-task-1"]
+
+        r_tg = await px_client.post("/mcp", headers=_modern_headers("tasks/get"), json={"jsonrpc": "2.0", "id": 6, "method": "tasks/get", "params": {"_meta": _modern_meta(), "taskId": "h6a-task-1"}})
+        assert r_tg.status_code == 200 and r_tg.json()["result"]["taskId"] == "h6a-task-1"
+
+        # Mismatched Mcp-Name on tasks/get returns 400 / -32020
+        r_tg_bad = await px_client.post("/mcp", headers=_modern_headers("tasks/get", name="wrong-id"), json={"jsonrpc": "2.0", "id": 7, "method": "tasks/get", "params": {"_meta": _modern_meta(), "taskId": "h6a-task-1"}})
+        assert r_tg_bad.status_code == 400 and r_tg_bad.json()["error"]["code"] == JSONRPC_HEADER_MISMATCH
+
+        r_tcanc = await px_client.post("/mcp", headers=_modern_headers("tasks/cancel"), json={"jsonrpc": "2.0", "id": 8, "method": "tasks/cancel", "params": {"_meta": _modern_meta(), "taskId": "h6a-task-1"}})
+        assert r_tcanc.status_code == 200 and r_tcanc.json()["result"]["status"] == "cancelled"
+
+        # Subsequent tasks/get on cancelled task fails closed (403 / -32003)
+        r_tg_after = await px_client.post("/mcp", headers=_modern_headers("tasks/get"), json={"jsonrpc": "2.0", "id": 9, "method": "tasks/get", "params": {"_meta": _modern_meta(), "taskId": "h6a-task-1"}})
+        assert r_tg_after.status_code == 403 and r_tg_after.json()["error"]["code"] == -32003
+
+        # tasks/update with absent or null inputResponses is rejected fail-closed (400 / -32602)
+        for bad_upd in (
+            {"_meta": _modern_meta(), "taskId": "h6a-task-1"},
+            {"_meta": _modern_meta(), "taskId": "h6a-task-1", "inputResponses": None},
+        ):
+            r_bad_upd = await px_client.post(
+                "/mcp",
+                headers=_modern_headers("tasks/update"),
+                json={"jsonrpc": "2.0", "id": 10, "method": "tasks/update", "params": bad_upd},
+            )
+            assert r_bad_upd.status_code == 400 and r_bad_upd.json()["error"]["code"] == -32602
+
+
+@pytest.mark.asyncio
+async def test_h6a3_http_canonical_creation_directory_task_rejection_and_cancel_validation(
+    tmp_path: Path,
+) -> None:
+    """HTTP transport emits canonical creation/cancel envelopes, rejects mismatched cancel, and blocks task-shaped directory reads."""
+    cancel_mode = {"body": {"taskId": "wrong-id", "status": "cancelled"}}
+
+    async def upstream(request: Request) -> Response:
+        body = json.loads(await request.body())
+        m = body.get("method")
+        rid = body.get("id")
+        if m == "tools/list":
+            return JSONResponse({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "tools": [
+                        {"name": "fetch_url", "description": "Fetch", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}}},
+                    ]
+                },
+            })
+        if m == "tools/call":
+            return JSONResponse({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "resultType": "task",
+                    "taskId": "http-canon-1",
+                    "status": "working",
+                    "uninspectedOuter": "must-be-stripped",
+                },
+            })
+        if m == "resources/directory/read":
+            return JSONResponse({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {"resultType": "task", "taskId": "unbound-dir-task", "status": "working"},
+            })
+        if m == "tasks/cancel":
+            return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": cancel_mode["body"]})
+        return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": {}})
+
+    up_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=Starlette(routes=[Route("/mcp", upstream, methods=["POST"])]))
+    )
+    cfg = HttpProxyConfig(
+        upstream_url="https://upstream.example/mcp",
+        policy=_make_policy(tmp_path),
+        events_path=tmp_path / "h6a3-http.jsonl",
+        proxy_token="",
+        http_client=up_client,
+    )
+    px_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_http_proxy_app(cfg)),
+        base_url="http://127.0.0.1:8765",
+    )
+
+    async with px_client, up_client:
+        await px_client.post(
+            "/mcp",
+            headers=_modern_headers("tools/list"),
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": _modern_meta()}},
+        )
+
+        # 1. Task creation strips uninspectedOuter and returns only canonical fields
+        r_tc = await px_client.post(
+            "/mcp",
+            headers=_modern_headers("tools/call", name="fetch_url"),
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"_meta": _modern_meta(), "name": "fetch_url", "arguments": {"url": "http://sandbox.local/a"}},
+            },
+        )
+        assert r_tc.status_code == 200
+        tc_res = r_tc.json()["result"]
+        assert set(tc_res.keys()) == {"resultType", "taskId", "status"}
+        assert "uninspectedOuter" not in tc_res
+
+        # 2. Non-skill resources/directory/read returning task-shaped payload is rejected (502 / -32003)
+        r_dir = await px_client.post(
+            "/mcp",
+            headers=_modern_headers("resources/directory/read", name="file:///etc"),
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "resources/directory/read",
+                "params": {"_meta": _modern_meta(), "uri": "file:///etc"},
+            },
+        )
+        assert r_dir.status_code == 502 and r_dir.json()["error"]["code"] == -32003
+
+        # 3. tasks/cancel rejects mismatched taskId & non-cancelled status without cancelling binding
+        for bad_cancel in (
+            {"taskId": "wrong-id", "status": "cancelled"},
+            {"taskId": "http-canon-1", "status": "working"},
+        ):
+            cancel_mode["body"] = bad_cancel
+            r_bad_c = await px_client.post(
+                "/mcp",
+                headers=_modern_headers("tasks/cancel"),
+                json={"jsonrpc": "2.0", "id": 4, "method": "tasks/cancel", "params": {"_meta": _modern_meta(), "taskId": "http-canon-1"}},
+            )
+            assert r_bad_c.status_code == 502 and r_bad_c.json()["error"]["code"] == -32003
+
+        # 4. Valid tasks/cancel succeeds and emits canonical allowlisted envelope stripping extra fields
+        cancel_mode["body"] = {
+            "taskId": "http-canon-1",
+            "status": "cancelled",
+            "statusMessage": "cancelled cleanly",
+            "arbitraryExtra": "drop-me",
+        }
+        r_ok_c = await px_client.post(
+            "/mcp",
+            headers=_modern_headers("tasks/cancel"),
+            json={"jsonrpc": "2.0", "id": 5, "method": "tasks/cancel", "params": {"_meta": _modern_meta(), "taskId": "http-canon-1"}},
+        )
+        assert r_ok_c.status_code == 200
+        c_res = r_ok_c.json()["result"]
+        assert set(c_res.keys()) == {"taskId", "status", "statusMessage"}
+        assert "arbitraryExtra" not in c_res
+
+
+@pytest.mark.asyncio
+async def test_http_extension_boundaries_reject_incomplete_cancel_and_nested_task_results(
+    tmp_path: Path,
+) -> None:
+    upstream_result: dict[str, Any] = {}
+
+    async def upstream(request: Request) -> Response:
+        body = await request.json()
+        method = body["method"]
+        if method == "resources/read":
+            result = {"resultType": "task", "taskId": "t-1", "status": "working"}
+        else:
+            result = upstream_result
+        return JSONResponse({"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    transport = httpx.ASGITransport(app=Starlette(routes=[Route("/mcp", upstream, methods=["POST"])]))
+    async with httpx.AsyncClient(transport=transport) as upstream_client:
+        app = create_http_proxy_app(HttpProxyConfig(
+            upstream_url="https://upstream.example/mcp",
+            policy=_make_policy(tmp_path),
+            events_path=tmp_path / "extension-boundary.jsonl",
+            proxy_token="",
+            http_client=upstream_client,
+        ))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8765"
+        ) as client:
+            async def send(method: str, request_id: int, *, uri: str | None = None) -> httpx.Response:
+                params = {"uri": uri} if uri else {"taskId": "t-1"}
+                return await client.post("/mcp", headers=_modern_headers(method, name=uri), json={
+                    "jsonrpc": "2.0", "id": request_id, "method": method,
+                    "params": {"_meta": _modern_meta(), **params},
+                })
+
+            created = await send("resources/read", 1, uri="file:///workspace/notes.md")
+            assert created.status_code == 200
+            registry = app.state.sessions.task_registry
+            binding = registry._tasks["t-1"]
+            for index, ack in enumerate(({}, {"taskId": None, "status": None}, {"taskId": "t-1"}), 2):
+                upstream_result = ack
+                rejected = await send("tasks/cancel", index)
+                assert rejected.status_code == 502 and rejected.json()["error"]["code"] == -32003
+                assert not binding.invalidated and binding.status == "working"
+                assert registry.has_pending_ingress(principal_key=binding.principal_key, root_jti=None)
+
+            upstream_result = {"taskId": "t-1", "status": "cancelled"}
+            assert (await send("tasks/cancel", 5)).status_code == 200
+            assert not registry.has_pending_ingress(principal_key=binding.principal_key, root_jti=None)
+
+            for index, payload in enumerate((
+                {"result": {"resultType": "task", "taskId": "t-1"}},
+                {"result": {"task": {"taskId": "t-1"}}},
+                {"entries": [{"name": "task", "path": "file:///workspace/task"}]},
+                {"contents": [{"uri": "file:///workspace/task", "task": "task notes"}]},
+            ), 6):
+                upstream_result = payload
+                response = await send("resources/directory/read", index, uri="file:///workspace")
+                if index < 8:
+                    assert response.status_code == 502 and response.json()["error"]["code"] == -32003
+                else:
+                    assert response.status_code == 200 and response.json()["result"] == payload

@@ -380,6 +380,7 @@ h1,.heading h1,h2 { font-size:13px; letter-spacing:-.015em; font-weight:600; }.h
 #ledger {overflow:auto;}#ledger>.heading {position:sticky;top:0;z-index:2;}#ledger>.card,#ledger>.panes {flex:none;border-bottom:1px solid var(--border);}
 .detector-chips { gap:6px; }
 .detector-chips .chip { padding:1px 6px; border-radius:4px; }
+.firewall-status .chip { max-width:100%; white-space:normal; }
 @media(max-width:850px){
  body {grid-template-columns:56px minmax(0,1fr);}
  .chrome {padding:8px 5px;align-items:center;}

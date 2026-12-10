@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 import re
 import tomllib
@@ -28,7 +29,32 @@ _ALLOWED_TOP_LEVEL_SECTIONS = {
     "limits",
     "decoys",
     "delegation",
+    "skills",
+    "tasks",
 }
+
+
+@dataclass
+class SkillsPolicy:
+    """Validated [skills] policy configuration for io.modelcontextprotocol/skills (SEP-2640)."""
+
+    enabled: bool = True
+    allow_dynamic: bool = False
+    max_skill_bytes: int = 262_144
+    max_manifest_skills: int = 256
+    max_catalog_ttl_s: float = 300.0
+
+
+@dataclass
+class TasksPolicy:
+    """Validated [tasks] policy configuration for io.modelcontextprotocol/tasks (SEP-2663)."""
+
+    enabled: bool = True
+    max_active_tasks: int = 256
+    max_tasks_per_principal: int = 32
+    max_input_required_rounds: int = 5
+    max_task_ttl_s: float = 300.0
+    reject_deprecated_cancelled: bool = True
 
 
 @dataclass
@@ -64,6 +90,8 @@ class Policy:
     policy_dir: Path = field(default_factory=Path.cwd)
     audit_chain: bool = False
     delegation: DelegationPolicy = field(default_factory=DelegationPolicy)
+    skills: SkillsPolicy = field(default_factory=SkillsPolicy)
+    tasks: TasksPolicy = field(default_factory=TasksPolicy)
 
 
 def _get_default_decoys() -> list[dict[str, Any]]:
@@ -79,13 +107,7 @@ def _get_default_decoys() -> list[dict[str, Any]]:
     ]
 
 
-def load_policy(path: str | Path) -> Policy:
-    """Load and validate a gateway TOML policy file.
-
-    Enforces a strict schema, a 256 KiB file size limit, and never discloses
-    sensitive environment or canary token values in error messages.
-    """
-    policy_path = Path(path).resolve()
+def _read_policy_toml(policy_path: Path) -> dict[str, Any]:
     if not policy_path.exists() or not policy_path.is_file():
         raise PolicyError("Policy file not found")
 
@@ -120,7 +142,13 @@ def load_policy(path: str | Path) -> Policy:
     for key in data:
         if key not in _ALLOWED_TOP_LEVEL_SECTIONS:
             raise PolicyError(f"Unknown top-level key or section: '{key}'")
+    return data
 
+
+def load_policy(path: str | Path) -> Policy:
+    """Load and validate a gateway TOML policy file up to 256 KiB."""
+    policy_path = Path(path).resolve()
+    data = _read_policy_toml(policy_path)
     policy_dir = policy_path.parent
 
     # 1. Gateway section
@@ -387,6 +415,54 @@ def load_policy(path: str | Path) -> Policy:
             if not delegation.audience:
                 raise PolicyError("delegation.audience is required when delegation.enabled is true")
 
+    skills = _parse_skills_policy(data)
+
+    # 11. Tasks section (optional)
+    tasks = TasksPolicy()
+    if "tasks" in data:
+        tk_sec = data["tasks"]
+        if not isinstance(tk_sec, dict):
+            raise PolicyError("[tasks] section must be a table")
+        allowed_task_keys = {
+            "enabled",
+            "max_active_tasks",
+            "max_tasks_per_principal",
+            "max_input_required_rounds",
+            "max_task_ttl_s",
+            "reject_deprecated_cancelled",
+        }
+        for k in tk_sec:
+            if k not in allowed_task_keys:
+                raise PolicyError(f"Unknown key in [tasks]: '{k}'")
+        if "enabled" in tk_sec:
+            if type(tk_sec["enabled"]) is not bool:
+                raise PolicyError("tasks.enabled must be a boolean")
+            tasks.enabled = tk_sec["enabled"]
+        if "reject_deprecated_cancelled" in tk_sec:
+            if type(tk_sec["reject_deprecated_cancelled"]) is not bool:
+                raise PolicyError("tasks.reject_deprecated_cancelled must be a boolean")
+            tasks.reject_deprecated_cancelled = tk_sec["reject_deprecated_cancelled"]
+        if "max_active_tasks" in tk_sec:
+            val = tk_sec["max_active_tasks"]
+            if type(val) is not int or val < 1 or val > 10_000:
+                raise PolicyError("tasks.max_active_tasks must be an integer between 1 and 10000")
+            tasks.max_active_tasks = val
+        if "max_tasks_per_principal" in tk_sec:
+            val = tk_sec["max_tasks_per_principal"]
+            if type(val) is not int or val < 1 or val > 10_000:
+                raise PolicyError("tasks.max_tasks_per_principal must be an integer between 1 and 10000")
+            tasks.max_tasks_per_principal = val
+        if "max_input_required_rounds" in tk_sec:
+            val = tk_sec["max_input_required_rounds"]
+            if type(val) is not int or val < 1 or val > 100:
+                raise PolicyError("tasks.max_input_required_rounds must be an integer between 1 and 100")
+            tasks.max_input_required_rounds = val
+        if "max_task_ttl_s" in tk_sec:
+            val = tk_sec["max_task_ttl_s"]
+            if type(val) not in (int, float) or not math.isfinite(float(val)) or float(val) <= 0.0 or float(val) > 86400.0:
+                raise PolicyError("tasks.max_task_ttl_s must be a finite number in (0, 86400]")
+            tasks.max_task_ttl_s = float(val)
+
     return Policy(
         mode=mode,
         ml_scope=ml_scope,
@@ -404,4 +480,53 @@ def load_policy(path: str | Path) -> Policy:
         policy_dir=policy_dir,
         audit_chain=audit_chain,
         delegation=delegation,
+        skills=skills,
+        tasks=tasks,
     )
+
+
+def _parse_skills_policy(data: dict[str, Any]) -> SkillsPolicy:
+    skills = SkillsPolicy()
+    if "skills" in data:
+        sk_sec = data["skills"]
+        if not isinstance(sk_sec, dict):
+            raise PolicyError("[skills] section must be a table")
+        allowed_skill_keys = {
+            "enabled",
+            "allow_dynamic",
+            "max_skill_bytes",
+            "max_manifest_skills",
+            "max_catalog_ttl_s",
+        }
+        for k in sk_sec:
+            if k not in allowed_skill_keys:
+                raise PolicyError(f"Unknown key in [skills]: '{k}'")
+        if "enabled" in sk_sec:
+            if type(sk_sec["enabled"]) is not bool:
+                raise PolicyError("skills.enabled must be a boolean")
+            skills.enabled = sk_sec["enabled"]
+        if "allow_dynamic" in sk_sec:
+            if type(sk_sec["allow_dynamic"]) is not bool:
+                raise PolicyError("skills.allow_dynamic must be a boolean")
+            skills.allow_dynamic = sk_sec["allow_dynamic"]
+        if "max_skill_bytes" in sk_sec:
+            val = sk_sec["max_skill_bytes"]
+            if type(val) is not int or val < 1 or val > 16 * 1024 * 1024:
+                raise PolicyError("skills.max_skill_bytes must be an integer between 1 and 16777216")
+            skills.max_skill_bytes = val
+        if "max_manifest_skills" in sk_sec:
+            val = sk_sec["max_manifest_skills"]
+            if type(val) is not int or val < 1 or val > 4096:
+                raise PolicyError("skills.max_manifest_skills must be an integer between 1 and 4096")
+            skills.max_manifest_skills = val
+        if "max_catalog_ttl_s" in sk_sec:
+            val = sk_sec["max_catalog_ttl_s"]
+            if type(val) not in (int, float) or not 0 < val <= 3600:
+                raise PolicyError("skills.max_catalog_ttl_s must be a finite number in (0, 3600]")
+            skills.max_catalog_ttl_s = float(val)
+    return skills
+
+
+def load_skills_policy(path: str | Path) -> SkillsPolicy:
+    """Load the skills section for an offline audit, with no downstream required."""
+    return _parse_skills_policy(_read_policy_toml(Path(path).resolve()))

@@ -168,6 +168,20 @@ export interface PolicyResponse {
     canary_decode_depth: number | null;
     decode_candidates_per_string: number | null;
   };
+  skills?: {
+    enabled: boolean;
+    allow_dynamic: boolean;
+    max_skill_bytes: number;
+    max_manifest_skills: number;
+  };
+  tasks?: {
+    enabled: boolean;
+    max_active_tasks: number;
+    max_tasks_per_principal: number;
+    max_input_required_rounds: number;
+    max_task_ttl_s: number;
+    reject_deprecated_cancelled: boolean;
+  };
 }
 
 export interface PolicyModeResponse {

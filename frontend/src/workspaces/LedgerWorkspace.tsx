@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch } from "../api/client";
-import { Chip, Facts } from "../components/Primitives";
+import { Chip, Facts, type FactEntry } from "../components/Primitives";
 import type {
   LedgerResponse,
   PolicyResponse,
@@ -187,6 +187,42 @@ export function LedgerWorkspace({
     if (!data) return null;
 
     const list = (items: string[]) => items.join(", ") || "None";
+    const { skills, tasks } = data;
+    const firewallRows: FactEntry[] = [];
+
+    if (skills) {
+      const bytes = skills.max_skill_bytes;
+      const size = bytes % 1024 === 0 ? `${bytes / 1024} KiB` : `${bytes} B`;
+      firewallRows.push([
+        "Skills Firewall (SEP-2640)",
+        <div className="chips detector-chips firewall-status">
+          <Chip tone={skills.enabled ? "good" : ""}>{skills.enabled ? "Enabled" : "Disabled"}</Chip>
+          {skills.enabled && (
+            <>
+              <Chip>{skills.allow_dynamic ? "Dynamic allowed" : "Dynamic blocked"}</Chip>
+              <Chip>{`Max ${size} per file`}</Chip>
+              <Chip>{`Max ${skills.max_manifest_skills} skills`}</Chip>
+            </>
+          )}
+        </div>,
+      ]);
+    }
+    if (tasks) {
+      firewallRows.push([
+        "Tasks Firewall (SEP-2663)",
+        <div className="chips detector-chips firewall-status">
+          <Chip tone={tasks.enabled ? "good" : ""}>{tasks.enabled ? "Enabled" : "Disabled"}</Chip>
+          {tasks.enabled && (
+            <>
+              <Chip>{`Max ${tasks.max_input_required_rounds} MRTR rounds`}</Chip>
+              <Chip>{tasks.reject_deprecated_cancelled ? "Legacy cancel guard on" : "Legacy cancel guard off"}</Chip>
+              <Chip>{`Max ${tasks.max_active_tasks} active · ${tasks.max_tasks_per_principal} per principal`}</Chip>
+              <Chip>{`TTL up to ${tasks.max_task_ttl_s} s`}</Chip>
+            </>
+          )}
+        </div>,
+      ]);
+    }
 
     return (
       <div className="split">
@@ -207,6 +243,7 @@ export function LedgerWorkspace({
                 ))}
               </div>,
             ],
+            ...firewallRows,
           ]}
         />
         <Facts

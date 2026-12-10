@@ -602,14 +602,29 @@ export function InterceptorWorkspace({
     const frame = inspectedFrame;
     const chain = detail.audit_chain_status || "unchecked";
     const reason = reasonOf(detail) || reasonOf(frame);
-    const [stage, detector] = classifyFrameStage(frame);
+    const action = actionOf(detail) || actionOf(frame);
+    const [stage, detector] = classifyFrameStage({
+      ...detail,
+      tool: detail.tool || frame.tool,
+      detector: detail.detector || frame.verdict?.detector || frame.detector,
+      reason,
+      action,
+    });
     const evidence = detail.evidence || {};
     const args = frame.args || evidence.args || {};
-    const action = actionOf(frame) || actionOf(detail);
 
     let title = detail.title || frame.tool || "Unknown tool";
     let fields: FactEntry[] = [];
-    if (stage === "0B") {
+    if (detector === "SEP-2663") {
+      title = `Tasks Firewall · ${detail.tool || frame.tool || "Task decision"}`;
+      fields = [["Task boundary", reason]];
+    } else if (
+      detector === "MCP03" &&
+      (/^(?:skills\/|skill:)/.test(detail.tool || frame.tool || "") || /\bskills?\b/i.test(reason))
+    ) {
+      title = `Skills Firewall · ${detail.tool || frame.tool || "Skill decision"}`;
+      fields = [[stage === "0B" ? "Skill boundary" : "Skill integrity", reason]];
+    } else if (stage === "0B") {
       title = `Boundary policy ${action || ""} on ${frame.tool || ""}`.trim();
       fields = [["Boundary rule", reason]];
     } else if (stage === "0A") {
@@ -1003,7 +1018,11 @@ export function InterceptorWorkspace({
                           >
                             <span title={timeStr}>{timeStr}</span>
                             <span title={toolStr}>{toolStr}</span>
-                            <span title={stageLabel}>{stageLabel}</span>
+                            {name === "MCP03" || name === "SEP-2663" ? (
+                              <Chip title={stageLabel}>{stageLabel}</Chip>
+                            ) : (
+                              <span title={stageLabel}>{stageLabel}</span>
+                            )}
                             <span className="waterfall">
                               {hasLatency ? (
                                 <i style={{ width: `${barWidth}px` }} />
