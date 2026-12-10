@@ -60,9 +60,12 @@ from tripwire.engine import (
     SessionEngine,
     SharedCatalogState,
     StaleCatalogError,
+    TaskSecurityError,
     policy_from_config,
 )
 from tripwire.policy import Policy
+from tripwire.skills_integrity import SharedSkillCatalogState, SkillIntegrityError
+from tripwire.tasks_guard import TaskBinding, TaskRegistry
 from tripwire.tool_integrity import x_mcp_header_map
 from tripwire.tool_profiles import ToolPolicyProfile
 
@@ -109,7 +112,15 @@ _NAME_BEARING_METHODS: dict[str, str] = {
     "resources/read": "uri",
     "prompts/get": "name",
 }
+_OPTIONAL_NAME_BEARING_METHODS: dict[str, str] = {
+    "skills/get": "name",
+    "resources/directory/read": "uri",
+    "tasks/get": "taskId",
+    "tasks/update": "taskId",
+    "tasks/cancel": "taskId",
+}
 _MRTR_SUPPORTED_METHODS = frozenset({"tools/call", "prompts/get", "resources/read"})
+_INPUT_RESPONSES_METHODS = _MRTR_SUPPORTED_METHODS | frozenset({"tasks/update"})
 
 
 class HttpProxyConfigError(ValueError):
@@ -122,6 +133,14 @@ class SessionCapacityError(RuntimeError):
 
 class SSEInspectionError(RuntimeError):
     """Raised when an upstream SSE frame violates size, framing, or correlation limits."""
+
+
+class SSEPolicyBlockError(SSEInspectionError):
+    """Raised when upstream inspection blocks an extension response under security policy."""
+
+    def __init__(self, reason: str, *, req_id: Any = None) -> None:
+        super().__init__(reason)
+        self.req_id = req_id
 
 
 class _NoOpCookies(httpx.Cookies):
@@ -458,6 +477,15 @@ class PendingRequest:
     delegation: VerifiedDelegation | None = None
     extra_credentials: frozenset[str] = frozenset()
     ingress_lease: _IngressBarrierLease | None = None
+    req_id: str | int | None = None
+    task_binding: TaskBinding | None = None
+    task_binding_seq: int | None = None
+    skill_pinned: Any = None
+    skill_file_entry: Any = None
+    skill_catalog_ref: Any = None
+    skill_generation: int | None = None
+    target_name: str | None = None
+    principal_key: str | None = None
 
 
 @dataclass
@@ -488,11 +516,23 @@ class SessionState:
     pinned_jtis: tuple[str, ...] = ()
     pinned_exp: int = 0
     bound_jtis: set[str] = field(default_factory=set)
+    principal_key: str = ""
     revoked: bool = False
     closed: bool = False
 
     def __post_init__(self) -> None:
         self.drained_event.set()
+
+    def effective_task_identity(
+        self, delegation: VerifiedDelegation | None = None
+    ) -> tuple[str, str | None, str | None]:
+        """Return ``(principal_key, sub, root_jti)`` for task ownership enforcement."""
+        pk = self.principal_key or self.proxy_session_id
+        if delegation is not None:
+            return pk, delegation.sub, delegation.root_jti
+        if not self.is_modern and self.pinned_is_delegated:
+            return pk, self.pinned_sub, self.pinned_root_jti
+        return pk, None, None
 
     def bind_delegation(self, delegation: VerifiedDelegation) -> None:
         if self.is_modern:
@@ -576,12 +616,25 @@ class SessionState:
                 delegation=entry.delegation,
                 extra_credentials=entry.extra_credentials,
                 ingress_lease=lease,
+                req_id=entry.req_id,
+                task_binding=entry.task_binding,
+                task_binding_seq=entry.task_binding_seq,
+                skill_pinned=entry.skill_pinned,
+                skill_file_entry=entry.skill_file_entry,
+                skill_catalog_ref=entry.skill_catalog_ref,
+                skill_generation=entry.skill_generation,
+                target_name=entry.target_name,
+                principal_key=entry.principal_key,
             )
             return True
 
     def has_pending(self, key: tuple[str, str | int]) -> bool:
         with self.pending_lock:
             return key in self.pending_requests
+
+    def get_pending(self, key: tuple[str, str | int]) -> PendingRequest | None:
+        with self.pending_lock:
+            return self.pending_requests.get(key)
 
     def pop_pending(self, key: tuple[str, str | int]) -> PendingRequest | None:
         with self.pending_lock:
@@ -722,6 +775,13 @@ class SessionManager:
         self._principals: dict[str, SessionState] = {}
         self._active_streams: int = 0
         self.modern_catalog = SharedCatalogState()
+        self.modern_skill_catalog = SharedSkillCatalogState()
+        tasks_pol = getattr(cfg.policy, "tasks", None)
+        self.task_registry = TaskRegistry(
+            max_active_tasks=getattr(tasks_pol, "max_active_tasks", 256),
+            max_tasks_per_principal=getattr(tasks_pol, "max_tasks_per_principal", 32),
+            max_task_ttl_s=getattr(tasks_pol, "max_task_ttl_s", 300.0),
+        )
         self.taint_ledger = RootChainTaintLedger()
         self.delegation_budget = DelegationBudgetTracker()
         self.taint_barrier = RootIngressBarrier()
@@ -734,14 +794,16 @@ class SessionManager:
             self.revocation_store.register_callback(self.on_jti_revoked)
 
     def on_jti_revoked(self, revoked_jti: str) -> None:
-        """Immediately terminate active sessions/streams bound to a revoked jti."""
+        """Immediately terminate active sessions/streams and tasks bound to a revoked jti."""
+        self.task_registry.invalidate_by_jti(revoked_jti)
         with self._lock:
             all_states = list(self._sessions.values()) + list(self._principals.values())
         for state in all_states:
             state.cancel_scopes_for_jti(revoked_jti)
 
     def cancel_all_delegated_scopes(self) -> None:
-        """Fail closed by cancelling all active delegated streams/requests."""
+        """Fail closed by cancelling all active delegated streams/requests and tasks."""
+        self.task_registry.invalidate_all_delegated()
         with self._lock:
             all_states = list(self._sessions.values()) + list(self._principals.values())
         for state in all_states:
@@ -879,8 +941,16 @@ class SessionManager:
                 events_path=self._cfg.events_path,
                 taint_ledger=self.taint_ledger,
                 delegation_budget=self.delegation_budget,
+                task_registry=self.task_registry,
+                principal_key=proxy_sid,
+                revocation_store=self.revocation_store,
             )
-            state = SessionState(proxy_session_id=proxy_sid, engine=engine, is_modern=False)
+            state = SessionState(
+                proxy_session_id=proxy_sid,
+                engine=engine,
+                is_modern=False,
+                principal_key=proxy_sid,
+            )
             self._sessions[proxy_sid] = state
             return state
 
@@ -911,8 +981,17 @@ class SessionManager:
                 catalog=self.modern_catalog,
                 taint_ledger=self.taint_ledger,
                 delegation_budget=self.delegation_budget,
+                skill_catalog=self.modern_skill_catalog,
+                task_registry=self.task_registry,
+                principal_key=principal_key,
+                revocation_store=self.revocation_store,
             )
-            state = SessionState(proxy_session_id=principal_sid, engine=engine, is_modern=True)
+            state = SessionState(
+                proxy_session_id=principal_sid,
+                engine=engine,
+                is_modern=True,
+                principal_key=principal_key,
+            )
             self._principals[principal_key] = state
             return state, True
 
@@ -958,6 +1037,13 @@ class SessionManager:
             self.modern_catalog.on_tools_list_changed()
             for state in list(self._principals.values()):
                 state.engine.on_tools_list_changed()
+
+    def invalidate_all_modern_skill_catalogs(self) -> None:
+        """Invalidate both the shared Modern skill catalog and every principal's private skill catalog."""
+        with self._lock:
+            self.modern_skill_catalog.on_skills_list_changed()
+            for state in list(self._principals.values()):
+                state.engine.on_skills_list_changed()
 
     def get_session(self, session_id: str) -> SessionState | None:
         if not _is_valid_session_id(session_id):
@@ -1016,13 +1102,36 @@ def _validate_caching_metadata(result: Mapping[str, Any]) -> tuple[int | None, s
     return ttl_ms, cache_scope
 
 
+def _extract_stream_credentials(
+    request: Request,
+    base_credentials: Collection[str] = (),
+) -> frozenset[str]:
+    """Collect authorization, delegation chain, and PoP header values bound to an SSE/GET stream."""
+    secrets_out: set[str] = {s for s in base_credentials if isinstance(s, str) and s}
+    for hdr_name in ("authorization", "proxy-authorization", DELEGATION_HEADER, DELEGATION_PROOF_HEADER):
+        for val in request.headers.getlist(hdr_name):
+            if not isinstance(val, str):
+                continue
+            stripped = val.strip()
+            if not stripped:
+                continue
+            secrets_out.add(stripped)
+            if hdr_name in ("authorization", "proxy-authorization") and stripped.lower().startswith("bearer "):
+                tok = stripped[7:].strip()
+                if tok:
+                    secrets_out.add(tok)
+    return frozenset(secrets_out)
+
+
 def _inspect_upstream_jsonrpc_item(
     msg: Any,
     session: SessionState,
     *,
     sessions: SessionManager | None = None,
+    stream_identity: tuple[str, str | None, str | None] | None = None,
+    stream_credentials: frozenset[str] = frozenset(),
 ) -> Any:
-    """Apply Stage 0A / Stage 1B / list_changed / MRTR / typed correlation to an upstream message."""
+    """Apply Stage 0A / Stage 1B / list_changed / MRTR / skills / tasks correlation to an upstream message."""
     if not isinstance(msg, dict):
         raise SSEInspectionError("Upstream JSON-RPC message must be an object")
 
@@ -1042,6 +1151,40 @@ def _inspect_upstream_jsonrpc_item(
                     canonical["params"] = {"_meta": {SUBSCRIPTION_ID_META_KEY: sub_id}}
         return canonical
 
+    if method == "notifications/skills/list_changed":
+        if session.is_modern and sessions is not None:
+            sessions.invalidate_all_modern_skill_catalogs()
+        else:
+            session.engine.on_skills_list_changed(msg)
+        canonical = {"jsonrpc": "2.0", "method": "notifications/skills/list_changed"}
+        params = msg.get("params")
+        if isinstance(params, Mapping):
+            meta = params.get("_meta")
+            if isinstance(meta, Mapping) and SUBSCRIPTION_ID_META_KEY in meta:
+                sub_id = meta[SUBSCRIPTION_ID_META_KEY]
+                if _is_valid_rpc_id(sub_id):
+                    canonical["params"] = {"_meta": {SUBSCRIPTION_ID_META_KEY: sub_id}}
+        return canonical
+
+    if isinstance(method, str) and method.startswith("notifications/tasks/"):
+        pk, sub, root_jti = (
+            stream_identity
+            if stream_identity is not None
+            else session.effective_task_identity(None)
+        )
+        rev_store = sessions.revocation_store if sessions is not None else None
+        try:
+            return session.engine.record_task_notification(
+                msg,
+                principal_key=pk,
+                sub=sub,
+                root_jti=root_jti,
+                revocation_store=rev_store,
+                extra_credentials=stream_credentials,
+            )
+        except (SkillIntegrityError, TaskSecurityError, ValueError) as exc:
+            raise SSEPolicyBlockError(str(exc)) from exc
+
     has_result = "result" in msg
     has_error = "error" in msg
     if has_result or has_error:
@@ -1055,35 +1198,239 @@ def _inspect_upstream_jsonrpc_item(
         try:
             if has_result and not has_error:
                 result = msg["result"]
-                if isinstance(result, dict):
-                    raw_result_type = result.get("resultType")
-                    if raw_result_type is not None and not isinstance(raw_result_type, str):
-                        raise SSEInspectionError("Invalid resultType in upstream result")
-                    result_type = raw_result_type if raw_result_type is not None else "complete"
-                    if result_type == "input_required":
-                        if pending.method not in _MRTR_SUPPORTED_METHODS:
-                            raise SSEInspectionError(
-                                f"Unsupported method {pending.method!r} returned resultType 'input_required'"
-                            )
-                        input_reqs = result.get("inputRequests")
-                        req_state = result.get("requestState")
-                        if input_reqs is None and req_state is None:
-                            raise SSEInspectionError("input_required result must carry inputRequests or requestState")
-                        if input_reqs is not None and not isinstance(input_reqs, dict):
-                            raise SSEInspectionError("Malformed inputRequests in input_required result")
-                        if req_state is not None and not isinstance(req_state, str):
-                            raise SSEInspectionError("Malformed requestState in input_required result")
-                        if (
-                            req_state is not None
-                            and (session.engine.credentials or pending.extra_credentials)
-                            and session.engine.redact_payload(req_state, extra_credentials=pending.extra_credentials) != req_state
-                        ):
-                            raise SSEInspectionError(
-                                "Upstream requestState contains protected credential material"
-                            )
+                rev_store = sessions.revocation_store if sessions is not None else None
+                if pending.method == "tasks/get":
+                    if pending.task_binding is None:
+                        raise SSEInspectionError("Missing task binding for tasks/get response")
+                    try:
+                        inspected_task = session.engine.record_task_get_result(
+                            pending.task_binding,
+                            result,
+                            delegation=pending.delegation,
+                            extra_credentials=pending.extra_credentials,
+                            expected_seq=pending.task_binding_seq,
+                            revocation_store=rev_store,
+                        )
+                    except (SkillIntegrityError, TaskSecurityError, ValueError) as exc:
+                        raise SSEPolicyBlockError(str(exc), req_id=req_id) from exc
+                    msg = {**msg, "result": inspected_task}
+                elif pending.method == "tasks/list":
+                    try:
+                        filtered_tasks = session.engine.filter_tasks_list_result(
+                            result,
+                            delegation=pending.delegation,
+                            principal_key=pending.principal_key,
+                            revocation_store=rev_store,
+                            extra_credentials=pending.extra_credentials,
+                        )
+                    except (TaskSecurityError, ValueError) as exc:
+                        raise SSEInspectionError(str(exc)) from exc
+                    msg = {**msg, "result": filtered_tasks}
+                elif pending.method == "tasks/cancel":
+                    if pending.task_binding is None:
+                        raise SSEInspectionError("Missing task binding for tasks/cancel response")
+                    try:
+                        inspected_cancel = session.engine.record_task_cancel_result(
+                            pending.task_binding,
+                            result,
+                            delegation=pending.delegation,
+                            extra_credentials=pending.extra_credentials,
+                            expected_seq=pending.task_binding_seq,
+                            revocation_store=rev_store,
+                        )
+                    except (TaskSecurityError, ValueError) as exc:
+                        raise SSEPolicyBlockError(str(exc), req_id=req_id) from exc
+                    msg = {**msg, "result": inspected_cancel}
+                elif pending.method == "tasks/update":
+                    if pending.task_binding is None:
+                        raise SSEInspectionError("Missing task binding for tasks/update response")
+                    if isinstance(result, Mapping) and (
+                        "status" in result
+                        or "resultType" in result
+                        or "task" in result
+                        or "inputRequests" in result
+                    ):
                         try:
-                            inspected_mrtr = session.engine.record_input_required_result(
-                                pending.method,
+                            inspected_upd = session.engine.record_task_get_result(
+                                pending.task_binding,
+                                result,
+                                delegation=pending.delegation,
+                                extra_credentials=pending.extra_credentials,
+                                expected_seq=pending.task_binding_seq,
+                                revocation_store=rev_store,
+                            )
+                        except (SkillIntegrityError, TaskSecurityError, ValueError) as exc:
+                            raise SSEPolicyBlockError(str(exc), req_id=req_id) from exc
+                        msg = {**msg, "result": inspected_upd}
+                    elif pending.task_binding_seq is not None and not session.engine.task_registry.has_matching_binding(
+                        pending.task_binding.task_id,
+                        pending.task_binding_seq,
+                        revocation_store=rev_store,
+                    ):
+                        raise SSEPolicyBlockError(
+                            "Stale, cancelled, revoked, or expired task binding for tasks/update",
+                            req_id=req_id,
+                        )
+                else:
+                    if isinstance(result, dict):
+                        raw_result_type = result.get("resultType")
+                        if raw_result_type is not None and not isinstance(raw_result_type, str):
+                            raise SSEInspectionError("Invalid resultType in upstream result")
+                        result_type = raw_result_type if raw_result_type is not None else "complete"
+                        if result_type == "input_required":
+                            if pending.method not in _MRTR_SUPPORTED_METHODS:
+                                raise SSEInspectionError(
+                                    f"Unsupported method {pending.method!r} returned resultType 'input_required'"
+                                )
+                            input_reqs = result.get("inputRequests")
+                            req_state = result.get("requestState")
+                            if input_reqs is None and req_state is None:
+                                raise SSEInspectionError("input_required result must carry inputRequests or requestState")
+                            if input_reqs is not None and not isinstance(input_reqs, dict):
+                                raise SSEInspectionError("Malformed inputRequests in input_required result")
+                            if req_state is not None and not isinstance(req_state, str):
+                                raise SSEInspectionError("Malformed requestState in input_required result")
+                            if (
+                                req_state is not None
+                                and (session.engine.credentials or pending.extra_credentials)
+                                and session.engine.redact_payload(req_state, extra_credentials=pending.extra_credentials) != req_state
+                            ):
+                                raise SSEInspectionError(
+                                    "Upstream requestState contains protected credential material"
+                                )
+                            try:
+                                inspected_mrtr = session.engine.record_input_required_result(
+                                    pending.method,
+                                    pending.call,
+                                    result,
+                                    delegation=pending.delegation,
+                                    extra_credentials=pending.extra_credentials,
+                                )
+                            except ValueError as exc:
+                                raise SSEInspectionError(str(exc)) from exc
+                            msg = {**msg, "result": inspected_mrtr}
+                            return session.engine.redact_payload(msg, extra_credentials=pending.extra_credentials)
+
+                    if pending.method == "resources/directory/read" and session.engine.is_task_shaped_payload(result):
+                        raise SSEPolicyBlockError(
+                            "Unsupported method 'resources/directory/read' returned task-shaped payload",
+                            req_id=req_id,
+                        )
+
+                    is_task_resp = False
+                    if pending.method in ("tools/call", "prompts/get", "resources/read"):
+                        is_task_resp, _task_info = session.engine.extract_task_creation_info(result)
+                    if is_task_resp:
+                        tool_name = (
+                            pending.call.name
+                            if pending.call is not None
+                            else (pending.target_name or pending.method)
+                        )
+                        if pending.call is not None:
+                            tool_args = pending.call.args
+                        elif pending.method in ("resources/read", "resources/directory/read") and pending.target_name:
+                            tool_args = {"uri": pending.target_name}
+                        else:
+                            tool_args = {}
+                        pk = pending.principal_key or session.effective_task_identity(pending.delegation)[0]
+                        try:
+                            _bound_task, canonical_task_env = session.engine.bind_task_result(
+                                method=pending.method,
+                                tool_name=tool_name,
+                                args=tool_args,
+                                request_id=pending.req_id if pending.req_id is not None else req_id,
+                                result=result,
+                                delegation=pending.delegation,
+                                principal_key=pk,
+                                session_id=session.proxy_session_id,
+                                extra_credentials=pending.extra_credentials,
+                                return_envelope=True,
+                            )
+                        except (TaskSecurityError, ValueError) as exc:
+                            raise SSEPolicyBlockError(str(exc), req_id=req_id) from exc
+                        msg = {**msg, "result": canonical_task_env}
+                        return session.engine.redact_payload(msg, extra_credentials=pending.extra_credentials)
+
+                    if pending.method == "tools/list":
+                        if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+                            raise SSEInspectionError("Malformed upstream tools/list result")
+                        next_cursor = result.get("nextCursor")
+                        if next_cursor is not None and not isinstance(next_cursor, str):
+                            raise SSEInspectionError("Invalid nextCursor in upstream tools/list result")
+                        ttl_ms, cache_scope = _validate_caching_metadata(result)
+                        try:
+                            inspected_tools = session.engine.process_tools_list_page(
+                                result["tools"],
+                                cursor=pending.cursor,
+                                next_cursor=next_cursor,
+                                emit_audit=True,
+                                ttl_ms=ttl_ms,
+                                cache_scope=cache_scope,
+                                expected_generations=pending.expected_generations,
+                            )
+                        except ValueError as exc:
+                            raise SSEInspectionError(str(exc)) from exc
+                        updated_result = dict(result)
+                        updated_result["tools"] = inspected_tools
+                        msg = {**msg, "result": updated_result}
+                    elif pending.method == "skills/list":
+                        if not isinstance(result, dict) or not isinstance(result.get("skills"), list):
+                            raise SSEInspectionError("Malformed upstream skills/list result")
+                        next_cursor = result.get("nextCursor")
+                        if next_cursor is not None and not isinstance(next_cursor, str):
+                            raise SSEInspectionError("Invalid nextCursor in upstream skills/list result")
+                        ttl_ms, cache_scope = _validate_caching_metadata(result)
+                        try:
+                            inspected_skills = session.engine.process_skills_list_page(
+                                result["skills"],
+                                cursor=pending.cursor,
+                                next_cursor=next_cursor,
+                                emit_audit=True,
+                                ttl_ms=ttl_ms,
+                                cache_scope=cache_scope,
+                                expected_generations=pending.expected_generations,
+                                extra_credentials=pending.extra_credentials,
+                            )
+                        except SkillIntegrityError as exc:
+                            raise SSEPolicyBlockError(str(exc), req_id=req_id) from exc
+                        except ValueError as exc:
+                            raise SSEInspectionError(str(exc)) from exc
+                        updated_result = dict(result)
+                        updated_result["skills"] = inspected_skills
+                        msg = {**msg, "result": updated_result}
+                    elif pending.method == "skills/get":
+                        try:
+                            inspected_skill = session.engine.process_skills_get_result(
+                                pending.target_name,
+                                result,
+                                delegation=pending.delegation,
+                                extra_credentials=pending.extra_credentials,
+                            )
+                        except SkillIntegrityError as exc:
+                            raise SSEPolicyBlockError(str(exc), req_id=req_id) from exc
+                        msg = {**msg, "result": inspected_skill}
+                    elif pending.method in ("resources/read", "resources/directory/read") and pending.skill_pinned is not None:
+                        assert pending.target_name is not None
+                        try:
+                            inspected_skill_res = session.engine.record_skill_read_result(
+                                pending.target_name,
+                                result,
+                                is_directory=(pending.method == "resources/directory/read"),
+                                pinned_skill=pending.skill_pinned,
+                                pinned_entry=pending.skill_file_entry,
+                                expected_catalog=pending.skill_catalog_ref,
+                                expected_generation=pending.skill_generation,
+                                delegation=pending.delegation,
+                                extra_credentials=pending.extra_credentials,
+                            )
+                        except (SkillIntegrityError, ValueError) as exc:
+                            raise SSEPolicyBlockError(str(exc), req_id=req_id) from exc
+                        msg = {**msg, "result": inspected_skill_res}
+                    elif pending.method == "tools/call":
+                        if pending.call is None:
+                            raise SSEInspectionError("Missing call context for tools/call response")
+                        try:
+                            inspected_result = session.engine.record_tool_result(
                                 pending.call,
                                 result,
                                 delegation=pending.delegation,
@@ -1091,54 +1438,17 @@ def _inspect_upstream_jsonrpc_item(
                             )
                         except ValueError as exc:
                             raise SSEInspectionError(str(exc)) from exc
-                        msg = {**msg, "result": inspected_mrtr}
-                        return session.engine.redact_payload(msg, extra_credentials=pending.extra_credentials)
-
-                if pending.method == "tools/list":
-                    if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
-                        raise SSEInspectionError("Malformed upstream tools/list result")
-                    next_cursor = result.get("nextCursor")
-                    if next_cursor is not None and not isinstance(next_cursor, str):
-                        raise SSEInspectionError("Invalid nextCursor in upstream tools/list result")
-                    ttl_ms, cache_scope = _validate_caching_metadata(result)
-                    try:
-                        inspected_tools = session.engine.process_tools_list_page(
-                            result["tools"],
-                            cursor=pending.cursor,
-                            next_cursor=next_cursor,
-                            emit_audit=True,
-                            ttl_ms=ttl_ms,
-                            cache_scope=cache_scope,
-                            expected_generations=pending.expected_generations,
-                        )
-                    except ValueError as exc:
-                        raise SSEInspectionError(str(exc)) from exc
-                    updated_result = dict(result)
-                    updated_result["tools"] = inspected_tools
-                    msg = {**msg, "result": updated_result}
-                elif pending.method == "tools/call":
-                    if pending.call is None:
-                        raise SSEInspectionError("Missing call context for tools/call response")
-                    try:
-                        inspected_result = session.engine.record_tool_result(
-                            pending.call,
-                            result,
-                            delegation=pending.delegation,
-                            extra_credentials=pending.extra_credentials,
-                        )
-                    except ValueError as exc:
-                        raise SSEInspectionError(str(exc)) from exc
-                    msg = {**msg, "result": inspected_result}
-                elif pending.method == "server/discover":
-                    if not isinstance(result, dict):
-                        raise SSEInspectionError("Malformed upstream server/discover result")
-                    _validate_caching_metadata(result)
-                    supported_vers = result.get("supportedVersions")
-                    if supported_vers is not None and (
-                        not isinstance(supported_vers, list)
-                        or not all(isinstance(v, str) for v in supported_vers)
-                    ):
-                        raise SSEInspectionError("Malformed supportedVersions in upstream server/discover result")
+                        msg = {**msg, "result": inspected_result}
+                    elif pending.method == "server/discover":
+                        if not isinstance(result, dict):
+                            raise SSEInspectionError("Malformed upstream server/discover result")
+                        _validate_caching_metadata(result)
+                        supported_vers = result.get("supportedVersions")
+                        if supported_vers is not None and (
+                            not isinstance(supported_vers, list)
+                            or not all(isinstance(v, str) for v in supported_vers)
+                        ):
+                            raise SSEInspectionError("Malformed supportedVersions in upstream server/discover result")
 
             return session.engine.redact_payload(msg, extra_credentials=pending.extra_credentials)
         finally:
@@ -1153,12 +1463,31 @@ def _inspect_upstream_payload(
     session: SessionState,
     *,
     sessions: SessionManager | None = None,
+    stream_identity: tuple[str, str | None, str | None] | None = None,
+    stream_credentials: frozenset[str] = frozenset(),
 ) -> Any:
     if isinstance(payload, list):
         if not payload:
             raise SSEInspectionError("Upstream returned an empty JSON-RPC batch")
-        return [_inspect_upstream_jsonrpc_item(item, session, sessions=sessions) for item in payload]
-    return _inspect_upstream_jsonrpc_item(payload, session, sessions=sessions)
+        out: list[Any] = []
+        for item in payload:
+            inspected = _inspect_upstream_jsonrpc_item(
+                item,
+                session,
+                sessions=sessions,
+                stream_identity=stream_identity,
+                stream_credentials=stream_credentials,
+            )
+            if inspected is not None:
+                out.append(inspected)
+        return out or None
+    return _inspect_upstream_jsonrpc_item(
+        payload,
+        session,
+        sessions=sessions,
+        stream_identity=stream_identity,
+        stream_credentials=stream_credentials,
+    )
 
 
 @dataclass
@@ -1174,6 +1503,8 @@ def _render_inspected_sse_frame(
     session: SessionState,
     *,
     sessions: SessionManager | None = None,
+    stream_identity: tuple[str, str | None, str | None] | None = None,
+    stream_credentials: frozenset[str] = frozenset(),
 ) -> bytes | None:
     """Inspect a parsed SSE frame's JSON-RPC data and re-serialize safely."""
     if not frame.data_lines:
@@ -1182,7 +1513,15 @@ def _render_inspected_sse_frame(
     if not raw_data.strip():
         return None
     parsed = _strict_json_loads(raw_data.encode("utf-8"))
-    inspected = _inspect_upstream_payload(parsed, session, sessions=sessions)
+    inspected = _inspect_upstream_payload(
+        parsed,
+        session,
+        sessions=sessions,
+        stream_identity=stream_identity,
+        stream_credentials=stream_credentials,
+    )
+    if inspected is None:
+        return None
     serialized = json.dumps(inspected, ensure_ascii=False, allow_nan=False)
 
     parts: list[str] = []
@@ -1375,7 +1714,20 @@ def _validate_jsonrpc_message(item: Any) -> tuple[bool, str]:
         method = item.get("method")
         if not isinstance(method, str) or not method:
             return False, "JSON-RPC method must be a non-empty string"
-        if method in ("tools/list", "tools/call", "server/discover", "subscriptions/listen"):
+        if method in (
+            "tools/list",
+            "tools/call",
+            "server/discover",
+            "subscriptions/listen",
+            "skills/list",
+            "skills/get",
+            "resources/read",
+            "resources/directory/read",
+            "tasks/get",
+            "tasks/update",
+            "tasks/cancel",
+            "tasks/list",
+        ):
             if not has_id or not _is_valid_rpc_id(req_id):
                 return False, f"{method} requires a non-null string or integer JSON-RPC id"
         elif has_id and not _is_valid_rpc_id(req_id):
@@ -1547,15 +1899,22 @@ def _validate_modern_standard_headers(
             )
         validated_headers[MCP_NAME_HEADER] = raw_name
     elif raw_name is not None:
-        ok_name, _ = _decode_sep2243_header_value(raw_name)
-        if not ok_name:
+        ok_name, decoded_name = _decode_sep2243_header_value(raw_name)
+        if not ok_name or decoded_name is None:
             return None, _header_mismatch_response(req_id, "Malformed Mcp-Name header")
+        opt_key = _OPTIONAL_NAME_BEARING_METHODS.get(method) if isinstance(method, str) else None
+        if opt_key is not None:
+            expected_opt = params.get(opt_key) if isinstance(params, Mapping) else None
+            if not isinstance(expected_opt, str) or not expected_opt or decoded_name != expected_opt:
+                return None, _header_mismatch_response(
+                    req_id, f"Mcp-Name header does not match params.{opt_key}"
+                )
         validated_headers[MCP_NAME_HEADER] = raw_name
 
     # Validate MRTR retry payload shapes early (fail closed with 400).
     if isinstance(params, Mapping):
         if "inputResponses" in params and params["inputResponses"] is not None:
-            if method not in _MRTR_SUPPORTED_METHODS:
+            if method not in _INPUT_RESPONSES_METHODS:
                 return None, JSONResponse(
                     _jsonrpc_error_obj(req_id, -32602, f"inputResponses not supported for method {method!r}"),
                     status_code=400,
@@ -1573,7 +1932,7 @@ def _validate_modern_standard_headers(
                         status_code=400,
                     )
         if "requestState" in params and params["requestState"] is not None:
-            if method not in _MRTR_SUPPORTED_METHODS or not isinstance(params["requestState"], str):
+            if method not in _INPUT_RESPONSES_METHODS or not isinstance(params["requestState"], str):
                 return None, JSONResponse(
                     _jsonrpc_error_obj(req_id, -32602, "Invalid params.requestState"),
                     status_code=400,
@@ -1833,6 +2192,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         extra_headers: Mapping[str, str] | None = None,
         extra_credentials: frozenset[str] = frozenset(),
         on_stream_close: Any | None = None,
+        stream_identity: tuple[str, str | None, str | None] | None = None,
     ) -> Response | dict[str, Any] | list[dict[str, Any]] | None:
         """Forward one validated JSON-RPC message upstream and inspect the response."""
         _strip_reserved_delegation_meta(item)
@@ -1847,6 +2207,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         )
         resp_headers = {} if session.is_modern else {MCP_SESSION_ID_HEADER: session.proxy_session_id}
         assert cfg.request_timeout_s is not None
+        stream_creds = _extract_stream_credentials(request, extra_credentials)
 
         def _cleanup_pending() -> None:
             if pending_key is not None:
@@ -1943,7 +2304,13 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                             if not raw_data.strip():
                                 continue
                             parsed_evt = _strict_json_loads(raw_data.encode("utf-8"))
-                            inspected_evt = _inspect_upstream_payload(parsed_evt, session, sessions=sessions)
+                            inspected_evt = _inspect_upstream_payload(
+                                parsed_evt,
+                                session,
+                                sessions=sessions,
+                                stream_identity=stream_identity,
+                                stream_credentials=stream_creds,
+                            )
                             await session.flush_completed_leases()
                             if isinstance(inspected_evt, list):
                                 inspected_events.extend(inspected_evt)
@@ -1974,7 +2341,13 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                             raise TimeoutError("Upstream SSE stream exceeded deadline")
                         with anyio.fail_after(remaining):
                             first_frame = await frame_iter.__anext__()
-                        rendered = _render_inspected_sse_frame(first_frame, session, sessions=sessions)
+                        rendered = _render_inspected_sse_frame(
+                            first_frame,
+                            session,
+                            sessions=sessions,
+                            stream_identity=stream_identity,
+                            stream_credentials=stream_creds,
+                        )
                         await session.flush_completed_leases()
                         if rendered is not None:
                             initial_chunks.append(rendered)
@@ -2066,7 +2439,13 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                                     active_jtis and sessions.are_jtis_revoked(active_jtis)
                                 ):
                                     raise SSEInspectionError("Delegation token revoked mid-stream")
-                                rendered_chunk = _render_inspected_sse_frame(frame, session, sessions=sessions)
+                                rendered_chunk = _render_inspected_sse_frame(
+                                    frame,
+                                    session,
+                                    sessions=sessions,
+                                    stream_identity=stream_identity,
+                                    stream_credentials=stream_creds,
+                                )
                                 await session.flush_completed_leases()
                                 if rendered_chunk is not None:
                                     yield rendered_chunk
@@ -2126,10 +2505,29 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
 
             try:
                 resp_json = _strict_json_loads(bytes(raw_resp))
-                inspected = _inspect_upstream_payload(resp_json, session, sessions=sessions)
+                inspected = _inspect_upstream_payload(
+                    resp_json,
+                    session,
+                    sessions=sessions,
+                    stream_identity=stream_identity,
+                    stream_credentials=stream_creds,
+                )
+            except SSEPolicyBlockError as exc:
+                _cleanup_pending()
+                safe_err = redact_diagnostics(str(exc), credentials | extra_credentials)
+                return JSONResponse(
+                    _jsonrpc_error_obj(
+                        exc.req_id,
+                        -32003,
+                        safe_err,
+                        data={"action": "block", "detector": "policy", "reason": safe_err},
+                    ),
+                    status_code=502,
+                    headers=resp_headers,
+                )
             except (SSEInspectionError, ValueError) as exc:
                 _cleanup_pending()
-                safe_err = redact_diagnostics(str(exc), credentials)
+                safe_err = redact_diagnostics(str(exc), credentials | extra_credentials)
                 return JSONResponse(
                     _jsonrpc_error_obj(None, -32000, f"Upstream inspection failed: {safe_err}"),
                     status_code=502,
@@ -2180,7 +2578,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         method = item.get("method")
         if method == "tools/call":
             return True
-        if method in ("prompts/get", "resources/read"):
+        if method in ("prompts/get", "resources/read", "tasks/update"):
             params = item.get("params")
             if isinstance(params, Mapping) and isinstance(params.get("inputResponses"), Mapping):
                 return True
@@ -2195,6 +2593,10 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 return params["name"]
             if method == "resources/read" and isinstance(params.get("uri"), str) and params["uri"]:
                 return params["uri"]
+            if method == "tasks/update" and isinstance(params.get("taskId"), str):
+                binding = sessions.task_registry._tasks.get(params["taskId"])
+                if binding is not None and binding.origin_tool_name:
+                    return binding.origin_tool_name
         return method
 
     def _prepare_item(
@@ -2205,24 +2607,39 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         expected_generation: int | None = None,
         delegation: VerifiedDelegation | None = None,
         extra_credentials: frozenset[str] = frozenset(),
-    ) -> tuple[dict[str, Any] | None, tuple[str, str | int] | None, dict[str, Any] | None]:
+    ) -> tuple[dict[str, Any] | None, int, tuple[str, str | int] | None, dict[str, Any] | None]:
         """Run Stage 0A/0B/1A/1B/2 pre-forwarding checks for one validated JSON-RPC item."""
         method = item.get("method")
         req_id = item.get("id")
         has_id = "id" in item and req_id is not None
         pending_key = _request_key(req_id) if has_id else None
+        eff_pk, _eff_sub, _eff_root = session.effective_task_identity(delegation)
+
+        if method == "notifications/cancelled":
+            params = item.get("params")
+            cancel_verdict = session.engine.check_deprecated_cancelled(
+                params if isinstance(params, Mapping) else None,
+                delegation=delegation,
+                principal_key=eff_pk,
+                session_id=session.proxy_session_id,
+                extra_credentials=extra_credentials,
+            )
+            if cancel_verdict is not None:
+                return _blocked_rpc_error(
+                    session, req_id, cancel_verdict, extra_credentials=extra_credentials
+                ), 400, None, None
 
         if method == "tools/call":
             params = item.get("params")
             if not isinstance(params, dict) or not isinstance(params.get("name"), str) or not params.get("name"):
-                return _jsonrpc_error_obj(req_id, -32602, "Invalid params for tools/call"), None, None
+                return _jsonrpc_error_obj(req_id, -32602, "Invalid params for tools/call"), 400, None, None
             raw_args = params.get("arguments")
             if raw_args is None:
                 tool_args: dict[str, Any] = {}
             elif isinstance(raw_args, dict):
                 tool_args = dict(raw_args)
             else:
-                return _jsonrpc_error_obj(req_id, -32602, "tools/call arguments must be an object"), None, None
+                return _jsonrpc_error_obj(req_id, -32602, "tools/call arguments must be an object"), 400, None, None
 
             input_responses = params.get("inputResponses")
             has_input_responses = isinstance(input_responses, Mapping)
@@ -2243,7 +2660,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             if not decision.should_forward:
                 return _blocked_rpc_error(
                     session, req_id, decision.verdict, extra_credentials=extra_credentials
-                ), None, None
+                ), 200, None, None
 
             if has_input_responses:
                 assert isinstance(input_responses, Mapping)
@@ -2265,27 +2682,91 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 if not ir_decision.should_forward:
                     return _blocked_rpc_error(
                         session, req_id, ir_decision.verdict, extra_credentials=extra_credentials
-                    ), None, None
+                    ), 200, None, None
 
             assert pending_key is not None
             if not session.register_pending(
                 pending_key,
                 PendingRequest(
                     method="tools/call",
+                    req_id=req_id,
                     call=call,
                     delegation=delegation,
                     extra_credentials=extra_credentials,
+                    principal_key=eff_pk,
                 ),
             ):
                 raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
-            return None, pending_key, item
+            return None, 200, pending_key, item
 
-        if method in ("prompts/get", "resources/read"):
+        if method == "skills/list":
+            skills_cfg = getattr(session.engine.policy, "skills", None)
+            if skills_cfg is not None and not skills_cfg.enabled:
+                v = Verdict(action="block", detector="policy", reason="MCP03 skills extension disabled by policy", score=1.0)
+                return _blocked_rpc_error(session, req_id, v, extra_credentials=extra_credentials), 200, None, None
             params = item.get("params")
+            cursor: str | None = None
+            if params is not None:
+                if not isinstance(params, dict):
+                    return _jsonrpc_error_obj(req_id, -32602, "Invalid params for skills/list"), 400, None, None
+                raw_cursor = params.get("cursor")
+                if raw_cursor is not None:
+                    if not isinstance(raw_cursor, str) or not raw_cursor:
+                        return _jsonrpc_error_obj(req_id, -32602, "Invalid cursor for skills/list"), 400, None, None
+                    cursor = raw_cursor
+            assert pending_key is not None
+            expected_gens = session.engine.snapshot_skill_catalog_generations()
+            if not session.register_pending(
+                pending_key,
+                PendingRequest(
+                    method="skills/list",
+                    req_id=req_id,
+                    cursor=cursor,
+                    expected_generations=expected_gens,
+                    delegation=delegation,
+                    extra_credentials=extra_credentials,
+                    principal_key=eff_pk,
+                ),
+            ):
+                raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
+            return None, 200, pending_key, item
+
+        if method == "skills/get":
+            params = item.get("params")
+            if not isinstance(params, dict) or not isinstance(params.get("name"), str) or not params.get("name"):
+                return _jsonrpc_error_obj(req_id, -32602, "Invalid params for skills/get"), 400, None, None
+            skill_name = params["name"]
+            sk_verdict = session.engine.evaluate_skills_get(
+                skill_name,
+                delegation=delegation,
+                extra_credentials=extra_credentials,
+            )
+            if sk_verdict is not None:
+                return _blocked_rpc_error(
+                    session, req_id, sk_verdict, extra_credentials=extra_credentials
+                ), 200, None, None
+            assert pending_key is not None
+            if not session.register_pending(
+                pending_key,
+                PendingRequest(
+                    method="skills/get",
+                    req_id=req_id,
+                    target_name=skill_name,
+                    delegation=delegation,
+                    extra_credentials=extra_credentials,
+                    principal_key=eff_pk,
+                ),
+            ):
+                raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
+            return None, 200, pending_key, item
+
+        if method in ("prompts/get", "resources/read", "resources/directory/read"):
+            params = item.get("params")
+            target_name: str | None = None
             if isinstance(params, Mapping):
+                target_name = params.get("name") if method == "prompts/get" else params.get("uri")
                 input_responses = params.get("inputResponses")
                 if isinstance(input_responses, Mapping):
-                    target_name = params.get("name") if method == "prompts/get" else params.get("uri")
                     ir_decision = session.engine.evaluate_input_responses(
                         method,
                         str(target_name or method),
@@ -2296,18 +2777,186 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     if not ir_decision.should_forward:
                         return _blocked_rpc_error(
                             session, req_id, ir_decision.verdict, extra_credentials=extra_credentials
-                        ), None, None
+                        ), 200, None, None
+            if method in ("resources/read", "resources/directory/read") and isinstance(params, Mapping):
+                uri_val = params.get("uri")
+                if method == "resources/directory/read" and (not isinstance(uri_val, str) or not uri_val):
+                    return _jsonrpc_error_obj(req_id, -32602, "Invalid uri for resources/directory/read"), 400, None, None
+                if isinstance(uri_val, str) and uri_val.strip().lower().startswith("skill://"):
+                    sk_verdict, p_skill, p_entry = session.engine.evaluate_skill_read(
+                        uri_val,
+                        is_directory=(method == "resources/directory/read"),
+                        delegation=delegation,
+                        extra_credentials=extra_credentials,
+                    )
+                    if sk_verdict is not None:
+                        return _blocked_rpc_error(
+                            session, req_id, sk_verdict, extra_credentials=extra_credentials
+                        ), 200, None, None
+                    cat_ref = session.engine.active_skill_catalog()
+                    with cat_ref._lock:
+                        cat_gen = cat_ref.generation
+                    assert pending_key is not None
+                    if not session.register_pending(
+                        pending_key,
+                        PendingRequest(
+                            method=method,
+                            req_id=req_id,
+                            target_name=uri_val,
+                            skill_pinned=p_skill,
+                            skill_file_entry=p_entry,
+                            skill_catalog_ref=cat_ref,
+                            skill_generation=cat_gen,
+                            delegation=delegation,
+                            extra_credentials=extra_credentials,
+                            principal_key=eff_pk,
+                        ),
+                    ):
+                        raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
+                    return None, 200, pending_key, item
+            if pending_key is not None:
+                if not session.register_pending(
+                    pending_key,
+                    PendingRequest(
+                        method=method,
+                        req_id=req_id,
+                        target_name=target_name if isinstance(target_name, str) else None,
+                        delegation=delegation,
+                        extra_credentials=extra_credentials,
+                        principal_key=eff_pk,
+                    ),
+                ):
+                    raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
+            return None, 200, pending_key, item
+
+        if method == "tasks/list":
+            tasks_cfg = getattr(session.engine.policy, "tasks", None)
+            if tasks_cfg is not None and not tasks_cfg.enabled:
+                v = Verdict(action="block", detector="policy", reason="SEP-2663 tasks extension disabled by policy", score=1.0)
+                return _blocked_rpc_error(session, req_id, v, extra_credentials=extra_credentials), 200, None, None
+            params = item.get("params")
+            if params is not None and not isinstance(params, dict):
+                return _jsonrpc_error_obj(req_id, -32602, "Invalid params for tasks/list"), 400, None, None
+            assert pending_key is not None
+            if not session.register_pending(
+                pending_key,
+                PendingRequest(
+                    method="tasks/list",
+                    req_id=req_id,
+                    delegation=delegation,
+                    extra_credentials=extra_credentials,
+                    principal_key=eff_pk,
+                ),
+            ):
+                raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
+            return None, 200, pending_key, item
+
+        if method in ("tasks/get", "tasks/cancel"):
+            params = item.get("params")
+            if not isinstance(params, dict) or not isinstance(params.get("taskId"), str) or not params.get("taskId"):
+                return _jsonrpc_error_obj(req_id, -32602, f"Invalid params.taskId for {method}"), 400, None, None
+            binding, auth_verdict = session.engine.authorize_task_request(
+                method,
+                params["taskId"],
+                delegation=delegation,
+                principal_key=eff_pk,
+                revocation_store=sessions.revocation_store,
+                allow_terminal=(method == "tasks/get"),
+                extra_credentials=extra_credentials,
+            )
+            if auth_verdict is not None:
+                return _blocked_rpc_error(
+                    session, req_id, auth_verdict, extra_credentials=extra_credentials
+                ), 403, None, None
+            assert pending_key is not None
+            if not session.register_pending(
+                pending_key,
+                PendingRequest(
+                    method=method,
+                    req_id=req_id,
+                    task_binding=binding,
+                    task_binding_seq=binding.binding_seq if binding is not None else None,
+                    delegation=delegation,
+                    extra_credentials=extra_credentials,
+                    principal_key=eff_pk,
+                ),
+            ):
+                raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
+            return None, 200, pending_key, item
+
+        if method == "tasks/update":
+            params = item.get("params")
+            if not isinstance(params, dict) or not isinstance(params.get("taskId"), str) or not params.get("taskId"):
+                return _jsonrpc_error_obj(req_id, -32602, "Invalid params.taskId for tasks/update"), 400, None, None
+            ir = params.get("inputResponses")
+            if (
+                not isinstance(ir, Mapping)
+                or not ir
+                or any(
+                    not isinstance(k, str) or not k or not isinstance(v, Mapping) or not v
+                    for k, v in ir.items()
+                )
+            ):
+                return _jsonrpc_error_obj(
+                    req_id,
+                    -32602,
+                    "params.inputResponses is required and must be a non-empty object of non-empty objects",
+                ), 400, None, None
+            if "requestState" in params and params["requestState"] is not None and not isinstance(params["requestState"], str):
+                return _jsonrpc_error_obj(req_id, -32602, "Invalid params.requestState"), 400, None, None
+
+            binding, auth_verdict = session.engine.authorize_task_request(
+                "tasks/update",
+                params["taskId"],
+                delegation=delegation,
+                principal_key=eff_pk,
+                revocation_store=sessions.revocation_store,
+                allow_terminal=False,
+                extra_credentials=extra_credentials,
+            )
+            if auth_verdict is not None:
+                return _blocked_rpc_error(
+                    session, req_id, auth_verdict, extra_credentials=extra_credentials
+                ), 403, None, None
+            assert binding is not None
+
+            upd_decision = session.engine.evaluate_tasks_update(
+                binding,
+                ir,
+                delegation=delegation,
+                extra_credentials=extra_credentials,
+            )
+            if not upd_decision.should_forward:
+                return _blocked_rpc_error(
+                    session, req_id, upd_decision.verdict, extra_credentials=extra_credentials
+                ), 200, None, None
+
+            assert pending_key is not None
+            if not session.register_pending(
+                pending_key,
+                PendingRequest(
+                    method="tasks/update",
+                    req_id=req_id,
+                    task_binding=binding,
+                    task_binding_seq=binding.binding_seq,
+                    delegation=delegation,
+                    extra_credentials=extra_credentials,
+                    principal_key=eff_pk,
+                ),
+            ):
+                raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
+            return None, 200, pending_key, item
 
         if method == "tools/list":
             params = item.get("params")
-            cursor: str | None = None
+            cursor = None
             if params is not None:
                 if not isinstance(params, dict):
-                    return _jsonrpc_error_obj(req_id, -32602, "Invalid params for tools/list"), None, None
+                    return _jsonrpc_error_obj(req_id, -32602, "Invalid params for tools/list"), 400, None, None
                 raw_cursor = params.get("cursor")
                 if raw_cursor is not None:
                     if not isinstance(raw_cursor, str) or not raw_cursor:
-                        return _jsonrpc_error_obj(req_id, -32602, "Invalid cursor for tools/list"), None, None
+                        return _jsonrpc_error_obj(req_id, -32602, "Invalid cursor for tools/list"), 400, None, None
                     cursor = raw_cursor
             assert pending_key is not None
             expected_gens = session.engine.snapshot_catalog_generations()
@@ -2315,26 +2964,30 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 pending_key,
                 PendingRequest(
                     method="tools/list",
+                    req_id=req_id,
                     cursor=cursor,
                     expected_generations=expected_gens,
                     delegation=delegation,
                     extra_credentials=extra_credentials,
+                    principal_key=eff_pk,
                 ),
             ):
                 raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
-            return None, pending_key, item
+            return None, 200, pending_key, item
 
         if method and pending_key is not None:
             if not session.register_pending(
                 pending_key,
                 PendingRequest(
                     method=method,
+                    req_id=req_id,
                     delegation=delegation,
                     extra_credentials=extra_credentials,
+                    principal_key=eff_pk,
                 ),
             ):
                 raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
-        return None, pending_key, item
+        return None, 200, pending_key, item
 
     async def handle_mcp_post_with_session(
         request: Request,
@@ -2441,7 +3094,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                                 )
                             )
                         ) or (
-                            m_name in ("prompts/get", "resources/read")
+                            m_name in ("prompts/get", "resources/read", "tasks/update")
                             and isinstance(p_obj, Mapping)
                             and isinstance(p_obj.get("inputResponses"), Mapping)
                         )
@@ -2459,6 +3112,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         if active_err is not None:
                             return active_err
                     err_obj: dict[str, Any] | None = None
+                    err_status: int = 200
                     pending_key: tuple[str, str | int] | None = None
                     to_forward: dict[str, Any] | None = None
 
@@ -2473,7 +3127,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                                 return mismatch_resp
                             assert param_hdrs is not None
                             try:
-                                err_obj, pending_key, to_forward = _prepare_item(
+                                err_obj, err_status, pending_key, to_forward = _prepare_item(
                                     session,
                                     item,
                                     expected_catalog=active_cat,
@@ -2499,7 +3153,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                             )
                     else:
                         try:
-                            err_obj, pending_key, to_forward = _prepare_item(
+                            err_obj, err_status, pending_key, to_forward = _prepare_item(
                                 session,
                                 item,
                                 delegation=delegation,
@@ -2515,7 +3169,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     if err_obj is not None:
                         return JSONResponse(
                             session.engine.redact_payload(err_obj, extra_credentials=extra_credentials),
-                            status_code=200,
+                            status_code=err_status,
                             headers=resp_headers,
                         )
                     assert to_forward is not None
@@ -2532,6 +3186,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         if pending_key is not None:
                             session.attach_ingress_lease(pending_key, ingress_lease)
                     ingress_handed_off = False
+                    stream_id = session.effective_task_identity(delegation)
                     try:
                         active_err = _check_delegation_still_active(
                             delegation, extra_credentials, resp_headers_arg=resp_headers
@@ -2540,9 +3195,53 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                             if pending_key is not None:
                                 session.pop_pending(pending_key)
                             return active_err
+                        pending_upd = session.get_pending(pending_key) if pending_key is not None else None
+                        reserved_round_seq: int | None = None
+                        reserved_task_id: str | None = None
+                        if (
+                            item.get("method") == "tasks/update"
+                            and isinstance(item.get("params"), Mapping)
+                            and isinstance(item["params"].get("inputResponses"), Mapping)
+                        ):
+                            tasks_cfg = getattr(session.engine.policy, "tasks", None)
+                            max_rounds = int(getattr(tasks_cfg, "max_input_required_rounds", 5))
+                            reserved_task_id = str(item["params"].get("taskId"))
+                            reserved_round_seq = pending_upd.task_binding_seq if pending_upd is not None else None
+                            ok_round, round_err = session.engine.task_registry.consume_input_required_round(
+                                reserved_task_id,
+                                max_rounds=max_rounds,
+                                expected_seq=reserved_round_seq,
+                                revocation_store=sessions.revocation_store,
+                            )
+                            if not ok_round:
+                                if pending_key is not None:
+                                    session.pop_pending(pending_key)
+                                v_round = Verdict(
+                                    action="block",
+                                    detector="policy",
+                                    reason=f"MCP02/SEP-2663: {round_err}",
+                                    score=1.0,
+                                )
+                                return JSONResponse(
+                                    session.engine.redact_payload(
+                                        _blocked_rpc_error(
+                                            session,
+                                            item.get("id"),
+                                            v_round,
+                                            extra_credentials=extra_credentials,
+                                        ),
+                                        extra_credentials=extra_credentials,
+                                    ),
+                                    status_code=200,
+                                    headers=resp_headers,
+                                )
                         if delegation is not None and _item_requires_delegation_budget(item):
                             budget_verdict = session.engine.consume_delegation_budget(delegation)
                             if budget_verdict is not None:
+                                if reserved_task_id is not None:
+                                    session.engine.task_registry.rollback_input_required_round(
+                                        reserved_task_id, expected_seq=reserved_round_seq
+                                    )
                                 if pending_key is not None:
                                     session.pop_pending(pending_key)
                                 session.engine.emit_delegation_block_verdict(
@@ -2576,6 +3275,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                             extra_headers=effective_extra_headers,
                             extra_credentials=extra_credentials,
                             on_stream_close=_release_permit_once if permit_acquired else None,
+                            stream_identity=stream_id,
                         )
                         if isinstance(result, StreamingResponse):
                             if lock_acquired:
@@ -2619,7 +3319,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                                 )
                             )
                         ) or (
-                            m_name in ("prompts/get", "resources/read")
+                            m_name in ("prompts/get", "resources/read", "tasks/update")
                             and isinstance(p_obj, Mapping)
                             and isinstance(p_obj.get("inputResponses"), Mapping)
                         )
@@ -2637,7 +3337,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         if active_err is not None:
                             return active_err
                     try:
-                        err_obj, pending_key, to_forward = _prepare_item(
+                        err_obj, _err_status, pending_key, to_forward = _prepare_item(
                             session,
                             item,
                             delegation=delegation,
@@ -2666,6 +3366,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         if pending_key is not None:
                             session.attach_ingress_lease(pending_key, batch_ingress_lease)
                     batch_lease_handed_off = False
+                    batch_stream_id = session.effective_task_identity(delegation)
                     try:
                         active_err = _check_delegation_still_active(
                             delegation, extra_credentials, resp_headers_arg=resp_headers
@@ -2674,9 +3375,49 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                             if pending_key is not None:
                                 session.pop_pending(pending_key)
                             return active_err
+                        batch_pending_upd = session.get_pending(pending_key) if pending_key is not None else None
+                        batch_res_seq: int | None = None
+                        batch_res_tid: str | None = None
+                        if (
+                            item.get("method") == "tasks/update"
+                            and isinstance(item.get("params"), Mapping)
+                            and isinstance(item["params"].get("inputResponses"), Mapping)
+                        ):
+                            tasks_cfg = getattr(session.engine.policy, "tasks", None)
+                            max_rounds = int(getattr(tasks_cfg, "max_input_required_rounds", 5))
+                            batch_res_tid = str(item["params"].get("taskId"))
+                            batch_res_seq = batch_pending_upd.task_binding_seq if batch_pending_upd is not None else None
+                            ok_round, round_err = session.engine.task_registry.consume_input_required_round(
+                                batch_res_tid,
+                                max_rounds=max_rounds,
+                                expected_seq=batch_res_seq,
+                                revocation_store=sessions.revocation_store,
+                            )
+                            if not ok_round:
+                                if pending_key is not None:
+                                    session.pop_pending(pending_key)
+                                v_round = Verdict(
+                                    action="block",
+                                    detector="policy",
+                                    reason=f"MCP02/SEP-2663: {round_err}",
+                                    score=1.0,
+                                )
+                                batch_responses.append(
+                                    _blocked_rpc_error(
+                                        session,
+                                        item.get("id"),
+                                        v_round,
+                                        extra_credentials=extra_credentials,
+                                    )
+                                )
+                                continue
                         if delegation is not None and _item_requires_delegation_budget(item):
                             budget_verdict = session.engine.consume_delegation_budget(delegation)
                             if budget_verdict is not None:
+                                if batch_res_tid is not None:
+                                    session.engine.task_registry.rollback_input_required_round(
+                                        batch_res_tid, expected_seq=batch_res_seq
+                                    )
                                 if pending_key is not None:
                                     session.pop_pending(pending_key)
                                 session.engine.emit_delegation_block_verdict(
@@ -2704,6 +3445,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                             delegation=delegation,
                             ingress_lease=batch_ingress_lease,
                             extra_credentials=extra_credentials,
+                            stream_identity=batch_stream_id,
                         )
                         if (
                             isinstance(outcome, Response)
@@ -2748,6 +3490,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         session: SessionState,
         *,
         delegation: VerifiedDelegation | None = None,
+        extra_credentials: frozenset[str] = frozenset(),
     ) -> Response:
         upstream_headers = _build_upstream_headers(
             request,
@@ -2757,6 +3500,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         )
         resp_headers = {MCP_SESSION_ID_HEADER: session.proxy_session_id}
         active_jtis = delegation.jtis if delegation is not None else session.pinned_jtis
+        get_stream_creds = _extract_stream_credentials(request, extra_credentials)
         get_scope = anyio.CancelScope()
 
         with get_scope:
@@ -2873,7 +3617,13 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                                         active_jtis and sessions.are_jtis_revoked(active_jtis)
                                     ):
                                         raise SSEInspectionError("Delegation token revoked mid-stream")
-                                    rendered = _render_inspected_sse_frame(frame, session, sessions=sessions)
+                                    rendered = _render_inspected_sse_frame(
+                                        frame,
+                                        session,
+                                        sessions=sessions,
+                                        stream_identity=session.effective_task_identity(delegation),
+                                        stream_credentials=get_stream_creds,
+                                    )
                                     await session.flush_completed_leases()
                                     if rendered is not None:
                                         yield rendered
@@ -3135,7 +3885,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             if sessions.is_session_revoked(session):
                 session.cancel_active_scopes()
                 return JSONResponse({"error": "Delegation revoked"}, status_code=403)
-            verified_del, _req_secrets, del_err = await _verify_request_delegation(
+            verified_del, get_req_secrets, del_err = await _verify_request_delegation(
                 request,
                 body_bytes=b"",
                 force_require_delegation=session.pinned_is_delegated,
@@ -3147,7 +3897,12 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     {"error": "Delegation forbidden", "reason": "Delegation chain does not match session binding"},
                     status_code=403,
                 )
-            return await handle_mcp_get(request, session, delegation=verified_del)
+            return await handle_mcp_get(
+                request,
+                session,
+                delegation=verified_del,
+                extra_credentials=get_req_secrets,
+            )
 
         if request.method == "POST":
             # Validate Content-Encoding, body size, JSON syntax, and JSON-RPC envelopes

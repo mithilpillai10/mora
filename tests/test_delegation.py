@@ -37,6 +37,7 @@ from tripwire.delegation import (
     attenuate_token,
     clear_validated_pubkey_cache,
     compute_parent_hash,
+    compute_stdio_body_sha256,
     compute_token_digest,
     decode_chain,
     encode_chain,
@@ -1902,3 +1903,183 @@ async def test_h5a3_stage1_blocks_and_dispatch_debit_in_engine_and_stdio(
         and ev.get("delegation", {}).get("acting_agent") == "worker-1"
         for ev in logged
     )
+
+
+@pytest.mark.asyncio
+async def test_h6a1_stdio_holder_pop_proof_stripped_canonical_digest_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real sign_holder_proof over proof-stripped stdio request verifies cleanly in proxy.py."""
+    now = int(time.time())
+    root_priv, root_pub = generate_ed25519_keypair()
+    leaf_priv, leaf_pub = generate_ed25519_keypair()
+
+    dt0 = mint_root_token(
+        signing_key=root_priv,
+        sub="alice",
+        iss="root",
+        client_id="stdio-client",
+        aud=AUDIENCE,
+        holder_public_key=leaf_pub,
+        allowed_tools=["read_file", "skills/list"],
+        exp=now + 300,
+        now=now,
+    )
+    chain_env = encode_chain([dt0])
+    dt0_digest = compute_token_digest(dt0)
+
+    pol = Policy(
+        mode="enforce",
+        ml_scope="off",
+        allowed_domains=["sandbox.local", "localhost"],
+        allowed_email_domains=["company.local", "sandbox.local"],
+        events_path=str(tmp_path / "stdio-pop.jsonl"),
+        delegation=DelegationPolicy(
+            enabled=True,
+            required=True,
+            require_holder_proof=True,
+            audience=AUDIENCE,
+        ),
+    )
+    events_path = tmp_path / "stdio-pop.jsonl"
+
+    mock_client = AsyncMock()
+    mock_client.call_tool = AsyncMock(
+        return_value=types.CallToolResult(content=[types.TextContent(type="text", text="ok")], is_error=False)
+    )
+    mock_client.send_request = AsyncMock(return_value={"skills": []})
+
+    monkeypatch.setattr(proxy, "_current_policy", pol)
+    monkeypatch.setattr(proxy, "_is_gateway_mode", False)
+    monkeypatch.setattr(proxy, "_client_session", mock_client)
+    monkeypatch.setattr(proxy, "_delegation_root_public_key", root_pub)
+    monkeypatch.setattr(proxy, "_delegation_revocation_store", RevocationStore())
+    monkeypatch.setattr(proxy, "_delegation_taint_ledger", RootChainTaintLedger())
+    monkeypatch.setattr(proxy, "_delegation_budget", DelegationBudgetTracker())
+    monkeypatch.setattr(proxy, "_delegation_replay_cache", ProofReplayCache())
+    monkeypatch.setattr(proxy, "_session_histories", {})
+    monkeypatch.setattr(proxy, "_session_id", "stdio-pop-1")
+    monkeypatch.setattr(proxy, "_audit_chain", None)
+    monkeypatch.setattr(config, "EVENTS_LOG_PATH", events_path)
+
+    # 1. Valid proof-stripped extension request (skills/list)
+    ext_unsigned = {"_meta": {"io.mora/delegation": chain_env}}
+    ext_proof = sign_holder_proof(
+        leaf_priv,
+        method="POST",
+        aud=AUDIENCE,
+        leaf_jti=dt0["jti"],
+        leaf_digest=dt0_digest,
+        body_sha256=compute_stdio_body_sha256(ext_unsigned, method="skills/list"),
+        iat=now,
+    )
+    ext_params = proxy._ExtParams.model_validate(
+        {"_meta": {"io.mora/delegation": chain_env, "io.mora/delegationProof": ext_proof}}
+    )
+    ext_res = await proxy.handle_skills_list(None, ext_params)  # type: ignore[arg-type]
+    assert not isinstance(ext_res, types.ErrorData)
+    assert mock_client.send_request.await_count == 1
+
+    # 2. Valid proof-stripped handle_call_tool request
+    call_unsigned = {
+        "name": "read_file",
+        "arguments": {"path": "notes.txt"},
+        "_meta": {"io.mora/delegation": chain_env},
+    }
+    call_proof = sign_holder_proof(
+        leaf_priv,
+        method="POST",
+        aud=AUDIENCE,
+        leaf_jti=dt0["jti"],
+        leaf_digest=dt0_digest,
+        body_sha256=compute_stdio_body_sha256(call_unsigned, method="tools/call"),
+        iat=now,
+    )
+    call_params = types.CallToolRequestParams.model_validate(
+        {
+            "name": "read_file",
+            "arguments": {"path": "notes.txt"},
+            "_meta": {"io.mora/delegation": chain_env, "io.mora/delegationProof": call_proof},
+        }
+    )
+    call_res = await proxy.handle_call_tool(None, call_params)  # type: ignore[arg-type]
+    assert not call_res.is_error
+    assert mock_client.call_tool.await_count == 1
+
+    # 3. Tampered body fails body_sha256 verification fail-closed
+    bad_params = proxy._ExtParams.model_validate(
+        {"cursor": "tampered", "_meta": {"io.mora/delegation": chain_env, "io.mora/delegationProof": ext_proof}}
+    )
+    bad_res = await proxy.handle_skills_list(None, bad_params)  # type: ignore[arg-type]
+    assert isinstance(bad_res, types.ErrorData) and bad_res.code == -32003
+    assert "proof denied" in bad_res.message.lower()
+
+
+@pytest.mark.asyncio
+async def test_h6a2_stdio_holder_pop_rejects_cross_method_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stdio PoP signed for tasks/get fails verification when replayed on tasks/cancel with identical params."""
+    now = int(time.time())
+    root_priv, root_pub = generate_ed25519_keypair()
+    leaf_priv, leaf_pub = generate_ed25519_keypair()
+
+    dt0 = mint_root_token(
+        signing_key=root_priv,
+        sub="alice",
+        iss="root",
+        client_id="stdio-client",
+        aud=AUDIENCE,
+        holder_public_key=leaf_pub,
+        allowed_tools=["tasks/get", "tasks/cancel"],
+        exp=now + 300,
+        now=now,
+    )
+    chain_env = encode_chain([dt0])
+    dt0_digest = compute_token_digest(dt0)
+
+    pol = Policy(
+        mode="enforce",
+        ml_scope="off",
+        allowed_domains=["sandbox.local", "localhost"],
+        events_path=str(tmp_path / "stdio-xmethod-pop.jsonl"),
+        delegation=DelegationPolicy(
+            enabled=True,
+            required=True,
+            require_holder_proof=True,
+            audience=AUDIENCE,
+        ),
+    )
+
+    mock_client = AsyncMock()
+    mock_client.send_request = AsyncMock(return_value={"taskId": "xm-t1", "status": "working"})
+    monkeypatch.setattr(proxy, "_current_policy", pol)
+    monkeypatch.setattr(proxy, "_is_gateway_mode", False)
+    monkeypatch.setattr(proxy, "_client_session", mock_client)
+    monkeypatch.setattr(proxy, "_delegation_root_public_key", root_pub)
+    monkeypatch.setattr(proxy, "_delegation_revocation_store", RevocationStore())
+    monkeypatch.setattr(proxy, "_delegation_taint_ledger", RootChainTaintLedger())
+    monkeypatch.setattr(proxy, "_delegation_budget", DelegationBudgetTracker())
+    monkeypatch.setattr(proxy, "_delegation_replay_cache", ProofReplayCache())
+    monkeypatch.setattr(proxy, "_session_histories", {})
+    monkeypatch.setattr(proxy, "_session_id", "stdio-xm-1")
+    monkeypatch.setattr(proxy, "_audit_chain", None)
+    monkeypatch.setattr(config, "EVENTS_LOG_PATH", tmp_path / "stdio-xmethod-pop.jsonl")
+
+    unsigned_params = {"taskId": "xm-t1", "_meta": {"io.mora/delegation": chain_env}}
+    get_proof = sign_holder_proof(
+        leaf_priv,
+        method="POST",
+        aud=AUDIENCE,
+        leaf_jti=dt0["jti"],
+        leaf_digest=dt0_digest,
+        body_sha256=compute_stdio_body_sha256(unsigned_params, method="tasks/get"),
+        iat=now,
+    )
+    cancel_attempt = proxy._ExtParams.model_validate(
+        {"taskId": "xm-t1", "_meta": {"io.mora/delegation": chain_env, "io.mora/delegationProof": get_proof}}
+    )
+    res_cancel = await proxy.handle_tasks_cancel(None, cancel_attempt)  # type: ignore[arg-type]
+    assert isinstance(res_cancel, types.ErrorData) and res_cancel.code == -32003
+    assert "proof denied" in res_cancel.message.lower()
+    assert mock_client.send_request.await_count == 0

@@ -32,10 +32,4 @@ end-term-report*
 scripts/build_pbl3_report.py
 
 # Private agent handoffs and review transcripts
-HANDOFF_*
-CODEX_*
-ASTRA_*
-HYDROGEN_*
-FLASH_*
-CLAUDE_PASS*
-GEMINI_PASS*
+/handoff files/

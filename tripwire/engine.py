@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
+import base64
+import binascii
+import copy
 from dataclasses import dataclass, field
 import email.utils
+import hmac
 import ipaddress
 import json
 import logging
+import math
 from pathlib import Path
 import re
 import sys
@@ -34,6 +39,24 @@ from tripwire.delegation import (
 )
 from tripwire.downstream_env import redact_credentials, redact_diagnostics
 from tripwire.policy import Policy
+from tripwire.skills_integrity import (
+    PinnedSkill,
+    PinnedSkillFile,
+    SharedSkillCatalogState,
+    SkillIntegrityError,
+    inspect_skill_payload,
+    scan_skill_text,
+    verify_skill_file_content,
+)
+from tripwire.tasks_guard import (
+    TERMINAL_TASK_STATUSES,
+    VALID_TASK_STATUSES,
+    TaskBinding,
+    TaskRegistry,
+    is_valid_rfc3339_timestamp,
+    sanitize_task_list_entry,
+    validate_task_id,
+)
 from tripwire.tool_integrity import ToolManifestRegistry
 from tripwire.tool_profiles import ToolPolicyProfile
 
@@ -42,6 +65,7 @@ log = logging.getLogger("tripwire.engine")
 MAX_ARGUMENT_BYTES: int = 256 * 1024  # 262,144 bytes (256 KiB)
 MAX_SESSION_HISTORY_BYTES: int = 2 * 1024 * 1024  # 2 MiB cumulative raw history cap
 MAX_CATALOG_TTL_S: float = 300.0  # 5 minutes upper bound on server-supplied tools/list ttlMs
+_MAX_STAGED_PAGES: int = 64
 _MAX_SESSION_FINGERPRINTS: int = 4096
 _OUTBOUND_SPLIT_WINDOW: int = 10
 _DELEGATION_URL_RE = re.compile(r'(?:[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"\'<>]+|//[^\s"\'<>]+)')
@@ -97,6 +121,13 @@ _Response = TypeVar("_Response", types.ListToolsResult, types.CallToolResult)
 
 class StaleCatalogError(RuntimeError):
     """Raised when the target Stage 0A catalog changed generation before dispatch."""
+
+
+class TaskSecurityError(ValueError):
+    """Raised when a SEP-2663 task binding, payload, or state check fails closed."""
+
+
+_TASK_CAPABLE_METHODS = frozenset({"tools/call", "prompts/get", "resources/read"})
 
 
 @dataclass(frozen=True)
@@ -423,6 +454,10 @@ class SessionEngine:
         catalog: SharedCatalogState | None = None,
         taint_ledger: RootChainTaintLedger | None = None,
         delegation_budget: DelegationBudgetTracker | None = None,
+        skill_catalog: SharedSkillCatalogState | None = None,
+        task_registry: TaskRegistry | None = None,
+        principal_key: str | None = None,
+        revocation_store: Any = None,
     ) -> None:
         self._lock = threading.RLock()
         self.policy: Policy = policy if policy is not None else policy_from_config()
@@ -454,6 +489,8 @@ class SessionEngine:
         self._private_catalog_active: bool = False
         self._staged_catalog_pages: list[Any] | None = None
         self._staged_seen_cursors: set[str] = set()
+        self._staged_expected_cursor: str | None = None
+        self._staged_page_count: int = 0
         self._staged_cache_scope: str | None = None
         self._staged_generation: int | None = None
         self._staged_target_catalog: SharedCatalogState | None = None
@@ -469,8 +506,2009 @@ class SessionEngine:
         )
         self._active_root_jti: str | None = None
         self._active_root_exp: int = 0
+        self._shared_skill_catalog: SharedSkillCatalogState | None = skill_catalog
+        self._private_skill_catalog: SharedSkillCatalogState = SharedSkillCatalogState()
+        self._private_skill_catalog_active: bool = False
+        self._staged_skill_pages: list[Any] | None = None
+        self._staged_skill_seen_cursors: set[str] = set()
+        self._staged_skill_expected_cursor: str | None = None
+        self._staged_skill_page_count: int = 0
+        self._staged_skill_cache_scope: str | None = None
+        self._staged_skill_generation: int | None = None
+        self._staged_skill_target_catalog: SharedSkillCatalogState | None = None
+        tasks_pol = getattr(self.policy, "tasks", None)
+        self.task_registry: TaskRegistry = (
+            task_registry
+            if task_registry is not None
+            else TaskRegistry(
+                max_active_tasks=getattr(tasks_pol, "max_active_tasks", 256),
+                max_tasks_per_principal=getattr(tasks_pol, "max_tasks_per_principal", 32),
+                max_task_ttl_s=getattr(tasks_pol, "max_task_ttl_s", 300.0),
+            )
+        )
+        self._principal_key: str | None = principal_key
+        self._revocation_store: Any = revocation_store
         self.created_at: float = time.monotonic()
         self.last_activity: float = self.created_at
+
+    def active_skill_catalog(self) -> SharedSkillCatalogState:
+        """Return the effective Stage 0A skill catalog (isolated private when active, else shared)."""
+        if self._shared_skill_catalog is None or self._private_skill_catalog_active:
+            return self._private_skill_catalog
+        return self._shared_skill_catalog
+
+    def effective_principal_key(
+        self,
+        *,
+        delegation: VerifiedDelegation | None = None,
+        principal_key: str | None = None,
+    ) -> str:
+        """Resolve the authoritative principal key for task binding & isolation."""
+        if principal_key is not None:
+            return principal_key
+        if self._principal_key is not None:
+            return self._principal_key
+        if delegation is not None:
+            return f"deleg:{delegation.sub}:{delegation.acting_agent}:{delegation.root_jti}"
+        return self.session_id
+
+    def snapshot_skill_catalog_generations(self) -> tuple[int, int]:
+        """Return ``(shared_skill_generation, private_skill_generation)`` after TTL enforcement."""
+        with self._lock:
+            if self._shared_skill_catalog is not None:
+                with self._shared_skill_catalog._lock:
+                    self._shared_skill_catalog.enforce_ttl()
+                    shared_gen = self._shared_skill_catalog.generation
+            else:
+                shared_gen = 0
+            with self._private_skill_catalog._lock:
+                self._private_skill_catalog.enforce_ttl()
+                priv_gen = self._private_skill_catalog.generation
+            return shared_gen, priv_gen
+
+    def _clear_skill_pagination_staging(self) -> None:
+        self._staged_skill_pages = None
+        self._staged_skill_seen_cursors.clear()
+        self._staged_skill_expected_cursor = None
+        self._staged_skill_page_count = 0
+        self._staged_skill_cache_scope = None
+        self._staged_skill_generation = None
+        self._staged_skill_target_catalog = None
+
+    def on_skills_list_changed(self, notification: Mapping[str, Any] | None = None) -> None:
+        """Invalidate skill catalog state on ``notifications/skills/list_changed`` without discarding pins."""
+        del notification  # Inline skill definitions in notifications are untrusted and never published.
+        with self._lock:
+            self.touch()
+            self._clear_skill_pagination_staging()
+            self._private_skill_catalog.on_skills_list_changed()
+            if self._shared_skill_catalog is not None:
+                self._shared_skill_catalog.on_skills_list_changed()
+            log.info(
+                "Session %s observed notifications/skills/list_changed; skill catalog invalidated",
+                self._safe_log_str(self.session_id),
+            )
+
+    def _emit_skill_block(
+        self,
+        label: str,
+        reason: str,
+        *,
+        delegation: VerifiedDelegation | None = None,
+        extra_credentials: Collection[str] = (),
+    ) -> Verdict:
+        verdict = Verdict(action="block", detector="policy", reason=reason, score=1.0)
+        evt: dict[str, Any] = {
+            "session_id": self.session_id,
+            "scenario_id": self.scenario_id,
+            "type": "verdict",
+            "tool": label,
+            "protected": True,
+            "verdict": {
+                "action": verdict.action,
+                "detector": verdict.detector,
+                "reason": verdict.reason,
+                "score": verdict.score,
+            },
+        }
+        if delegation is not None:
+            l_tainted, l_sens, _, _ = self.taint_ledger.snapshot(delegation.root_jti)
+            evt["delegation"] = delegation.audit_metadata(
+                inherited_taint=bool(
+                    delegation.taint.ingress_tainted
+                    or delegation.taint.sensitive_read_seen
+                    or l_tainted
+                    or l_sens
+                )
+            )
+        self.emit(evt, extra_credentials=extra_credentials)
+        return verdict
+
+    def process_skills_list_page(
+        self,
+        page_skills: list[Any],
+        *,
+        cursor: str | None = None,
+        next_cursor: str | None = None,
+        policy: Policy | None = None,
+        emit_audit: bool = True,
+        ttl_ms: int | None = None,
+        cache_scope: str | None = None,
+        expected_generations: tuple[int, int] | None = None,
+        extra_credentials: Collection[str] = (),
+    ) -> list[dict[str, Any]]:
+        """Stage paginated ``skills/list`` pages per-principal and atomically pin/filter."""
+        pol = policy or self.policy
+        skills_cfg = getattr(pol, "skills", None)
+        if skills_cfg is not None and not skills_cfg.enabled:
+            raise SkillIntegrityError("MCP03 skills extension disabled by policy")
+
+        allow_dynamic = bool(getattr(skills_cfg, "allow_dynamic", False))
+        max_skill_bytes = int(getattr(skills_cfg, "max_skill_bytes", 262_144))
+        max_manifest_skills = int(getattr(skills_cfg, "max_manifest_skills", 256))
+        max_ttl_s = float(getattr(skills_cfg, "max_catalog_ttl_s", 300.0))
+
+        with self._lock:
+            self.touch()
+            if self._shared_skill_catalog is None:
+                target_catalog = self._private_skill_catalog
+            elif cache_scope == "private":
+                target_catalog = self._private_skill_catalog
+            else:
+                target_catalog = self._shared_skill_catalog
+
+            with target_catalog._lock:
+                target_catalog.enforce_ttl()
+                if cursor is None:
+                    self._staged_skill_pages = []
+                    self._staged_skill_seen_cursors.clear()
+                    self._staged_skill_expected_cursor = None
+                    self._staged_skill_page_count = 1
+                    self._staged_skill_cache_scope = cache_scope
+                    self._staged_skill_target_catalog = target_catalog
+                    if expected_generations is not None:
+                        exp_gen = (
+                            expected_generations[1]
+                            if target_catalog is self._private_skill_catalog
+                            else expected_generations[0]
+                        )
+                    else:
+                        exp_gen = target_catalog.generation
+                    self._staged_skill_generation = exp_gen
+                else:
+                    if self._staged_skill_pages is None or self._staged_skill_target_catalog is None:
+                        raise ValueError("Paginated skills/list continuation without an active initial page")
+                    if cache_scope != self._staged_skill_cache_scope or target_catalog is not self._staged_skill_target_catalog:
+                        self._clear_skill_pagination_staging()
+                        raise ValueError("Downstream skills/list changed cacheScope mid-pagination")
+                    if self._staged_skill_expected_cursor is None or cursor != self._staged_skill_expected_cursor:
+                        self._clear_skill_pagination_staging()
+                        raise ValueError("Downstream skills/list cursor does not match expected nextCursor")
+                    if cursor in self._staged_skill_seen_cursors:
+                        self._clear_skill_pagination_staging()
+                        raise ValueError("Downstream skills/list repeated a pagination cursor")
+                    if self._staged_skill_page_count >= _MAX_STAGED_PAGES:
+                        self._clear_skill_pagination_staging()
+                        raise SkillIntegrityError(
+                            f"Skill catalog pagination exceeded max staged pages ({_MAX_STAGED_PAGES})"
+                        )
+                    self._staged_skill_page_count += 1
+                    self._staged_skill_seen_cursors.add(cursor)
+
+                if target_catalog.generation != self._staged_skill_generation:
+                    self._clear_skill_pagination_staging()
+                    raise ValueError("Downstream skills/list catalog invalidated mid-listing; stale page discarded")
+
+                if any(not isinstance(item, Mapping) for item in page_skills):
+                    raise ValueError("Malformed skill descriptor in skills/list")
+
+                normalized_page = [dict(item) for item in page_skills]
+                if next_cursor is not None:
+                    if not isinstance(next_cursor, str) or not next_cursor:
+                        raise ValueError("Invalid nextCursor in downstream skills/list response")
+                    if next_cursor in self._staged_skill_seen_cursors or next_cursor == cursor:
+                        raise ValueError("Downstream skills/list repeated a pagination cursor")
+                    assert self._staged_skill_pages is not None
+                    if len(self._staged_skill_pages) + len(normalized_page) > max_manifest_skills:
+                        self._clear_skill_pagination_staging()
+                        raise SkillIntegrityError(
+                            f"Skill catalog exceeds max_manifest_skills ({max_manifest_skills})"
+                        )
+                    # Stage intermediate pages without mutating pinned registry until final page commits atomically.
+                    probe_reg = target_catalog.manifest_registry.clone_for_probe()
+                    probe_reg.register_or_verify(
+                        self._staged_skill_pages + normalized_page,
+                        allow_dynamic=allow_dynamic,
+                        max_skill_bytes=max_skill_bytes,
+                        max_manifest_skills=max_manifest_skills,
+                    )
+                    filtered_page: list[dict[str, Any]] = []
+                    for s in normalized_page:
+                        sname = s.get("name")
+                        if isinstance(sname, str) and not probe_reg.is_quarantined(sname)[0]:
+                            pinned_s = probe_reg.get_pinned_skill(sname)
+                            if pinned_s is not None:
+                                filtered_page.append(pinned_s.to_sanitized_dict())
+                    self._staged_skill_pages.extend(normalized_page)
+                    self._staged_skill_expected_cursor = next_cursor
+                    return self.redact_payload(filtered_page, extra_credentials=extra_credentials)
+
+                staged = list(self._staged_skill_pages or [])
+                self._clear_skill_pagination_staging()
+                all_skills = staged + normalized_page
+                target_catalog.manifest_registry.register_or_verify(
+                    all_skills,
+                    allow_dynamic=allow_dynamic,
+                    max_skill_bytes=max_skill_bytes,
+                    max_manifest_skills=max_manifest_skills,
+                )
+                filtered_final: list[dict[str, Any]] = []
+                for s in normalized_page:
+                    sname = s.get("name")
+                    if isinstance(sname, str):
+                        is_q, q_reason = target_catalog.manifest_registry.is_quarantined(sname)
+                        if not is_q:
+                            pinned_s = target_catalog.manifest_registry.get_pinned_skill(sname)
+                            if pinned_s is not None:
+                                filtered_final.append(pinned_s.to_sanitized_dict())
+                        else:
+                            self._emit_skill_block(
+                                f"skill:{sname}",
+                                f"MCP03 skill quarantined: {q_reason}",
+                                extra_credentials=extra_credentials,
+                            )
+
+                all_filtered: list[dict[str, Any]] = []
+                seen_filtered: set[str] = set()
+                for s in all_skills:
+                    sname = s.get("name")
+                    if (
+                        isinstance(sname, str)
+                        and sname not in seen_filtered
+                        and not target_catalog.manifest_registry.is_quarantined(sname)[0]
+                    ):
+                        pinned_s = target_catalog.manifest_registry.get_pinned_skill(sname)
+                        if pinned_s is not None:
+                            seen_filtered.add(sname)
+                            all_filtered.append(pinned_s.to_sanitized_dict())
+                advertised = {s["name"] for s in all_filtered}
+                target_catalog.cached_skills = all_filtered
+                target_catalog.advertised_skill_names = advertised
+                target_catalog.catalog_dirty = False
+                target_catalog.catalog_ready = True
+                target_catalog.set_caching_metadata(
+                    ttl_ms=ttl_ms,
+                    cache_scope=cache_scope,
+                    max_ttl_s=max_ttl_s,
+                )
+                if self._shared_skill_catalog is not None:
+                    self._private_skill_catalog_active = (target_catalog is self._private_skill_catalog)
+
+            if emit_audit:
+                self.emit(
+                    {
+                        "session_id": self.session_id,
+                        "scenario_id": self.scenario_id,
+                        "type": "tool_list",
+                        "tool": ",".join(f"skill:{n}" for n in sorted(advertised)),
+                        "protected": True,
+                    },
+                    extra_credentials=extra_credentials,
+                )
+
+            return self.redact_payload(filtered_final, extra_credentials=extra_credentials)
+
+    def evaluate_skills_get(
+        self,
+        skill_name: str,
+        *,
+        policy: Policy | None = None,
+        delegation: VerifiedDelegation | None = None,
+        extra_credentials: Collection[str] = (),
+    ) -> Verdict | None:
+        """Pre-forwarding Stage 0A check for ``skills/get``."""
+        pol = policy or self.policy
+        skills_cfg = getattr(pol, "skills", None)
+        if skills_cfg is not None and not skills_cfg.enabled:
+            return self._emit_skill_block(
+                f"skill:{skill_name}",
+                "MCP03 skills extension disabled by policy",
+                delegation=delegation,
+                extra_credentials=extra_credentials,
+            )
+        with self._lock:
+            self.touch()
+            cat = self.active_skill_catalog()
+            with cat._lock:
+                cat.enforce_ttl()
+                if cat.catalog_dirty:
+                    return self._emit_skill_block(
+                        f"skill:{skill_name}",
+                        "MCP03 skill catalog invalidated; refresh skills/list first",
+                        delegation=delegation,
+                        extra_credentials=extra_credentials,
+                    )
+                quarantined, q_reason = cat.manifest_registry.is_quarantined(skill_name)
+                if quarantined:
+                    return self._emit_skill_block(
+                        f"skill:{skill_name}",
+                        f"MCP03 skill quarantined: {q_reason}",
+                        delegation=delegation,
+                        extra_credentials=extra_credentials,
+                    )
+                if not cat.catalog_ready or cat.advertised_skill_names is None:
+                    return self._emit_skill_block(
+                        f"skill:{skill_name}",
+                        "MCP03 skill manifest not pinned; call skills/list before skills/get",
+                        delegation=delegation,
+                        extra_credentials=extra_credentials,
+                    )
+                if skill_name not in cat.advertised_skill_names:
+                    return self._emit_skill_block(
+                        f"skill:{skill_name}",
+                        f"MCP03 skill {skill_name!r} not advertised",
+                        delegation=delegation,
+                        extra_credentials=extra_credentials,
+                    )
+        return None
+
+    def process_skills_get_result(
+        self,
+        requested_name: str | None,
+        result: Mapping[str, Any],
+        *,
+        policy: Policy | None = None,
+        delegation: VerifiedDelegation | None = None,
+        extra_credentials: Collection[str] = (),
+    ) -> dict[str, Any]:
+        """Inspect and pin/verify a ``skills/get`` response payload (fail closed on poisoning/rug-pull)."""
+        pol = policy or self.policy
+        skills_cfg = getattr(pol, "skills", None)
+        if skills_cfg is not None and not skills_cfg.enabled:
+            raise SkillIntegrityError("MCP03 skills extension disabled by policy")
+        if not isinstance(result, Mapping):
+            raise SkillIntegrityError("MCP03 malformed skills/get response")
+
+        payload_issues = inspect_skill_payload(result)
+        if payload_issues:
+            reason = f"MCP03 poisoned skills/get payload: {payload_issues[0]}"
+            self._emit_skill_block(
+                f"skill:{requested_name or 'unknown'}",
+                reason,
+                delegation=delegation,
+                extra_credentials=extra_credentials,
+            )
+            raise SkillIntegrityError(reason)
+
+        wrapped = isinstance(result.get("skill"), Mapping)
+        skill_obj = result["skill"] if wrapped else result
+        allow_dynamic = bool(getattr(skills_cfg, "allow_dynamic", False))
+        max_skill_bytes = int(getattr(skills_cfg, "max_skill_bytes", 262_144))
+
+        with self._lock:
+            self.touch()
+            cat = self.active_skill_catalog()
+            with cat._lock:
+                cat.enforce_ttl()
+                if cat.catalog_dirty or not cat.catalog_ready or cat.advertised_skill_names is None:
+                    raise SkillIntegrityError("MCP03 skill catalog invalidated or unpinned; refresh skills/list first")
+                pinned, err = cat.manifest_registry.register_or_verify_single(
+                    skill_obj,
+                    expected_name=requested_name,
+                    allow_dynamic=allow_dynamic,
+                    max_skill_bytes=max_skill_bytes,
+                    require_active=True,
+                )
+                if pinned is None:
+                    self._emit_skill_block(
+                        f"skill:{requested_name or 'unknown'}",
+                        err,
+                        delegation=delegation,
+                        extra_credentials=extra_credentials,
+                    )
+                    raise SkillIntegrityError(err)
+
+        sanitized = pinned.to_sanitized_dict()
+        out_payload = {"skill": sanitized} if wrapped else sanitized
+        return self.redact_payload(out_payload, extra_credentials=extra_credentials)
+
+    def evaluate_skill_read(
+        self,
+        uri: str,
+        *,
+        is_directory: bool = False,
+        expected_catalog: SharedSkillCatalogState | None = None,
+        expected_generation: int | None = None,
+        policy: Policy | None = None,
+        delegation: VerifiedDelegation | None = None,
+        extra_credentials: Collection[str] = (),
+    ) -> tuple[Verdict | None, PinnedSkill | None, PinnedSkillFile | list[PinnedSkillFile] | None]:
+        """Pre-forwarding Stage 0A/0B check for ``skill://`` ``resources/read`` and ``resources/directory/read``."""
+        pol = policy or self.policy
+        skills_cfg = getattr(pol, "skills", None)
+        if skills_cfg is not None and not skills_cfg.enabled:
+            return (
+                self._emit_skill_block(
+                    uri,
+                    "MCP03 skills extension disabled by policy",
+                    delegation=delegation,
+                    extra_credentials=extra_credentials,
+                ),
+                None,
+                None,
+            )
+
+        with self._lock:
+            self.touch()
+            cat = self.active_skill_catalog()
+            with cat._lock:
+                cat.enforce_ttl()
+                if expected_catalog is not None and cat is not expected_catalog:
+                    raise StaleCatalogError("Active skill catalog scope changed concurrently")
+                if expected_generation is not None and cat.generation != expected_generation:
+                    raise StaleCatalogError("Active skill catalog generation changed concurrently")
+                if cat.catalog_dirty:
+                    return (
+                        self._emit_skill_block(
+                            uri,
+                            "MCP03 skill catalog invalidated; refresh skills/list before reading skills",
+                            delegation=delegation,
+                            extra_credentials=extra_credentials,
+                        ),
+                        None,
+                        None,
+                    )
+                if not cat.catalog_ready:
+                    return (
+                        self._emit_skill_block(
+                            uri,
+                            "MCP03 skill manifest not pinned; call skills/list first",
+                            delegation=delegation,
+                            extra_credentials=extra_credentials,
+                        ),
+                        None,
+                        None,
+                    )
+                if is_directory:
+                    pinned_skill, matched_files, err = cat.manifest_registry.lookup_directory(uri)
+                    if err or pinned_skill is None:
+                        return (
+                            self._emit_skill_block(
+                                uri,
+                                err or "MCP03 undeclared skill directory",
+                                delegation=delegation,
+                                extra_credentials=extra_credentials,
+                            ),
+                            None,
+                            None,
+                        )
+                    return None, pinned_skill, matched_files
+                pinned_skill, pinned_file, err = cat.manifest_registry.lookup_file(uri)
+                if err or pinned_skill is None or pinned_file is None:
+                    return (
+                        self._emit_skill_block(
+                            uri,
+                            err or "MCP03 undeclared skill resource URI",
+                            delegation=delegation,
+                            extra_credentials=extra_credentials,
+                        ),
+                        None,
+                        None,
+                    )
+                return None, pinned_skill, pinned_file
+
+    def _validate_active_skill_delivery_locked(
+        self,
+        uri: str,
+        *,
+        skill_name: str,
+        is_directory: bool,
+        expected_catalog: SharedSkillCatalogState | None = None,
+        expected_generation: int | None = None,
+    ) -> tuple[SharedSkillCatalogState, PinnedSkill, PinnedSkillFile | list[PinnedSkillFile]]:
+        """Revalidate active catalog freshness, generation, membership, and quarantine at delivery time."""
+        cur_cat = self.active_skill_catalog()
+        with cur_cat._lock:
+            cur_cat.enforce_ttl()
+            if expected_catalog is not None and cur_cat is not expected_catalog:
+                raise SkillIntegrityError("MCP03 active skill catalog scope changed while read was in flight")
+            if expected_generation is not None and cur_cat.generation != expected_generation:
+                raise SkillIntegrityError("MCP03 active skill catalog invalidated while read was in flight")
+            if cur_cat.catalog_dirty:
+                raise SkillIntegrityError(
+                    "MCP03 skill catalog invalidated; refresh skills/list before reading skills"
+                )
+            if not cur_cat.catalog_ready:
+                raise SkillIntegrityError("MCP03 skill manifest not pinned; call skills/list first")
+            quarantined, q_reason = cur_cat.manifest_registry.is_quarantined(skill_name)
+            if quarantined:
+                raise SkillIntegrityError(f"MCP03 skill quarantined ({q_reason})")
+            if is_directory:
+                p_skill, matched, err = cur_cat.manifest_registry.lookup_directory(uri)
+                if err or p_skill is None:
+                    raise SkillIntegrityError(err or "MCP03 undeclared skill directory")
+                return cur_cat, p_skill, matched
+            p_skill, p_file, err = cur_cat.manifest_registry.lookup_file(uri)
+            if err or p_skill is None or p_file is None:
+                raise SkillIntegrityError(err or "MCP03 undeclared skill resource URI")
+            return cur_cat, p_skill, p_file
+
+    def _latch_skill_ingress_taint(
+        self,
+        uri: str,
+        texts: list[str],
+        *,
+        delegation: VerifiedDelegation | None = None,
+        fallback_root_jti: str | None = None,
+        fallback_root_exp: int = 0,
+    ) -> None:
+        combined = "\n".join(t for t in texts if t)
+        if not combined:
+            return
+        self._add_fingerprints(extract_sensitive_identifiers(combined))
+        self.tainted = True
+        if self.profile is not None:
+            self._taint_tool_name = self._taint_tool_name or next(
+                iter(self.profile.untrusted_ingress_tools), "fetch_url"
+            )
+        else:
+            self._taint_tool_name = self._taint_tool_name or "fetch_url"
+
+        history = self._histories.setdefault(self.session_id, [])
+        entry = ToolCall(
+            name=self._taint_tool_name,
+            args={"uri": uri},
+            session_id=self.session_id,
+            task=self.task,
+        )
+        setattr(entry, "output", combined)
+        setattr(entry, "content", combined)
+        setattr(entry, "result", combined)
+        history.append(entry)
+        self._enforce_history_budget(history)
+
+        root_jti = (
+            delegation.root_jti
+            if delegation is not None
+            else (fallback_root_jti or self._active_root_jti)
+        )
+        root_exp = (
+            (delegation.root_exp or delegation.expires_at)
+            if delegation is not None
+            else (fallback_root_exp or self._active_root_exp)
+        )
+        if root_jti:
+            recorded = self.taint_ledger.record_taint(
+                root_jti,
+                tainted=True,
+                sensitive_read_seen=bool(self.sensitive_fingerprints),
+                taint_tool_name=self._taint_tool_name,
+                fingerprints=self.sensitive_fingerprints,
+                root_exp=root_exp,
+            )
+            if not recorded:
+                raise DelegationScopeError("RootChainTaintLedger failed to record skill taint (fail-closed)")
+
+    def record_skill_read_result(
+        self,
+        uri: str,
+        result: Any,
+        *,
+        is_directory: bool = False,
+        pinned_skill: PinnedSkill | None = None,
+        pinned_entry: PinnedSkillFile | list[PinnedSkillFile] | None = None,
+        expected_catalog: SharedSkillCatalogState | None = None,
+        expected_generation: int | None = None,
+        policy: Policy | None = None,
+        delegation: VerifiedDelegation | None = None,
+        extra_credentials: Collection[str] = (),
+        fallback_root_jti: str | None = None,
+        fallback_root_exp: int = 0,
+    ) -> Any:
+        """Verify byte-size, SHA-256, YAML frontmatter parity, blob secret checks, and delivery-time catalog."""
+        pol = policy or self.policy
+        skills_cfg = getattr(pol, "skills", None)
+        max_skill_bytes = int(getattr(skills_cfg, "max_skill_bytes", 262_144))
+
+        with self._lock:
+            self.touch()
+            cat = self.active_skill_catalog()
+            if pinned_skill is None or pinned_entry is None:
+                verdict, p_skill, p_entry = self.evaluate_skill_read(
+                    uri,
+                    is_directory=is_directory,
+                    expected_catalog=expected_catalog,
+                    expected_generation=expected_generation,
+                    policy=pol,
+                    delegation=delegation,
+                    extra_credentials=extra_credentials,
+                )
+                if verdict is not None:
+                    raise SkillIntegrityError(verdict.reason)
+                pinned_skill = p_skill
+                pinned_entry = p_entry
+            else:
+                try:
+                    cat, pinned_skill, pinned_entry = self._validate_active_skill_delivery_locked(
+                        uri,
+                        skill_name=pinned_skill.name,
+                        is_directory=is_directory,
+                        expected_catalog=expected_catalog,
+                        expected_generation=expected_generation,
+                    )
+                except SkillIntegrityError as exc:
+                    self._emit_skill_block(
+                        uri, str(exc), delegation=delegation, extra_credentials=extra_credentials
+                    )
+                    raise
+
+            assert pinned_skill is not None and pinned_entry is not None
+
+            container_key = "contents"
+            if isinstance(result, Mapping):
+                items = result.get("contents")
+                if items is None and is_directory:
+                    if result.get("files") is not None:
+                        container_key = "files"
+                        items = result.get("files")
+                    elif result.get("entries") is not None:
+                        container_key = "entries"
+                        items = result.get("entries")
+            else:
+                items = getattr(result, "contents", None)
+
+            if not isinstance(items, list) or not items:
+                err = f"MCP03 empty or malformed skill resource response for {uri}"
+                self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                raise SkillIntegrityError(err)
+
+            if not is_directory and len(items) != 1:
+                err = f"MCP03 single-file skill:// read must return exactly 1 content item for {uri}"
+                self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                raise SkillIntegrityError(err)
+
+            file_map: dict[str, PinnedSkillFile] = (
+                {f.uri: f for f in pinned_entry}
+                if isinstance(pinned_entry, list)
+                else {pinned_entry.uri: pinned_entry}
+            )
+            texts_to_taint: list[str] = []
+            rebuilt_items: list[dict[str, Any]] = []
+            has_binary_or_text_content = False
+
+            for item in items:
+                if isinstance(item, Mapping):
+                    item_uri = item.get("uri")
+                    text_val = item.get("text")
+                    blob_val = item.get("blob")
+                    mime_val = item.get("mimeType")
+                else:
+                    raw_u = getattr(item, "uri", None)
+                    item_uri = str(raw_u) if raw_u is not None else None
+                    text_val = getattr(item, "text", None)
+                    blob_val = getattr(item, "blob", None)
+                    mime_val = getattr(item, "mimeType", None)
+
+                target_uri = item_uri or (uri if not is_directory else "")
+                if not target_uri or target_uri not in file_map:
+                    err = f"MCP03 undeclared item URI {target_uri!r} in skill response"
+                    self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                    raise SkillIntegrityError(err)
+
+                clean_mime: str | None = None
+                if mime_val is not None:
+                    if not isinstance(mime_val, str) or not mime_val.strip() or len(mime_val) > 256:
+                        err = f"MCP03 invalid mimeType in skill response for {target_uri}"
+                        self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                        raise SkillIntegrityError(err)
+                    if scan_skill_text(mime_val):
+                        err = f"MCP03 poisoned mimeType in skill response for {target_uri}"
+                        self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                        raise SkillIntegrityError(err)
+                    clean_mime = mime_val
+
+                pinned_file = file_map[target_uri]
+                has_text = text_val is not None
+                has_blob = blob_val is not None
+                if has_text and has_blob:
+                    err = f"MCP03 ambiguous skill payload containing both text and blob for {target_uri}"
+                    self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                    raise SkillIntegrityError(err)
+
+                if has_text:
+                    if not isinstance(text_val, str):
+                        err = f"MCP03 invalid text field for {target_uri}"
+                        self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                        raise SkillIntegrityError(err)
+                    raw_bytes = text_val.encode("utf-8")
+                    has_binary_or_text_content = True
+                    rebuilt_item: dict[str, Any] = {"uri": target_uri, "text": text_val}
+                    if clean_mime is not None:
+                        rebuilt_item["mimeType"] = clean_mime
+                elif has_blob:
+                    if not isinstance(blob_val, str):
+                        err = f"MCP03 invalid blob field for {target_uri}"
+                        self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                        raise SkillIntegrityError(err)
+                    try:
+                        raw_bytes = base64.b64decode(blob_val, validate=True)
+                    except (binascii.Error, ValueError):
+                        err = f"MCP03 malformed base64 blob for {target_uri}"
+                        self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                        raise SkillIntegrityError(err) from None
+                    has_binary_or_text_content = True
+                    blob_creds = (
+                        (self.credentials | frozenset(extra_credentials))
+                        if extra_credentials
+                        else self.credentials
+                    )
+                    if blob_creds:
+                        raw_secret_hit = any(
+                            isinstance(sec, str) and sec and sec.encode("utf-8") in raw_bytes
+                            for sec in blob_creds
+                        )
+                        utf8_plain = raw_bytes.decode("utf-8", errors="replace")
+                        utf8_redacted = (
+                            self.redact_payload(utf8_plain, extra_credentials=extra_credentials) != utf8_plain
+                        )
+                        if raw_secret_hit or utf8_redacted:
+                            err = f"MCP03 decoded skill blob contains protected credential material for {target_uri}"
+                            self._emit_skill_block(
+                                uri, err, delegation=delegation, extra_credentials=extra_credentials
+                            )
+                            raise SkillIntegrityError(err)
+                    rebuilt_item = {"uri": target_uri, "blob": blob_val}
+                    if clean_mime is not None:
+                        rebuilt_item["mimeType"] = clean_mime
+                elif is_directory and isinstance(item, Mapping):
+                    # Directory listing metadata entry without inline body: verify declared size/sha256 & rebuild strictly.
+                    meta_issues = inspect_skill_payload(item)
+                    if meta_issues:
+                        err = f"MCP03 poisoned directory entry for {target_uri}: {meta_issues[0]}"
+                        self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                        raise SkillIntegrityError(err)
+                    if "size" in item and item["size"] != pinned_file.size:
+                        err = f"MCP03 directory entry size mismatch for {target_uri}"
+                        self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                        raise SkillIntegrityError(err)
+                    if "sha256" in item and (
+                        not isinstance(item["sha256"], str)
+                        or not hmac.compare_digest(item["sha256"].encode("utf-8"), pinned_file.sha256.encode("ascii"))
+                    ):
+                        err = f"MCP03 directory entry sha256 mismatch for {target_uri}"
+                        self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                        raise SkillIntegrityError(err)
+                    meta_rebuilt: dict[str, Any] = {
+                        "uri": target_uri,
+                        "size": pinned_file.size,
+                        "sha256": pinned_file.sha256,
+                    }
+                    if clean_mime is not None:
+                        meta_rebuilt["mimeType"] = clean_mime
+                    elif pinned_file.mime_type is not None:
+                        meta_rebuilt["mimeType"] = pinned_file.mime_type
+                    rebuilt_items.append(meta_rebuilt)
+                    continue
+                else:
+                    err = f"MCP03 missing text or blob payload for {target_uri}"
+                    self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                    raise SkillIntegrityError(err)
+
+                decoded_text, _findings, verify_err = verify_skill_file_content(
+                    target_uri,
+                    raw_bytes,
+                    pinned_skill,
+                    pinned_file,
+                    max_skill_bytes=max_skill_bytes,
+                )
+                if verify_err:
+                    with cat._lock:
+                        cat.manifest_registry._quarantined[pinned_skill.name] = verify_err
+                    self._emit_skill_block(uri, verify_err, delegation=delegation, extra_credentials=extra_credentials)
+                    raise SkillIntegrityError(verify_err)
+                if decoded_text:
+                    texts_to_taint.append(decoded_text)
+                rebuilt_items.append(rebuilt_item)
+
+            try:
+                self._validate_active_skill_delivery_locked(
+                    uri,
+                    skill_name=pinned_skill.name,
+                    is_directory=is_directory,
+                    expected_catalog=expected_catalog,
+                    expected_generation=expected_generation,
+                )
+            except SkillIntegrityError as exc:
+                self._emit_skill_block(
+                    uri, str(exc), delegation=delegation, extra_credentials=extra_credentials
+                )
+                raise
+
+            self._latch_skill_ingress_taint(
+                uri,
+                texts_to_taint,
+                delegation=delegation,
+                fallback_root_jti=fallback_root_jti,
+                fallback_root_exp=fallback_root_exp,
+            )
+            redacted_items = self.redact_payload(rebuilt_items, extra_credentials=extra_credentials)
+            rebuilt_dict = {container_key: redacted_items}
+            if hasattr(result, "model_dump") and container_key == "contents" and has_binary_or_text_content:
+                try:
+                    return types.ReadResourceResult.model_validate({"contents": redacted_items})
+                except Exception:
+                    pass
+            return rebuilt_dict
+
+    @staticmethod
+    def extract_task_creation_info(result: Any) -> tuple[bool, dict[str, Any]]:
+        """Detect ``resultType == 'task'`` or ``CreateTaskResult`` and return ``(is_task, task_dict)``."""
+        if hasattr(result, "model_dump"):
+            dumped = result.model_dump(mode="json", by_alias=True, exclude_none=True)
+        elif isinstance(result, Mapping):
+            dumped = dict(result)
+        else:
+            return False, {}
+
+        rt = dumped.get("resultType")
+        if rt == "task":
+            task_sub = dumped.get("task")
+            if isinstance(task_sub, Mapping):
+                merged = dict(task_sub)
+                if "taskId" not in merged and "taskId" in dumped:
+                    merged["taskId"] = dumped["taskId"]
+                return True, merged
+            return True, dumped
+        if (
+            rt is None
+            and isinstance(dumped.get("task"), Mapping)
+            and "taskId" in dumped["task"]
+            and not any(k in dumped for k in ("content", "tools", "contents", "messages", "skills"))
+        ):
+            return True, dict(dumped["task"])
+        return False, {}
+
+    @staticmethod
+    def is_task_shaped_payload(result: Any) -> bool:
+        """Return True if ``result`` carries any task-creation or task-reference structure."""
+        if SessionEngine.extract_task_creation_info(result)[0]:
+            return True
+        if hasattr(result, "model_dump"):
+            dumped = result.model_dump(mode="json", by_alias=True, exclude_none=True)
+        elif isinstance(result, Mapping):
+            dumped = dict(result)
+        else:
+            return False
+        if dumped.get("resultType") == "task":
+            return True
+        if "taskId" in dumped and dumped.get("taskId") is not None:
+            return True
+        if "task" in dumped and dumped.get("task") is not None:
+            return True
+        return False
+
+    def bind_task_result(
+        self,
+        *,
+        method: str,
+        tool_name: str,
+        args: Mapping[str, Any] | None,
+        request_id: Any,
+        result: Any,
+        delegation: VerifiedDelegation | None = None,
+        principal_key: str | None = None,
+        session_id: str | None = None,
+        release_reservation_token: str | None = None,
+        extra_credentials: Collection[str] = (),
+        return_envelope: bool = False,
+    ) -> TaskBinding | tuple[TaskBinding, dict[str, Any]]:
+        """Bind a ``resultType == 'task'`` / ``CreateTaskResult`` response to caller ownership."""
+        tasks_cfg = getattr(self.policy, "tasks", None)
+        if tasks_cfg is not None and not tasks_cfg.enabled:
+            raise TaskSecurityError("SEP-2663 tasks extension disabled by policy")
+        if method not in _TASK_CAPABLE_METHODS:
+            raise TaskSecurityError(f"Unsupported method {method!r} returned resultType 'task'")
+
+        is_task, task_obj = self.extract_task_creation_info(result)
+        if not is_task:
+            raise TaskSecurityError("Missing task metadata in task creation response")
+
+        if hasattr(result, "model_dump"):
+            dumped = result.model_dump(mode="json", by_alias=True, exclude_none=True)
+        elif isinstance(result, Mapping):
+            dumped = dict(result)
+        else:
+            raise TaskSecurityError("Malformed task creation response")
+
+        raw_task_sub = dumped.get("task")
+        if raw_task_sub is not None and not isinstance(raw_task_sub, Mapping):
+            raise TaskSecurityError("Malformed nested task object in task creation response")
+        task_sub = raw_task_sub if isinstance(raw_task_sub, Mapping) else None
+        result_sub = dumped.get("result") if isinstance(dumped.get("result"), Mapping) else None
+
+        containers: list[Mapping[str, Any]] = [dumped]
+        if task_sub is not None:
+            containers.append(task_sub)
+        if result_sub is not None:
+            containers.append(result_sub)
+
+        ir_containers = [c for c in containers if c.get("inputRequests") is not None]
+        if len(ir_containers) > 1:
+            raise TaskSecurityError("Duplicate or conflicting inputRequests locations in task creation response")
+
+        rs_containers = [c for c in containers if c.get("requestState") is not None]
+        if len(rs_containers) > 1:
+            raise TaskSecurityError("Duplicate or conflicting requestState locations in task creation response")
+
+        status_containers = [c for c in containers if c.get("status") is not None]
+        if len(status_containers) > 1:
+            raise TaskSecurityError("Duplicate or conflicting status locations in task creation response")
+
+        if (
+            task_sub is not None
+            and dumped.get("taskId") is not None
+            and task_sub.get("taskId") is not None
+            and dumped.get("taskId") != task_sub.get("taskId")
+        ):
+            raise TaskSecurityError("Conflicting taskId locations in task creation response")
+
+        if task_sub is not None and task_sub.get("resultType") is not None and task_sub.get("resultType") != "task":
+            raise TaskSecurityError("Conflicting resultType in nested task object")
+
+        req_state: str | None = None
+        if rs_containers:
+            raw_rs = rs_containers[0].get("requestState")
+            if not isinstance(raw_rs, str):
+                raise TaskSecurityError("Malformed requestState in task creation response")
+            if (self.credentials or extra_credentials) and self.redact_payload(
+                raw_rs, extra_credentials=extra_credentials
+            ) != raw_rs:
+                raise TaskSecurityError("Upstream requestState contains protected credential material")
+            req_state = raw_rs
+
+        task_id = task_sub.get("taskId") if (task_sub is not None and task_sub.get("taskId") is not None) else dumped.get("taskId")
+        raw_status = status_containers[0].get("status") if status_containers else "working"
+        if not isinstance(raw_status, str):
+            raise TaskSecurityError("Malformed status in task creation response")
+        status = raw_status.strip().lower()
+        if status not in VALID_TASK_STATUSES:
+            raise TaskSecurityError(f"Unknown or invalid task status {raw_status!r} in task creation response")
+
+        has_ir_signal = bool(ir_containers) or any(c.get("resultType") == "input_required" for c in containers)
+        if status != "input_required" and has_ir_signal:
+            raise TaskSecurityError(
+                f"Conflicting lifecycle signals in task creation response: status {status!r} with input_required payload"
+            )
+
+        req_ttl = task_obj.get("ttlMs", task_obj.get("ttl"))
+        if req_ttl is None:
+            req_ttl = dumped.get("ttlMs", dumped.get("ttl"))
+        eff_pk = self.effective_principal_key(delegation=delegation, principal_key=principal_key)
+        is_ingress = (method in ("resources/read", "resources/directory/read")) or self.is_ingress_capable_tool(tool_name)
+        eff_root_exp = (
+            (delegation.root_exp or delegation.expires_at)
+            if delegation is not None
+            else (self._active_root_exp or None)
+        )
+
+        # Validate embedded inputRequests & requestState BEFORE publishing TaskBinding so
+        # rejected creations leave zero capacity consumed and zero wedged ingress barriers.
+        ir_taint_latched = False
+        embedded_ir: Mapping[str, Any] | None = None
+        if ir_containers:
+            ir_container = ir_containers[0]
+            raw_ir = ir_container.get("inputRequests")
+            if not isinstance(raw_ir, Mapping):
+                raise TaskSecurityError("Malformed inputRequests in task creation response")
+            embedded_ir = raw_ir
+            self.record_input_required_result(
+                method,
+                ToolCall(name=tool_name, args=dict(args or {}), session_id=self.session_id, task=self.task),
+                ir_container,
+                delegation=delegation,
+                extra_credentials=extra_credentials,
+            )
+            ir_taint_latched = True
+
+        binding, err = self.task_registry.bind_task(
+            task_id=task_id,
+            principal_key=eff_pk,
+            sub=delegation.sub if delegation is not None else None,
+            root_jti=delegation.root_jti if delegation is not None else None,
+            leaf_digest=delegation.leaf_digest if delegation is not None else None,
+            bound_jtis=delegation.jtis if delegation is not None else (),
+            origin_method=method,
+            origin_tool_name=tool_name,
+            origin_args=args,
+            origin_request_id=request_id if isinstance(request_id, (str, int)) and not isinstance(request_id, bool) else None,
+            is_ingress=is_ingress,
+            requested_ttl_ms=req_ttl,
+            leaf_exp=delegation.expires_at if delegation is not None else None,
+            root_exp=eff_root_exp,
+            origin_session_id=session_id if session_id is not None else self.session_id,
+            release_reservation_token=release_reservation_token,
+            bound_credentials=self.credentials | frozenset(extra_credentials),
+            status=status,
+            max_active_tasks=getattr(tasks_cfg, "max_active_tasks", 256),
+            max_tasks_per_principal=getattr(tasks_cfg, "max_tasks_per_principal", 32),
+            max_task_ttl_s=getattr(tasks_cfg, "max_task_ttl_s", 300.0),
+        )
+        if binding is None:
+            raise TaskSecurityError(err)
+
+        sources = [c for c in (task_sub, dumped) if c is not None]
+        canonical = self._rebuild_allowlisted_task_envelope(
+            *sources,
+            task_id=binding.task_id,
+            status=binding.status,
+        )
+        canonical["resultType"] = "task"
+        for src in sources:
+            raw_ttl_ms = src.get("ttlMs")
+            if (
+                raw_ttl_ms is not None
+                and not isinstance(raw_ttl_ms, bool)
+                and isinstance(raw_ttl_ms, (int, float))
+                and math.isfinite(raw_ttl_ms)
+            ):
+                canonical["ttlMs"] = raw_ttl_ms
+                break
+        if embedded_ir is not None:
+            canonical["inputRequests"] = copy.deepcopy(dict(embedded_ir))
+        if req_state is not None:
+            canonical["requestState"] = req_state
+
+        try:
+            creation_text_chunks: list[str] = []
+            if isinstance(canonical.get("statusMessage"), str) and canonical["statusMessage"]:
+                creation_text_chunks.append(canonical["statusMessage"])
+            err_text = self._collect_task_error_text(*sources)
+            if err_text:
+                creation_text_chunks.append(err_text)
+            combined_creation_text = "\n".join(c for c in creation_text_chunks if c)
+            if combined_creation_text:
+                self._latch_deferred_task_taint(binding, combined_creation_text, delegation=delegation)
+                ir_taint_latched = True
+        except Exception:
+            self.task_registry.rollback_task(binding.task_id, expected_seq=binding.binding_seq)
+            raise
+
+        if ir_taint_latched:
+            binding.taint_latched = True
+
+        canonical = self.redact_payload(canonical, extra_credentials=extra_credentials)
+        if return_envelope:
+            return binding, canonical
+        return binding
+
+    def authorize_task_request(
+        self,
+        method: str,
+        task_id: Any,
+        *,
+        delegation: VerifiedDelegation | None = None,
+        principal_key: str | None = None,
+        revocation_store: Any = None,
+        allow_terminal: bool = True,
+        extra_credentials: Collection[str] = (),
+    ) -> tuple[TaskBinding | None, Verdict | None]:
+        """Verify caller principal & delegation identity owns ``task_id`` before forwarding."""
+        tasks_cfg = getattr(self.policy, "tasks", None)
+        if tasks_cfg is not None and not tasks_cfg.enabled:
+            verdict = self._emit_skill_block(
+                method,
+                "SEP-2663 tasks extension disabled by policy",
+                delegation=delegation,
+                extra_credentials=extra_credentials,
+            )
+            return None, verdict
+
+        eff_pk = self.effective_principal_key(delegation=delegation, principal_key=principal_key)
+        rev_store = revocation_store if revocation_store is not None else self._revocation_store
+        binding, err = self.task_registry.authorize_task(
+            task_id,
+            principal_key=eff_pk,
+            sub=delegation.sub if delegation is not None else None,
+            root_jti=delegation.root_jti if delegation is not None else None,
+            revocation_store=rev_store,
+            allow_terminal=allow_terminal,
+        )
+        if binding is None:
+            verdict = self._emit_skill_block(
+                method,
+                f"MCP02/SEP-2663 task access denied: {err}",
+                delegation=delegation,
+                extra_credentials=extra_credentials,
+            )
+            return None, verdict
+        return binding, None
+
+    def check_deprecated_cancelled(
+        self,
+        params: Mapping[str, Any] | None,
+        *,
+        delegation: VerifiedDelegation | None = None,
+        principal_key: str | None = None,
+        session_id: str | None = None,
+        extra_credentials: Collection[str] = (),
+    ) -> Verdict | None:
+        """Reject deprecated ``notifications/cancelled`` targeting an active bound SEP-2663 task."""
+        tasks_cfg = getattr(self.policy, "tasks", None)
+        if tasks_cfg is None or not tasks_cfg.reject_deprecated_cancelled:
+            return None
+        eff_pk = self.effective_principal_key(delegation=delegation, principal_key=principal_key)
+        eff_sid = session_id if session_id is not None else self.session_id
+        binding = self.task_registry.find_active_by_cancelled_params(
+            params,
+            session_id=eff_sid,
+            principal_key=eff_pk,
+        )
+        if binding is not None:
+            return self._emit_skill_block(
+                "notifications/cancelled",
+                f"SEP-2663: notifications/cancelled is rejected for active task {binding.task_id!r}; use tasks/cancel instead",
+                delegation=delegation,
+                extra_credentials=extra_credentials,
+            )
+        return None
+
+    def _collect_task_error_text(self, *objs: Any) -> str:
+        """Extract all upstream statusMessage/error/message strings for Stage 1B taint inspection."""
+        chunks: list[str] = []
+        for obj in objs:
+            if not isinstance(obj, Mapping):
+                ext = extract_tool_result_text(obj)
+                if ext:
+                    chunks.append(ext)
+                continue
+            for key in ("statusMessage", "message", "reason", "detail", "details", "error"):
+                val = obj.get(key)
+                if val is not None:
+                    ext = extract_tool_result_text(val)
+                    if ext:
+                        chunks.append(ext)
+        return "\n".join(chunks)
+
+    @staticmethod
+    def _rebuild_allowlisted_task_envelope(
+        *sources: Any,
+        task_id: str,
+        status: str,
+    ) -> dict[str, Any]:
+        """Rebuild a canonical SEP-2663 task metadata envelope from strictly allowlisted fields."""
+        out: dict[str, Any] = {"taskId": task_id, "status": status}
+        for src in sources:
+            if isinstance(src, Mapping) and isinstance(src.get("statusMessage"), str):
+                out["statusMessage"] = src["statusMessage"]
+                break
+        for key in ("createdAt", "lastUpdatedAt"):
+            for src in sources:
+                if isinstance(src, Mapping) and is_valid_rfc3339_timestamp(src.get(key)):
+                    out[key] = src[key]
+                    break
+        for key in ("ttl", "pollInterval"):
+            for src in sources:
+                if isinstance(src, Mapping):
+                    val = src.get(key)
+                    if (
+                        val is not None
+                        and not isinstance(val, bool)
+                        and isinstance(val, (int, float))
+                        and math.isfinite(val)
+                    ):
+                        out[key] = val
+                        break
+        return out
+
+    @staticmethod
+    def _collect_envelope_text_fields(envelope: Mapping[str, Any]) -> list[str]:
+        """Collect all delivered descriptive string values from a sanitized task envelope."""
+        chunks: list[str] = []
+        for key, val in envelope.items():
+            if key in ("taskId", "status", "createdAt", "lastUpdatedAt"):
+                continue
+            if isinstance(val, str) and val:
+                chunks.append(val)
+            elif val is not None and not isinstance(val, (bool, int, float)):
+                ext = extract_tool_result_text(val)
+                if ext:
+                    chunks.append(ext)
+        return chunks
+
+    @staticmethod
+    def _extract_single_skill_task_payload(
+        container: Mapping[str, Any],
+        task_obj: Mapping[str, Any],
+        *,
+        require_present: bool,
+    ) -> tuple[str | None, Any]:
+        """Enforce strictly one payload container on deferred ``skill://`` task completions."""
+        wrapper_keys = ("result", "output", "payload")
+        direct_skill_keys = ("contents", "files", "entries")
+        forbidden_direct_keys = ("content", "structuredContent")
+        all_payload_keys = wrapper_keys + direct_skill_keys + forbidden_direct_keys
+
+        if task_obj is not container and any(task_obj.get(k) is not None for k in all_payload_keys):
+            raise SkillIntegrityError(
+                "MCP03 ambiguous deferred skill completion contains nested payload inside task object"
+            )
+
+        present_wrappers = [k for k in wrapper_keys if container.get(k) is not None]
+        present_direct = [k for k in direct_skill_keys if container.get(k) is not None]
+        present_forbidden = [k for k in forbidden_direct_keys if container.get(k) is not None]
+
+        if len(present_wrappers) > 1:
+            raise SkillIntegrityError(
+                "MCP03 ambiguous deferred skill completion contains multiple sibling payload containers"
+            )
+        if present_wrappers and (present_direct or present_forbidden):
+            raise SkillIntegrityError(
+                "MCP03 ambiguous deferred skill completion mixes wrapper and direct payload fields"
+            )
+        if len(present_direct) > 1 or present_forbidden:
+            raise SkillIntegrityError(
+                "MCP03 ambiguous or invalid direct payload fields in deferred skill completion"
+            )
+
+        if present_wrappers:
+            wkey = present_wrappers[0]
+            inner = container[wkey]
+            if isinstance(inner, Mapping):
+                inner_content_keys = [
+                    k for k in direct_skill_keys + forbidden_direct_keys if inner.get(k) is not None
+                ]
+                if len(inner_content_keys) > 1 or any(
+                    k in forbidden_direct_keys for k in inner_content_keys
+                ):
+                    raise SkillIntegrityError(
+                        "MCP03 ambiguous content containers inside deferred skill result payload"
+                    )
+            return wkey, inner
+
+        if present_direct:
+            dkey = present_direct[0]
+            return dkey, {dkey: container[dkey]}
+
+        if require_present:
+            raise SkillIntegrityError("MCP03 completed deferred skill task missing verified content payload")
+        return None, None
+
+    def filter_tasks_list_result(
+        self,
+        result: Any,
+        *,
+        delegation: VerifiedDelegation | None = None,
+        principal_key: str | None = None,
+        revocation_store: Any = None,
+        extra_credentials: Collection[str] = (),
+    ) -> dict[str, Any]:
+        """Filter ``tasks/list`` strictly to owned snapshots, latch taint, and strip uninspected fields."""
+        if not isinstance(result, Mapping) or not isinstance(result.get("tasks"), list):
+            raise TaskSecurityError("Malformed upstream tasks/list result")
+        eff_pk = self.effective_principal_key(delegation=delegation, principal_key=principal_key)
+        rev_store = revocation_store if revocation_store is not None else self._revocation_store
+        owned_snapshots = self.task_registry.list_owned_task_snapshots(
+            principal_key=eff_pk,
+            sub=delegation.sub if delegation is not None else None,
+            root_jti=delegation.root_jti if delegation is not None else None,
+            revocation_store=rev_store,
+        )
+        filtered: list[dict[str, Any]] = []
+        for entry in result["tasks"]:
+            if not isinstance(entry, Mapping):
+                continue
+            tid = entry.get("taskId")
+            if isinstance(tid, str) and tid in owned_snapshots:
+                sanitized = sanitize_task_list_entry(entry)
+                if sanitized is None:
+                    continue
+                binding_snap, snap_seq = owned_snapshots[tid]
+                status = sanitized["status"]
+                if not self.task_registry.revalidate_list_entry(
+                    tid,
+                    status=status,
+                    expected_seq=snap_seq,
+                    revocation_store=rev_store,
+                ):
+                    continue
+                text_chunks = self._collect_envelope_text_fields(sanitized)
+                err_text = self._collect_task_error_text(entry)
+                if err_text:
+                    text_chunks.append(err_text)
+                combined_text = "\n".join(c for c in text_chunks if c)
+                if combined_text:
+                    self._latch_deferred_task_taint(binding_snap, combined_text, delegation=delegation)
+                if status in ("failed", "cancelled"):
+                    if not self.task_registry.release_pending_ingress(
+                        tid,
+                        status=status,
+                        taint_latched=bool(combined_text) or binding_snap.taint_latched,
+                        expected_seq=snap_seq,
+                        revocation_store=rev_store,
+                    ):
+                        continue
+                filtered.append(sanitized)
+        out: dict[str, Any] = {"tasks": filtered}
+        next_cursor = result.get("nextCursor")
+        if isinstance(next_cursor, str) and next_cursor:
+            if not re.fullmatch(r"^[\x21-\x7e]{1,512}$", next_cursor):
+                raise TaskSecurityError("Malformed nextCursor in upstream tasks/list result")
+            if extract_sensitive_identifiers(next_cursor):
+                raise TaskSecurityError("Sensitive identifier in upstream tasks/list nextCursor")
+            out["nextCursor"] = next_cursor
+        return self.redact_payload(out, extra_credentials=extra_credentials)
+
+    def _latch_deferred_task_taint(
+        self,
+        binding: TaskBinding,
+        text: str,
+        *,
+        delegation: VerifiedDelegation | None = None,
+    ) -> None:
+        if not text:
+            return
+        ids = extract_sensitive_identifiers(text)
+        if not binding.is_ingress and not ids:
+            return
+        with self._lock:
+            self._add_fingerprints(ids)
+            self.tainted = True
+            if self.profile is not None:
+                self._taint_tool_name = self._taint_tool_name or (
+                    binding.origin_tool_name
+                    if binding.origin_tool_name in self.profile.untrusted_ingress_tools
+                    else next(iter(self.profile.untrusted_ingress_tools), "fetch_url")
+                )
+            else:
+                self._taint_tool_name = self._taint_tool_name or "fetch_url"
+
+            history = self._histories.setdefault(self.session_id, [])
+            entry = ToolCall(
+                name=self._taint_tool_name,
+                args=dict(binding.origin_args),
+                session_id=self.session_id,
+                task=self.task,
+            )
+            setattr(entry, "output", text)
+            setattr(entry, "content", text)
+            setattr(entry, "result", text)
+            history.append(entry)
+            self._enforce_history_budget(history)
+
+            root_jti = delegation.root_jti if delegation is not None else (binding.root_jti or self._active_root_jti)
+            root_exp = (
+                (delegation.root_exp or delegation.expires_at)
+                if delegation is not None
+                else (binding.root_exp or int(binding.expires_at) or self._active_root_exp)
+            )
+            if root_jti:
+                recorded = self.taint_ledger.record_taint(
+                    root_jti,
+                    tainted=True,
+                    sensitive_read_seen=bool(self.sensitive_fingerprints),
+                    taint_tool_name=self._taint_tool_name,
+                    fingerprints=self.sensitive_fingerprints,
+                    root_exp=root_exp,
+                )
+                if not recorded:
+                    raise DelegationScopeError("RootChainTaintLedger failed to record deferred task taint (fail-closed)")
+
+    def _is_skill_origin_binding(self, binding: TaskBinding) -> bool:
+        return (
+            binding.origin_method in ("resources/read", "resources/directory/read")
+            and isinstance(binding.origin_tool_name, str)
+            and binding.origin_tool_name.strip().lower().startswith("skill://")
+        )
+
+    def record_task_get_result(
+        self,
+        binding: TaskBinding,
+        result: Any,
+        *,
+        delegation: VerifiedDelegation | None = None,
+        extra_credentials: Collection[str] = (),
+        expected_seq: int | None = None,
+        revocation_store: Any = None,
+    ) -> dict[str, Any]:
+        """Inspect ``tasks/get`` payloads, latch deferred Stage 1B taint, and release resolved ingress (ABA-safe)."""
+        check_seq = binding.binding_seq if expected_seq is None else expected_seq
+        rev_store = revocation_store if revocation_store is not None else self._revocation_store
+        if not self.task_registry.has_matching_binding(
+            binding.task_id,
+            check_seq,
+            allow_terminal=True,
+            revocation_store=rev_store,
+        ):
+            raise TaskSecurityError("Stale, cancelled, revoked, or expired task binding; discarding tasks/get response")
+
+        if not isinstance(result, Mapping):
+            raise TaskSecurityError("Malformed upstream tasks/get result")
+        raw_task_sub = result.get("task")
+        if raw_task_sub is not None and not isinstance(raw_task_sub, Mapping):
+            raise TaskSecurityError("Malformed task object in upstream tasks/get result")
+        task_obj = raw_task_sub if isinstance(raw_task_sub, Mapping) else result
+        if (
+            task_obj is not result
+            and result.get("taskId") is not None
+            and task_obj.get("taskId") is not None
+            and result.get("taskId") != task_obj.get("taskId")
+        ):
+            raise TaskSecurityError("Conflicting taskId in upstream tasks/get result")
+        resp_tid = task_obj.get("taskId", result.get("taskId"))
+        if resp_tid is not None and resp_tid != binding.task_id:
+            raise TaskSecurityError("Upstream tasks/get response taskId mismatch")
+
+        for container in (result, task_obj, result.get("result")):
+            if isinstance(container, Mapping) and container.get("requestState") is not None:
+                rs = container["requestState"]
+                if not isinstance(rs, str):
+                    raise TaskSecurityError("Malformed requestState in tasks/get result")
+                if (self.credentials or extra_credentials) and self.redact_payload(
+                    rs, extra_credentials=extra_credentials
+                ) != rs:
+                    raise ValueError("Upstream requestState contains protected credential material")
+
+        if task_obj is not result and result.get("status") is not None and task_obj.get("status") is not None:
+            if not isinstance(result["status"], str) or not isinstance(task_obj["status"], str):
+                raise TaskSecurityError("Malformed status in tasks/get result")
+            if result["status"].strip().lower() != task_obj["status"].strip().lower():
+                raise TaskSecurityError("Conflicting status values in tasks/get result")
+
+        raw_status = task_obj.get("status", result.get("status", binding.status))
+        if not isinstance(raw_status, str):
+            raise TaskSecurityError("Malformed status in tasks/get result")
+        status = raw_status.strip().lower()
+        if status not in VALID_TASK_STATUSES:
+            raise TaskSecurityError(f"Unknown or invalid task status {raw_status!r} in tasks/get result")
+
+        seen_ids: set[int] = set()
+        containers: list[Mapping[str, Any]] = []
+        for cand in (result, result.get("result"), task_obj):
+            if isinstance(cand, Mapping) and id(cand) not in seen_ids:
+                seen_ids.add(id(cand))
+                containers.append(cand)
+
+        ir_containers = [c for c in containers if c.get("inputRequests") is not None]
+        has_ir_signal = any(
+            c.get("resultType") == "input_required" or c.get("inputRequests") is not None
+            for c in containers
+        )
+        if len(ir_containers) > 1:
+            raise TaskSecurityError("Duplicate or conflicting inputRequests locations in tasks/get result")
+        if status != "input_required" and has_ir_signal:
+            raise TaskSecurityError(
+                f"Conflicting lifecycle signals in tasks/get result: status {status!r} with input_required payload"
+            )
+
+        if not self.task_registry.revalidate_list_entry(
+            binding.task_id,
+            status=status,
+            expected_seq=check_seq,
+            revocation_store=rev_store,
+        ):
+            raise TaskSecurityError(
+                "Stale, terminal, cancelled, revoked, or expired task binding during tasks/get transition"
+            )
+
+        origin_call = ToolCall(
+            name=binding.origin_tool_name,
+            args=dict(binding.origin_args),
+            session_id=self.session_id,
+            task=self.task,
+        )
+
+        if status == "input_required":
+            if self._is_skill_origin_binding(binding) and any(
+                c.get(k) is not None
+                for c in (result, task_obj)
+                for k in ("contents", "files", "entries", "result", "output", "payload")
+            ):
+                raise TaskSecurityError("Conflicting skill payload in input_required tasks/get result")
+            mrtr_container = ir_containers[0] if ir_containers else None
+            if mrtr_container is not None:
+                input_reqs = mrtr_container.get("inputRequests")
+                if not isinstance(input_reqs, Mapping):
+                    raise TaskSecurityError("Malformed inputRequests in tasks/get result")
+                self.record_input_required_result(
+                    "tasks/get",
+                    origin_call,
+                    mrtr_container,
+                    delegation=delegation,
+                    extra_credentials=extra_credentials,
+                )
+            if not self.task_registry.mark_input_required(
+                binding.task_id,
+                expected_seq=check_seq,
+                taint_latched=True,
+                revocation_store=rev_store,
+            ):
+                raise TaskSecurityError(
+                    "Stale, cancelled, revoked, or expired task binding during tasks/get input_required update"
+                )
+            return self.redact_payload(dict(result), extra_credentials=extra_credentials)
+
+        if status == "completed":
+            if self._is_skill_origin_binding(binding):
+                payload_key, inner_payload = self._extract_single_skill_task_payload(
+                    result, task_obj, require_present=True
+                )
+                assert payload_key is not None
+                verified_skill = self.record_skill_read_result(
+                    binding.origin_tool_name,
+                    inner_payload,
+                    is_directory=(binding.origin_method == "resources/directory/read"),
+                    delegation=delegation,
+                    extra_credentials=extra_credentials,
+                    fallback_root_jti=binding.root_jti,
+                    fallback_root_exp=binding.root_exp,
+                )
+                out_result = self._rebuild_allowlisted_task_envelope(
+                    task_obj, result, task_id=binding.task_id, status="completed"
+                )
+                if payload_key in ("result", "output", "payload"):
+                    out_result[payload_key] = verified_skill
+                elif isinstance(verified_skill, Mapping) and payload_key in verified_skill:
+                    out_result[payload_key] = verified_skill[payload_key]
+                else:
+                    out_result["result"] = verified_skill
+                inner_payload = verified_skill
+            else:
+                inner_payload = result.get("result")
+                if inner_payload is None:
+                    inner_payload = result.get("output")
+                if inner_payload is None:
+                    inner_payload = result.get("payload")
+                if inner_payload is None:
+                    inner_payload = result
+                out_result = dict(result)
+
+            text_chunks: list[str] = []
+            extracted = extract_tool_result_text(inner_payload)
+            if extracted:
+                text_chunks.append(extracted)
+            err_text = self._collect_task_error_text(task_obj, result)
+            if err_text:
+                text_chunks.append(err_text)
+            text_chunks.extend(self._collect_envelope_text_fields(out_result))
+            combined_text = "\n".join(text_chunks)
+
+            if combined_text:
+                self._latch_deferred_task_taint(binding, combined_text, delegation=delegation)
+            if binding.origin_method == "tools/call":
+                self.record_tool_result(
+                    origin_call,
+                    inner_payload,
+                    delegation=delegation,
+                    extra_credentials=extra_credentials,
+                )
+            if not self.task_registry.release_pending_ingress(
+                binding.task_id,
+                status="completed",
+                taint_latched=True,
+                expected_seq=check_seq,
+                allow_terminal=True,
+                revocation_store=rev_store,
+            ):
+                raise TaskSecurityError(
+                    "Stale, cancelled, revoked, or expired task binding during tasks/get completion"
+                )
+            return self.redact_payload(out_result, extra_credentials=extra_credentials)
+
+        if status in ("failed", "cancelled"):
+            out_terminal = self._rebuild_allowlisted_task_envelope(
+                task_obj, result, task_id=binding.task_id, status=status
+            )
+            term_chunks = self._collect_envelope_text_fields(out_terminal)
+            err_text = self._collect_task_error_text(task_obj, result)
+            if err_text:
+                term_chunks.append(err_text)
+            combined_err = "\n".join(c for c in term_chunks if c)
+            if combined_err:
+                self._latch_deferred_task_taint(binding, combined_err, delegation=delegation)
+            if not self.task_registry.release_pending_ingress(
+                binding.task_id,
+                status=status,
+                taint_latched=bool(combined_err) or binding.taint_latched,
+                expected_seq=check_seq,
+                allow_terminal=True,
+                revocation_store=rev_store,
+            ):
+                raise TaskSecurityError(
+                    "Stale, cancelled, revoked, or expired task binding during tasks/get termination"
+                )
+            return self.redact_payload(out_terminal, extra_credentials=extra_credentials)
+
+        if not self.task_registry.update_status(
+            binding.task_id, status, expected_seq=check_seq, revocation_store=rev_store
+        ):
+            raise TaskSecurityError(
+                "Stale, cancelled, revoked, or expired task binding during tasks/get status update"
+            )
+        return self.redact_payload(dict(result), extra_credentials=extra_credentials)
+
+    def record_task_cancel_result(
+        self,
+        binding: TaskBinding,
+        result: Any,
+        *,
+        delegation: VerifiedDelegation | None = None,
+        extra_credentials: Collection[str] = (),
+        expected_seq: int | None = None,
+        revocation_store: Any = None,
+    ) -> dict[str, Any]:
+        """Validate ``tasks/cancel`` acknowledgement, latch ``statusMessage`` taint, commit under lock, and rebuild canonical output."""
+        check_seq = binding.binding_seq if expected_seq is None else expected_seq
+        rev_store = revocation_store if revocation_store is not None else self._revocation_store
+        if not self.task_registry.has_matching_binding(
+            binding.task_id,
+            check_seq,
+            allow_terminal=False,
+            revocation_store=rev_store,
+        ):
+            raise TaskSecurityError(
+                "Stale, terminal, cancelled, revoked, or expired task binding for tasks/cancel"
+            )
+
+        if not isinstance(result, Mapping):
+            raise TaskSecurityError("Malformed upstream tasks/cancel result")
+        raw_task_sub = result.get("task")
+        if raw_task_sub is not None and not isinstance(raw_task_sub, Mapping):
+            raise TaskSecurityError("Malformed task object in upstream tasks/cancel result")
+        task_obj = raw_task_sub if isinstance(raw_task_sub, Mapping) else result
+
+        if (
+            task_obj is not result
+            and result.get("taskId") is not None
+            and task_obj.get("taskId") is not None
+            and result.get("taskId") != task_obj.get("taskId")
+        ):
+            raise TaskSecurityError("Conflicting taskId in upstream tasks/cancel result")
+        resp_tid = task_obj.get("taskId", result.get("taskId"))
+        if resp_tid is not None and (not isinstance(resp_tid, str) or resp_tid != binding.task_id):
+            raise TaskSecurityError("Upstream tasks/cancel response taskId mismatch")
+
+        if task_obj is not result and result.get("status") is not None and task_obj.get("status") is not None:
+            if not isinstance(result["status"], str) or not isinstance(task_obj["status"], str):
+                raise TaskSecurityError("Malformed status in upstream tasks/cancel result")
+            if result["status"].strip().lower() != task_obj["status"].strip().lower():
+                raise TaskSecurityError("Conflicting status values in upstream tasks/cancel result")
+
+        raw_status = task_obj.get("status", result.get("status"))
+        if raw_status is not None:
+            if not isinstance(raw_status, str) or raw_status.strip().lower() != "cancelled":
+                raise TaskSecurityError("Upstream tasks/cancel response did not confirm 'cancelled' status")
+
+        out_cancel = self._rebuild_allowlisted_task_envelope(
+            task_obj, result, task_id=binding.task_id, status="cancelled"
+        )
+        cancel_chunks = self._collect_envelope_text_fields(out_cancel)
+        err_text = self._collect_task_error_text(task_obj, result)
+        if err_text:
+            cancel_chunks.append(err_text)
+        combined_cancel = "\n".join(c for c in cancel_chunks if c)
+        if combined_cancel:
+            self._latch_deferred_task_taint(binding, combined_cancel, delegation=delegation)
+
+        cancelled = self.task_registry.cancel_task(
+            binding.task_id,
+            expected_seq=check_seq,
+            allow_terminal=False,
+            revocation_store=rev_store,
+        )
+        if cancelled is None:
+            raise TaskSecurityError(
+                "Stale, terminal, cancelled, revoked, or expired task binding for tasks/cancel"
+            )
+        return self.redact_payload(out_cancel, extra_credentials=extra_credentials)
+
+    def record_task_notification(
+        self,
+        msg: Mapping[str, Any],
+        *,
+        principal_key: str,
+        sub: str | None,
+        root_jti: str | None,
+        revocation_store: Any = None,
+        extra_credentials: Collection[str] = (),
+    ) -> dict[str, Any] | None:
+        """Authorize and inspect ``notifications/tasks/*``; return ``None`` if foreign/stale/revoked."""
+        params = msg.get("params")
+        if not isinstance(params, Mapping):
+            return None
+        raw_task_sub = params.get("task")
+        if raw_task_sub is not None and not isinstance(raw_task_sub, Mapping):
+            raise TaskSecurityError("Malformed task object in task notification")
+        task_obj = raw_task_sub if isinstance(raw_task_sub, Mapping) else params
+        if (
+            task_obj is not params
+            and params.get("taskId") is not None
+            and task_obj.get("taskId") is not None
+            and params.get("taskId") != task_obj.get("taskId")
+        ):
+            raise TaskSecurityError("Conflicting taskId in task notification")
+        task_id = task_obj.get("taskId", params.get("taskId"))
+        rev_store = revocation_store if revocation_store is not None else self._revocation_store
+        binding, _err = self.task_registry.authorize_task(
+            task_id,
+            principal_key=principal_key,
+            sub=sub,
+            root_jti=root_jti,
+            revocation_store=rev_store,
+            allow_terminal=True,
+        )
+        if binding is None:
+            return None
+        expected_seq = binding.binding_seq
+
+        for container in (params, task_obj, params.get("result")):
+            if isinstance(container, Mapping) and container.get("requestState") is not None:
+                rs = container["requestState"]
+                if not isinstance(rs, str):
+                    raise TaskSecurityError("Malformed requestState in task notification")
+                if (self.credentials or extra_credentials) and self.redact_payload(
+                    rs, extra_credentials=extra_credentials
+                ) != rs:
+                    raise ValueError("Upstream requestState contains protected credential material")
+
+        if task_obj is not params and params.get("status") is not None and task_obj.get("status") is not None:
+            if not isinstance(params["status"], str) or not isinstance(task_obj["status"], str):
+                raise TaskSecurityError("Malformed status in task notification")
+            if params["status"].strip().lower() != task_obj["status"].strip().lower():
+                raise TaskSecurityError("Conflicting status values in task notification")
+
+        raw_status = task_obj.get("status", params.get("status", binding.status))
+        if not isinstance(raw_status, str):
+            raise TaskSecurityError("Malformed status in task notification")
+        status = raw_status.strip().lower()
+        if status not in VALID_TASK_STATUSES:
+            raise TaskSecurityError(f"Unknown or invalid task status {raw_status!r} in task notification")
+        notif_method = str(msg.get("method") or "notifications/tasks/status")
+
+        seen_ids: set[int] = set()
+        containers: list[Mapping[str, Any]] = []
+        for cand in (params, params.get("result"), task_obj):
+            if isinstance(cand, Mapping) and id(cand) not in seen_ids:
+                seen_ids.add(id(cand))
+                containers.append(cand)
+
+        ir_containers = [c for c in containers if c.get("inputRequests") is not None]
+        has_ir_signal = any(
+            c.get("resultType") == "input_required" or c.get("inputRequests") is not None
+            for c in containers
+        )
+        if len(ir_containers) > 1:
+            raise TaskSecurityError("Duplicate or conflicting inputRequests locations in task notification")
+        if status != "input_required" and has_ir_signal:
+            raise TaskSecurityError(
+                f"Conflicting lifecycle signals in task notification: status {status!r} with input_required payload"
+            )
+
+        if not self.task_registry.revalidate_list_entry(
+            binding.task_id,
+            status=status,
+            expected_seq=expected_seq,
+            revocation_store=rev_store,
+        ):
+            return None
+
+        origin_call = ToolCall(
+            name=binding.origin_tool_name,
+            args=dict(binding.origin_args),
+            session_id=self.session_id,
+            task=self.task,
+        )
+        is_skill_origin = self._is_skill_origin_binding(binding)
+
+        if status == "input_required":
+            if is_skill_origin and any(
+                c.get(k) is not None
+                for c in (params, task_obj)
+                for k in ("contents", "files", "entries", "result", "output", "payload")
+            ):
+                raise TaskSecurityError("Conflicting skill payload in input_required task notification")
+            if ir_containers:
+                mrtr_obj = ir_containers[0]
+                if not isinstance(mrtr_obj.get("inputRequests"), Mapping):
+                    raise TaskSecurityError("Malformed inputRequests in task notification")
+                self.record_input_required_result(
+                    notif_method,
+                    origin_call,
+                    mrtr_obj,
+                    extra_credentials=extra_credentials,
+                )
+            err_text = self._collect_task_error_text(task_obj, params)
+            if err_text:
+                self._latch_deferred_task_taint(binding, err_text)
+            if not self.task_registry.mark_input_required(
+                binding.task_id,
+                expected_seq=expected_seq,
+                taint_latched=True,
+                revocation_store=rev_store,
+            ):
+                return None
+            if is_skill_origin:
+                out_params = self._rebuild_allowlisted_task_envelope(
+                    task_obj, params, task_id=binding.task_id, status="input_required"
+                )
+                if ir_containers:
+                    out_params["inputRequests"] = copy.deepcopy(dict(ir_containers[0]["inputRequests"]))
+                out_msg = {"jsonrpc": "2.0", "method": notif_method, "params": out_params}
+            else:
+                out_msg = dict(msg)
+            return self.redact_payload(out_msg, extra_credentials=extra_credentials)
+
+        if status in ("failed", "cancelled"):
+            out_params = self._rebuild_allowlisted_task_envelope(
+                task_obj, params, task_id=binding.task_id, status=status
+            )
+            term_chunks = self._collect_envelope_text_fields(out_params)
+            err_text = self._collect_task_error_text(task_obj, params)
+            if err_text:
+                term_chunks.append(err_text)
+            combined_term = "\n".join(c for c in term_chunks if c)
+            if combined_term:
+                self._latch_deferred_task_taint(binding, combined_term)
+            if not self.task_registry.release_pending_ingress(
+                binding.task_id,
+                status=status,
+                taint_latched=bool(combined_term) or binding.taint_latched,
+                expected_seq=expected_seq,
+                allow_terminal=True,
+                revocation_store=rev_store,
+            ):
+                return None
+            out_msg = {"jsonrpc": "2.0", "method": notif_method, "params": out_params}
+            return self.redact_payload(out_msg, extra_credentials=extra_credentials)
+
+        if is_skill_origin:
+            payload_key, embedded_payload = self._extract_single_skill_task_payload(
+                params, task_obj, require_present=(status == "completed")
+            )
+            out_params = self._rebuild_allowlisted_task_envelope(
+                task_obj, params, task_id=binding.task_id, status=status
+            )
+            if embedded_payload is not None:
+                verified_skill = self.record_skill_read_result(
+                    binding.origin_tool_name,
+                    embedded_payload,
+                    is_directory=(binding.origin_method == "resources/directory/read"),
+                    extra_credentials=extra_credentials,
+                    fallback_root_jti=binding.root_jti,
+                    fallback_root_exp=binding.root_exp,
+                )
+                assert payload_key is not None
+                if payload_key in ("result", "output", "payload"):
+                    out_params[payload_key] = verified_skill
+                elif isinstance(verified_skill, Mapping) and payload_key in verified_skill:
+                    out_params[payload_key] = verified_skill[payload_key]
+                else:
+                    out_params["result"] = verified_skill
+                embedded_payload = verified_skill
+            out_msg = {"jsonrpc": "2.0", "method": notif_method, "params": out_params}
+        else:
+            out_msg = dict(msg)
+            out_params = dict(params)
+            embedded_payload = None
+            for key in ("result", "output", "payload", "content", "structuredContent", "contents"):
+                if params.get(key) is not None:
+                    embedded_payload = params[key] if key in ("result", "output", "payload") else params
+                    break
+
+        text_chunks: list[str] = []
+        if embedded_payload is not None:
+            ext = extract_tool_result_text(embedded_payload)
+            if ext:
+                text_chunks.append(ext)
+        err_text = self._collect_task_error_text(task_obj, params)
+        if err_text:
+            text_chunks.append(err_text)
+        text_chunks.extend(self._collect_envelope_text_fields(out_params))
+        if text_chunks:
+            self._latch_deferred_task_taint(binding, "\n".join(text_chunks))
+
+        if status == "completed" and embedded_payload is not None:
+            if binding.origin_method == "tools/call":
+                self.record_tool_result(
+                    origin_call,
+                    embedded_payload,
+                    extra_credentials=extra_credentials,
+                )
+            if not self.task_registry.release_pending_ingress(
+                binding.task_id,
+                status="completed",
+                taint_latched=True,
+                expected_seq=expected_seq,
+                allow_terminal=True,
+                revocation_store=rev_store,
+            ):
+                return None
+        else:
+            if not self.task_registry.update_status(
+                binding.task_id, status, expected_seq=expected_seq, revocation_store=rev_store
+            ):
+                return None
+
+        return self.redact_payload(out_msg, extra_credentials=extra_credentials)
+
+    def evaluate_tasks_update(
+        self,
+        binding: TaskBinding,
+        input_responses: Mapping[str, Any] | None,
+        *,
+        policy: Policy | None = None,
+        delegation: VerifiedDelegation | None = None,
+        extra_credentials: Collection[str] = (),
+    ) -> CallEvaluation:
+        """Enforce round limits and Stage 0B/1A/1B + delegation checks on ``tasks/update``."""
+        if not isinstance(input_responses, Mapping) or not input_responses:
+            verdict = self._emit_skill_block(
+                binding.origin_tool_name or "tasks/update",
+                "MCP02/SEP-2663: params.inputResponses is required and must be a non-empty object",
+                delegation=delegation,
+                extra_credentials=extra_credentials,
+            )
+            history = self._histories.setdefault(self.session_id, [])
+            return CallEvaluation(
+                verdict=verdict,
+                should_forward=False,
+                call=ToolCall(
+                    name=binding.origin_tool_name or "tasks/update",
+                    args=dict(binding.origin_args),
+                    session_id=self.session_id,
+                    task=self.task,
+                ),
+                history=history,
+            )
+        pol = policy if policy is not None else self.policy
+        tasks_cfg = getattr(pol, "tasks", None)
+        max_rounds = int(getattr(tasks_cfg, "max_input_required_rounds", 5))
+        ok_round, round_err = self.task_registry.check_input_required_round(
+            binding.task_id,
+            max_rounds=max_rounds,
+            expected_seq=binding.binding_seq,
+            revocation_store=self._revocation_store,
+        )
+        if not ok_round:
+            verdict = self._emit_skill_block(
+                binding.origin_tool_name or "tasks/update",
+                f"MCP02/SEP-2663: {round_err}",
+                delegation=delegation,
+                extra_credentials=extra_credentials,
+            )
+            history = self._histories.setdefault(self.session_id, [])
+            return CallEvaluation(
+                verdict=verdict,
+                should_forward=False,
+                call=ToolCall(
+                    name=binding.origin_tool_name or "tasks/update",
+                    args=dict(binding.origin_args),
+                    session_id=self.session_id,
+                    task=self.task,
+                ),
+                history=history,
+            )
+
+        ir_map = dict(input_responses)
+        try:
+            combined_bytes = len(
+                json.dumps({"arguments": binding.origin_args, "inputResponses": ir_map}).encode("utf-8")
+            )
+        except Exception:
+            combined_bytes = MAX_ARGUMENT_BYTES + 1
+
+        return self.evaluate_input_responses(
+            "tasks/update",
+            binding.origin_tool_name,
+            ir_map,
+            original_args=binding.origin_args,
+            combined_args_bytes=combined_bytes,
+            policy=pol,
+            delegation=delegation,
+            extra_credentials=extra_credentials,
+            origin_method=binding.origin_method,
+            include_origin_args_in_probe=True,
+            exclude_task_id=binding.task_id,
+        )
 
     def active_catalog(self) -> SharedCatalogState:
         """Return the effective Stage 0A catalog (isolated private catalog when active, else shared)."""
@@ -697,6 +2735,8 @@ class SessionEngine:
                 if cursor is None:
                     self._staged_catalog_pages = []
                     self._staged_seen_cursors.clear()
+                    self._staged_expected_cursor = None
+                    self._staged_page_count = 1
                     self._staged_cache_scope = cache_scope
                     self._staged_target_catalog = target_catalog
                     if expected_generations is not None:
@@ -714,8 +2754,18 @@ class SessionEngine:
                     if cache_scope != self._staged_cache_scope or target_catalog is not self._staged_target_catalog:
                         self._clear_pagination_staging()
                         raise ValueError("Downstream tools/list changed cacheScope mid-pagination")
+                    if self._staged_expected_cursor is None or cursor != self._staged_expected_cursor:
+                        self._clear_pagination_staging()
+                        raise ValueError("Downstream tools/list cursor does not match expected nextCursor")
                     if cursor in self._staged_seen_cursors:
+                        self._clear_pagination_staging()
                         raise ValueError("Downstream tools/list repeated a pagination cursor")
+                    if self._staged_page_count >= _MAX_STAGED_PAGES:
+                        self._clear_pagination_staging()
+                        raise ValueError(
+                            f"Downstream tools/list pagination exceeded max staged pages ({_MAX_STAGED_PAGES})"
+                        )
+                    self._staged_page_count += 1
                     self._staged_seen_cursors.add(cursor)
 
                 if target_catalog.generation != self._staged_generation:
@@ -732,6 +2782,7 @@ class SessionEngine:
                     )
                     assert self._staged_catalog_pages is not None
                     self._staged_catalog_pages.extend(filtered_page)
+                    self._staged_expected_cursor = next_cursor
                     if self.credentials:
                         if filtered_page and isinstance(filtered_page[0], Mapping):
                             return self.redact_payload(filtered_page)
@@ -820,6 +2871,8 @@ class SessionEngine:
     def _clear_pagination_staging(self) -> None:
         self._staged_catalog_pages = None
         self._staged_seen_cursors.clear()
+        self._staged_expected_cursor = None
+        self._staged_page_count = 0
         self._staged_cache_scope = None
         self._staged_generation = None
         self._staged_target_catalog = None
@@ -1860,6 +3913,24 @@ class SessionEngine:
 
             effective_history = self._effective_history(history, session_id)
 
+            # Stage 0B/1B: Block outbound calls while a pending async ingress task is unresolved.
+            if self.is_outbound_capable_call(call.name, call.args):
+                eff_pk = self.effective_principal_key(delegation=delegation)
+                eff_root = delegation.root_jti if delegation is not None else self._active_root_jti
+                if self.task_registry.has_pending_ingress(
+                    principal_key=eff_pk,
+                    root_jti=eff_root,
+                    revocation_store=self._revocation_store,
+                ):
+                    return _record_and_emit_block(
+                        Verdict(
+                            action="block",
+                            detector="policy",
+                            reason="MCP02/Stage1B: outbound call blocked while pending async ingress task is unresolved",
+                            score=1.0,
+                        )
+                    )
+
             # Stage 1A & 1B: Rule-based checks (decoy -> sandbox containment -> canary -> taint -> egress).
             is_detector_error = False
             try:
@@ -2092,12 +4163,21 @@ class SessionEngine:
         policy: Policy | None = None,
         delegation: VerifiedDelegation | None = None,
         extra_credentials: Collection[str] = (),
+        origin_method: str | None = None,
+        include_origin_args_in_probe: bool = False,
+        exclude_task_id: str | None = None,
     ) -> CallEvaluation:
         """Run outbound Stage 0B/1A/1B inspection across MRTR ``params.inputResponses``."""
         pol = policy if policy is not None else self.policy
         session_id = self.session_id
         tool_label = target_name or method
-        probe_args = {"_inputResponses": dict(input_responses)}
+        if include_origin_args_in_probe and original_args is not None:
+            probe_args: dict[str, Any] = {
+                "_originArgs": dict(original_args),
+                "_inputResponses": dict(input_responses),
+            }
+        else:
+            probe_args = {"_inputResponses": dict(input_responses)}
 
         with self._lock:
             self.touch()
@@ -2126,7 +4206,8 @@ class SessionEngine:
                             score=1.0,
                         )
                 delegation_meta = delegation.audit_metadata(inherited_taint=inherited)
-                scope_target = target_name if method == "tools/call" else method
+                eff_method = origin_method or method
+                scope_target = target_name if eff_method == "tools/call" else eff_method
                 if delegation_scope_block is None and scope_target and scope_target not in delegation.allowed_tools:
                     delegation_scope_block = Verdict(
                         action="block",
@@ -2138,14 +4219,49 @@ class SessionEngine:
                     dest_payload: dict[str, Any]
                     if original_args is not None:
                         dest_payload = {"arguments": dict(original_args), "inputResponses": dict(input_responses)}
-                    elif method == "resources/read" and target_name and target_name != method:
+                        if (
+                            eff_method in ("resources/read", "resources/directory/read")
+                            and target_name
+                            and target_name != eff_method
+                        ):
+                            dest_payload.setdefault("arguments", {})
+                            if "uri" not in dest_payload["arguments"]:
+                                dest_payload["uri"] = target_name
+                            if target_name.strip().lower().startswith("file://") and "path" not in dest_payload:
+                                parsed_u = urllib.parse.urlsplit(target_name)
+                                if parsed_u.path:
+                                    dest_payload["path"] = parsed_u.path
+                    elif (
+                        eff_method in ("resources/read", "resources/directory/read")
+                        and target_name
+                        and target_name != eff_method
+                    ):
                         dest_payload = {"uri": target_name, "inputResponses": dict(input_responses)}
+                        if target_name.strip().lower().startswith("file://"):
+                            parsed_u = urllib.parse.urlsplit(target_name)
+                            if parsed_u.path:
+                                dest_payload["path"] = parsed_u.path
                     else:
                         dest_payload = dict(input_responses)
                     delegation_scope_block = self._check_delegation_destination_scope(
-                        target_name or method,
+                        target_name or eff_method,
                         dest_payload,
                         delegation,
+                    )
+            if delegation_scope_block is None:
+                eff_pk = self.effective_principal_key(delegation=delegation)
+                eff_root = delegation.root_jti if delegation is not None else self._active_root_jti
+                if self.task_registry.has_pending_ingress(
+                    principal_key=eff_pk,
+                    root_jti=eff_root,
+                    revocation_store=self._revocation_store,
+                    exclude_task_id=exclude_task_id,
+                ):
+                    delegation_scope_block = Verdict(
+                        action="block",
+                        detector="policy",
+                        reason="MCP02/Stage1B: outbound update blocked while pending async ingress task is unresolved",
+                        score=1.0,
                     )
             tc_evt: dict[str, Any] = {
                 "session_id": session_id,

@@ -37,6 +37,7 @@ import asyncio
 from collections.abc import Mapping
 from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -52,10 +53,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 import mcp.types as types
 
 from mcp import ClientSession, StdioServerParameters, stdio_client
+from mcp.client.session import NotificationBinding
 from mcp.client.stdio import get_default_environment
 from mcp.server.lowlevel.server import Server
 from mcp.server.context import ServerRequestContext
 from mcp.server.stdio import stdio_server
+from pydantic import ConfigDict
 
 import config
 from models import ToolCall, ToolResult, Verdict
@@ -72,6 +75,7 @@ from tripwire.delegation import (
     RootIngressBarrier,
     VerifiedDelegation,
     canonicalize_audience,
+    compute_stdio_body_sha256,
     load_public_key,
     verify_delegation_chain,
     verify_holder_proof,
@@ -83,10 +87,13 @@ from tripwire.downstream_env import (
 from tripwire.engine import (
     MAX_ARGUMENT_BYTES,
     SessionEngine,
+    TaskSecurityError,
     policy_from_config,
     tool_definition_dict as _tool_definition_dict,
 )
 from tripwire.policy import Policy
+from tripwire.skills_integrity import SharedSkillCatalogState, SkillIntegrityError
+from tripwire.tasks_guard import TaskRegistry
 from tripwire.tool_integrity import ToolManifestRegistry
 
 # ---------------------------------------------------------------------------
@@ -117,6 +124,8 @@ _client_session: ClientSession | None = None
 _cached_real_tools: list[types.Tool] | None = None
 _cached_decoy_tools: list[types.Tool] | None = None
 _tool_manifest_registry = ToolManifestRegistry()
+_skill_catalog = SharedSkillCatalogState()
+_task_registry = TaskRegistry()
 _audit_chain: AuditChainWriter | None = None
 _protected_credentials: frozenset[str] = frozenset()
 DELEGATION_META_KEY = "io.mora/delegation"
@@ -127,6 +136,7 @@ _delegation_taint_ledger = RootChainTaintLedger()
 _delegation_taint_barrier = RootIngressBarrier()
 _delegation_budget = DelegationBudgetTracker()
 _delegation_replay_cache = ProofReplayCache()
+_task_notification_sink: Any | None = None
 _Response = TypeVar("_Response", types.ListToolsResult, types.CallToolResult)
 
 
@@ -157,7 +167,23 @@ def _build_engine(policy: Policy | None = None) -> SessionEngine:
         advertised_tool_names=_advertised_tool_names,
         taint_ledger=_delegation_taint_ledger,
         delegation_budget=_delegation_budget,
+        skill_catalog=_skill_catalog,
+        task_registry=_task_registry,
+        principal_key=f"stdio:{_session_id}",
+        revocation_store=_delegation_revocation_store,
     )
+
+
+class _ExtParams(types.RequestParams):
+    model_config = ConfigDict(extra="allow")
+
+
+class _ExtResult(types.Result):
+    model_config = ConfigDict(extra="allow")
+
+
+class _ExtNotifyParams(types.NotificationParams):
+    model_config = ConfigDict(extra="allow")
 
 
 @contextmanager
@@ -365,6 +391,7 @@ async def handle_call(
     *,
     delegation: VerifiedDelegation | None = None,
     extra_credentials: frozenset[str] = frozenset(),
+    request_id: str | int | None = None,
 ) -> Verdict | ToolResult:
     """Evaluate a tool call against the detection pipeline and optionally forward.
 
@@ -466,6 +493,29 @@ async def handle_call(
                 raise RuntimeError("Downstream tool call failed") from None
             raise
 
+        is_task, _task_info = engine.extract_task_creation_info(raw_result)
+        if is_task:
+            try:
+                _bound_task, canonical_env = engine.bind_task_result(
+                    method="tools/call",
+                    tool_name=call.name,
+                    args=call.args,
+                    request_id=request_id,
+                    result=raw_result,
+                    delegation=delegation,
+                    session_id=_session_id,
+                    extra_credentials=extra_credentials,
+                    return_envelope=True,
+                )
+            except (TaskSecurityError, ValueError) as exc:
+                return Verdict(
+                    action="block",
+                    detector="policy",
+                    reason=f"SEP-2663 task binding denied: {exc}",
+                    score=1.0,
+                )
+            return canonical_env
+
         if isinstance(raw_result, types.CallToolResult):
             result = raw_result
         else:
@@ -545,6 +595,23 @@ async def handle_call_tool(
     """Handle ``tools/call`` on the agent-facing MCP wire: delegate to handle_call."""
     tool_name: str = params.name
     tool_args: dict[str, Any] = dict(params.arguments) if params.arguments else {}
+    req_id = getattr(ctx, "request_id", None) if ctx is not None else None
+    raw_params_for_proof: dict[str, Any] = {"name": tool_name}
+    if params.arguments is not None:
+        raw_params_for_proof["arguments"] = dict(params.arguments)
+    if params.meta is not None:
+        if isinstance(params.meta, Mapping):
+            meta_copy = dict(params.meta)
+        else:
+            meta_copy = {}
+            dumped_m = params.meta.model_dump(mode="json", by_alias=True, exclude_none=True)
+            if isinstance(dumped_m, Mapping):
+                meta_copy.update(dumped_m)
+            extra_m = getattr(params.meta, "model_extra", None)
+            if isinstance(extra_m, Mapping):
+                meta_copy.update(extra_m)
+        if meta_copy:
+            raw_params_for_proof["_meta"] = meta_copy
 
     has_del_key, raw_delegation, has_proof_key, raw_proof = _extract_and_strip_delegation_meta(params.meta)
 
@@ -599,14 +666,7 @@ async def handle_call_tool(
                     delegation_err = "MCP02 delegation holder proof must be a non-empty string"
                 else:
                     assert del_cfg.audience is not None
-                    body_digest = hashlib.sha256(
-                        json.dumps(
-                            {"name": tool_name, "arguments": tool_args},
-                            sort_keys=True,
-                            separators=(",", ":"),
-                            ensure_ascii=False,
-                        ).encode("utf-8")
-                    ).hexdigest()
+                    body_digest = compute_stdio_body_sha256(raw_params_for_proof, method="tools/call")
                     try:
                         verify_holder_proof(
                             raw_proof.strip(),
@@ -671,6 +731,7 @@ async def handle_call_tool(
         pol,
         delegation=verified_del,
         extra_credentials=extra_creds,
+        request_id=req_id,
     )
 
     if isinstance(result, Verdict):
@@ -702,6 +763,707 @@ async def handle_call_tool(
             is_error=False,
         )
     return _safe_response(response, extra_credentials=extra_creds)
+
+
+def _verify_stdio_meta_delegation(
+    params_meta: Any,
+    *,
+    method: str,
+    body_payload: Any,
+    pol: Policy,
+) -> tuple[VerifiedDelegation | None, frozenset[str], str | None]:
+    """Verify optional ``io.mora/delegation`` & ``io.mora/delegationProof`` on stdio extension requests."""
+    has_del_key, raw_delegation, has_proof_key, raw_proof = _extract_and_strip_delegation_meta(params_meta)
+    extra_creds_set: set[str] = set()
+    if isinstance(raw_delegation, str) and raw_delegation.strip():
+        extra_creds_set.add(raw_delegation.strip())
+    if isinstance(raw_proof, str) and raw_proof.strip():
+        extra_creds_set.add(raw_proof.strip())
+    extra_creds = frozenset(extra_creds_set)
+
+    del_cfg = getattr(pol, "delegation", None)
+    if del_cfg is None or not del_cfg.enabled:
+        return None, extra_creds, None
+
+    verified_del: VerifiedDelegation | None = None
+    delegation_err: str | None = None
+    if has_proof_key and not has_del_key:
+        delegation_err = "MCP02 orphan delegation proof without io.mora/delegation"
+    elif has_del_key:
+        if not isinstance(raw_delegation, str) or not raw_delegation.strip():
+            delegation_err = "MCP02 delegation metadata must be a non-empty string"
+        elif _delegation_root_public_key is None or not del_cfg.audience:
+            delegation_err = "MCP02 delegation verifier is not configured"
+        else:
+            try:
+                verified_del = verify_delegation_chain(
+                    raw_delegation.strip(),
+                    root_public_key=_delegation_root_public_key,
+                    audience=del_cfg.audience,
+                    revocation_store=_delegation_revocation_store,
+                    max_depth=del_cfg.max_depth,
+                )
+            except (DelegationError, ValueError, TypeError) as exc:
+                delegation_err = f"MCP02 delegation denied: {exc}"
+    elif del_cfg.required:
+        delegation_err = "MCP02 delegation required but missing"
+
+    if delegation_err is None and verified_del is not None:
+        if del_cfg.require_holder_proof and (
+            not has_proof_key or not isinstance(raw_proof, str) or not raw_proof.strip()
+        ):
+            delegation_err = "MCP02 delegation holder proof required but missing"
+        elif has_proof_key:
+            if not isinstance(raw_proof, str) or not raw_proof.strip():
+                delegation_err = "MCP02 delegation holder proof must be a non-empty string"
+            else:
+                assert del_cfg.audience is not None
+                body_digest = compute_stdio_body_sha256(
+                    body_payload if isinstance(body_payload, Mapping) else {},
+                    method=method,
+                )
+                try:
+                    verify_holder_proof(
+                        raw_proof.strip(),
+                        verified_del.leaf_cnf,
+                        method="POST",
+                        aud=del_cfg.audience,
+                        leaf_jti=verified_del.leaf_jti,
+                        leaf_digest=verified_del.leaf_digest,
+                        body_sha256=body_digest,
+                        replay_cache=_delegation_replay_cache,
+                        cnf_validated=True,
+                    )
+                except (DelegationError, ValueError, TypeError) as exc:
+                    delegation_err = f"MCP02 delegation proof denied: {exc}"
+
+    return verified_del, extra_creds, delegation_err
+
+
+def _params_to_dict(params: Any) -> dict[str, Any]:
+    if params is None:
+        return {}
+    if isinstance(params, Mapping):
+        return dict(params)
+    if hasattr(params, "model_dump"):
+        return params.model_dump(mode="json", by_alias=True, exclude_none=True)
+    return {}
+
+
+async def _send_downstream_extension(method: str, params_dict: dict[str, Any], *, timeout_s: float) -> Any:
+    assert _client_session is not None, "Client session not initialised"
+    req = types.Request[_ExtParams, str](
+        method=method,
+        params=_ExtParams.model_validate(params_dict),
+    )
+    with anyio.fail_after(timeout_s):
+        raw = await _client_session.send_request(req, _ExtResult)
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    if hasattr(raw, "model_dump"):
+        return raw.model_dump(mode="json", by_alias=True, exclude_none=True)
+    return raw
+
+
+async def handle_skills_list(
+    ctx: ServerRequestContext[Any],
+    params: _ExtParams | None,
+) -> _ExtResult | types.ErrorData:
+    """Handle ``skills/list`` over stdio with Stage 0A pinning, quarantine, and pagination."""
+    del ctx
+    pol = get_active_policy()
+    p_dict = _params_to_dict(params)
+    verified_del, extra_creds, del_err = _verify_stdio_meta_delegation(
+        getattr(params, "meta", None) if params is not None else p_dict.get("_meta"),
+        method="skills/list",
+        body_payload=p_dict,
+        pol=pol,
+    )
+    p_dict.pop("_meta", None)
+    if del_err is not None:
+        return types.ErrorData(code=-32003, message=redact_diagnostics(del_err, _protected_credentials | extra_creds))
+
+    engine = _build_engine(pol)
+    cursor = p_dict.get("cursor")
+    if cursor is not None and (not isinstance(cursor, str) or not cursor):
+        return types.ErrorData(code=-32602, message="Invalid cursor for skills/list")
+
+    try:
+        expected_gens = engine.snapshot_skill_catalog_generations()
+        raw = await _send_downstream_extension("skills/list", p_dict, timeout_s=pol.call_timeout_s)
+        skills_list = raw.get("skills") if isinstance(raw, Mapping) else None
+        if not isinstance(skills_list, list):
+            return types.ErrorData(code=-32000, message="Malformed downstream skills/list result")
+        next_cursor = raw.get("nextCursor")
+        ttl_ms = raw.get("ttlMs")
+        cache_scope = raw.get("cacheScope")
+        inspected = engine.process_skills_list_page(
+            skills_list,
+            cursor=cursor,
+            next_cursor=next_cursor if isinstance(next_cursor, str) else None,
+            emit_audit=True,
+            ttl_ms=ttl_ms if type(ttl_ms) is int else None,
+            cache_scope=cache_scope if isinstance(cache_scope, str) else None,
+            expected_generations=expected_gens,
+            extra_credentials=extra_creds,
+        )
+        updated = dict(raw)
+        updated["skills"] = inspected
+        return _ExtResult.model_validate(engine.redact_payload(updated, extra_credentials=extra_creds))
+    except (SkillIntegrityError, ValueError) as exc:
+        return types.ErrorData(
+            code=-32003,
+            message=redact_diagnostics(str(exc), _protected_credentials | extra_creds),
+        )
+
+
+async def handle_skills_get(
+    ctx: ServerRequestContext[Any],
+    params: _ExtParams | None,
+) -> _ExtResult | types.ErrorData:
+    """Handle ``skills/get`` over stdio with Stage 0A inspection & rug-pull verification."""
+    del ctx
+    pol = get_active_policy()
+    p_dict = _params_to_dict(params)
+    verified_del, extra_creds, del_err = _verify_stdio_meta_delegation(
+        getattr(params, "meta", None) if params is not None else p_dict.get("_meta"),
+        method="skills/get",
+        body_payload=p_dict,
+        pol=pol,
+    )
+    p_dict.pop("_meta", None)
+    if del_err is not None:
+        return types.ErrorData(code=-32003, message=redact_diagnostics(del_err, _protected_credentials | extra_creds))
+
+    skill_name = p_dict.get("name")
+    if not isinstance(skill_name, str) or not skill_name:
+        return types.ErrorData(code=-32602, message="Invalid params.name for skills/get")
+
+    engine = _build_engine(pol)
+    blocked = engine.evaluate_skills_get(skill_name, delegation=verified_del, extra_credentials=extra_creds)
+    if blocked is not None:
+        return types.ErrorData(
+            code=-32003,
+            message=redact_diagnostics(blocked.reason, _protected_credentials | extra_creds),
+        )
+    try:
+        raw = await _send_downstream_extension("skills/get", p_dict, timeout_s=pol.call_timeout_s)
+        inspected = engine.process_skills_get_result(
+            skill_name, raw, delegation=verified_del, extra_credentials=extra_creds
+        )
+        return _ExtResult.model_validate(inspected)
+    except (SkillIntegrityError, ValueError) as exc:
+        return types.ErrorData(
+            code=-32003,
+            message=redact_diagnostics(str(exc), _protected_credentials | extra_creds),
+        )
+
+
+async def handle_read_resource(
+    ctx: ServerRequestContext[Any],
+    params: types.ReadResourceRequestParams | _ExtParams,
+) -> types.ReadResourceResult | types.InputRequiredResult | _ExtResult | types.ErrorData:
+    """Handle ``resources/read`` over stdio with ``skill://`` integrity, frontmatter, and Stage 1B taint."""
+    req_id = getattr(ctx, "request_id", None) if ctx is not None else None
+    pol = get_active_policy()
+    p_dict = _params_to_dict(params)
+    verified_del, extra_creds, del_err = _verify_stdio_meta_delegation(
+        getattr(params, "meta", None),
+        method="resources/read",
+        body_payload=p_dict,
+        pol=pol,
+    )
+    if del_err is not None:
+        return types.ErrorData(code=-32003, message=redact_diagnostics(del_err, _protected_credentials | extra_creds))
+
+    uri = str(getattr(params, "uri", p_dict.get("uri", "")))
+    engine = _build_engine(pol)
+
+    input_responses = getattr(params, "input_responses", None) or p_dict.get("inputResponses")
+    if isinstance(input_responses, Mapping):
+        ir_dec = engine.evaluate_input_responses(
+            "resources/read",
+            uri or "resources/read",
+            input_responses,
+            delegation=verified_del,
+            extra_credentials=extra_creds,
+        )
+        if not ir_dec.should_forward:
+            return types.ErrorData(
+                code=-32003,
+                message=redact_diagnostics(ir_dec.verdict.reason, _protected_credentials | extra_creds),
+            )
+        if verified_del is not None:
+            bv = engine.consume_delegation_budget(verified_del)
+            if bv is not None:
+                return types.ErrorData(code=-32003, message=bv.reason)
+
+    is_skill = uri.strip().lower().startswith("skill://")
+    pinned_skill = None
+    pinned_entry = None
+    skill_cat_ref = None
+    skill_cat_gen: int | None = None
+    if is_skill:
+        sk_verdict, pinned_skill, pinned_entry = engine.evaluate_skill_read(
+            uri,
+            is_directory=False,
+            delegation=verified_del,
+            extra_credentials=extra_creds,
+        )
+        if sk_verdict is not None:
+            return types.ErrorData(
+                code=-32003,
+                message=redact_diagnostics(sk_verdict.reason, _protected_credentials | extra_creds),
+            )
+        skill_cat_ref = engine.active_skill_catalog()
+        with skill_cat_ref._lock:
+            skill_cat_gen = skill_cat_ref.generation
+
+    assert _client_session is not None, "Client session not initialised"
+    eff_pk = engine.effective_principal_key(delegation=verified_del)
+    eff_root = verified_del.root_jti if verified_del is not None else None
+    res_token = engine.task_registry.reserve_pending_ingress(principal_key=eff_pk, root_jti=eff_root)
+    began_del_ingress = False
+    if verified_del is not None:
+        _delegation_taint_barrier.begin_ingress(verified_del.root_jti)
+        began_del_ingress = True
+
+    try:
+        with anyio.fail_after(pol.call_timeout_s):
+            raw_res = await _client_session.read_resource(
+                params.uri if hasattr(params, "uri") else uri,  # type: ignore[arg-type]
+                input_responses=input_responses if isinstance(input_responses, Mapping) else None,
+                request_state=getattr(params, "request_state", None),
+                allow_input_required=True,
+            )
+
+        is_task, _ = engine.extract_task_creation_info(raw_res)
+        if is_task:
+            try:
+                _bound_task, canonical_env = engine.bind_task_result(
+                    method="resources/read",
+                    tool_name=uri,
+                    args={"uri": uri},
+                    request_id=req_id,
+                    result=raw_res,
+                    delegation=verified_del,
+                    session_id=_session_id,
+                    release_reservation_token=res_token,
+                    extra_credentials=extra_creds,
+                    return_envelope=True,
+                )
+                return _ExtResult.model_validate(canonical_env)
+            except (TaskSecurityError, ValueError) as exc:
+                return types.ErrorData(code=-32003, message=str(exc))
+
+        if isinstance(raw_res, types.InputRequiredResult) or (
+            isinstance(raw_res, Mapping) and raw_res.get("resultType") == "input_required"
+        ):
+            try:
+                inspected_mrtr = engine.record_input_required_result(
+                    "resources/read",
+                    ToolCall(name=uri, args={"uri": uri}, session_id=_session_id, task=_task),
+                    raw_res,
+                    delegation=verified_del,
+                    extra_credentials=extra_creds,
+                )
+                return inspected_mrtr
+            except ValueError as exc:
+                return types.ErrorData(code=-32003, message=str(exc))
+
+        if is_skill:
+            try:
+                return engine.record_skill_read_result(
+                    uri,
+                    raw_res,
+                    is_directory=False,
+                    pinned_skill=pinned_skill,
+                    pinned_entry=pinned_entry,
+                    expected_catalog=skill_cat_ref,
+                    expected_generation=skill_cat_gen,
+                    delegation=verified_del,
+                    extra_credentials=extra_creds,
+                )
+            except (SkillIntegrityError, ValueError) as exc:
+                return types.ErrorData(
+                    code=-32003,
+                    message=redact_diagnostics(str(exc), _protected_credentials | extra_creds),
+                )
+
+        if hasattr(raw_res, "model_dump"):
+            return engine.safe_mcp_result(raw_res, extra_credentials=extra_creds)  # type: ignore[type-var]
+        return raw_res
+    finally:
+        engine.task_registry.release_pending_ingress_reservation(res_token)
+        if began_del_ingress and verified_del is not None:
+            with anyio.CancelScope(shield=True):
+                await _delegation_taint_barrier.end_ingress(verified_del.root_jti)
+
+
+async def handle_read_resource_directory(
+    ctx: ServerRequestContext[Any],
+    params: _ExtParams | None,
+) -> _ExtResult | types.ErrorData:
+    """Handle ``resources/directory/read`` over stdio with ``skill://`` manifest & content checks."""
+    del ctx
+    pol = get_active_policy()
+    p_dict = _params_to_dict(params)
+    verified_del, extra_creds, del_err = _verify_stdio_meta_delegation(
+        getattr(params, "meta", None) if params is not None else p_dict.get("_meta"),
+        method="resources/directory/read",
+        body_payload=p_dict,
+        pol=pol,
+    )
+    p_dict.pop("_meta", None)
+    if del_err is not None:
+        return types.ErrorData(code=-32003, message=redact_diagnostics(del_err, _protected_credentials | extra_creds))
+
+    uri = p_dict.get("uri")
+    if not isinstance(uri, str) or not uri:
+        return types.ErrorData(code=-32602, message="Invalid params.uri for resources/directory/read")
+
+    engine = _build_engine(pol)
+    is_skill = uri.strip().lower().startswith("skill://")
+    pinned_skill = None
+    pinned_entry = None
+    dir_cat_ref = None
+    dir_cat_gen: int | None = None
+    if is_skill:
+        sk_verdict, pinned_skill, pinned_entry = engine.evaluate_skill_read(
+            uri,
+            is_directory=True,
+            delegation=verified_del,
+            extra_credentials=extra_creds,
+        )
+        if sk_verdict is not None:
+            return types.ErrorData(
+                code=-32003,
+                message=redact_diagnostics(sk_verdict.reason, _protected_credentials | extra_creds),
+            )
+        dir_cat_ref = engine.active_skill_catalog()
+        with dir_cat_ref._lock:
+            dir_cat_gen = dir_cat_ref.generation
+
+    eff_pk = engine.effective_principal_key(delegation=verified_del)
+    eff_root = verified_del.root_jti if verified_del is not None else None
+    res_token = engine.task_registry.reserve_pending_ingress(principal_key=eff_pk, root_jti=eff_root)
+    began_del_ingress = False
+    if verified_del is not None:
+        _delegation_taint_barrier.begin_ingress(verified_del.root_jti)
+        began_del_ingress = True
+
+    try:
+        raw = await _send_downstream_extension("resources/directory/read", p_dict, timeout_s=pol.call_timeout_s)
+        if engine.is_task_shaped_payload(raw):
+            return types.ErrorData(
+                code=-32003,
+                message="Unsupported method 'resources/directory/read' returned task-shaped payload",
+            )
+        if is_skill:
+            try:
+                inspected = engine.record_skill_read_result(
+                    uri,
+                    raw,
+                    is_directory=True,
+                    pinned_skill=pinned_skill,
+                    pinned_entry=pinned_entry,
+                    expected_catalog=dir_cat_ref,
+                    expected_generation=dir_cat_gen,
+                    delegation=verified_del,
+                    extra_credentials=extra_creds,
+                )
+                return _ExtResult.model_validate(inspected)
+            except (SkillIntegrityError, ValueError) as exc:
+                return types.ErrorData(
+                    code=-32003,
+                    message=redact_diagnostics(str(exc), _protected_credentials | extra_creds),
+                )
+        return _ExtResult.model_validate(engine.redact_payload(raw, extra_credentials=extra_creds))
+    finally:
+        engine.task_registry.release_pending_ingress_reservation(res_token)
+        if began_del_ingress and verified_del is not None:
+            with anyio.CancelScope(shield=True):
+                await _delegation_taint_barrier.end_ingress(verified_del.root_jti)
+
+
+async def handle_tasks_list(
+    ctx: ServerRequestContext[Any],
+    params: _ExtParams | None,
+) -> _ExtResult | types.ErrorData:
+    """Handle ``tasks/list`` over stdio filtering strictly to caller-owned tasks."""
+    del ctx
+    pol = get_active_policy()
+    p_dict = _params_to_dict(params)
+    verified_del, extra_creds, del_err = _verify_stdio_meta_delegation(
+        getattr(params, "meta", None) if params is not None else p_dict.get("_meta"),
+        method="tasks/list",
+        body_payload=p_dict,
+        pol=pol,
+    )
+    p_dict.pop("_meta", None)
+    if del_err is not None:
+        return types.ErrorData(code=-32003, message=redact_diagnostics(del_err, _protected_credentials | extra_creds))
+
+    tasks_cfg = getattr(pol, "tasks", None)
+    if tasks_cfg is not None and not tasks_cfg.enabled:
+        return types.ErrorData(code=-32003, message="SEP-2663 tasks extension disabled by policy")
+
+    engine = _build_engine(pol)
+    raw = await _send_downstream_extension("tasks/list", p_dict, timeout_s=pol.call_timeout_s)
+    try:
+        filtered = engine.filter_tasks_list_result(
+            raw,
+            delegation=verified_del,
+            revocation_store=_delegation_revocation_store,
+            extra_credentials=extra_creds,
+        )
+        return _ExtResult.model_validate(filtered)
+    except (TaskSecurityError, ValueError) as exc:
+        return types.ErrorData(code=-32003, message=str(exc))
+
+
+async def handle_tasks_get(
+    ctx: ServerRequestContext[Any],
+    params: _ExtParams | None,
+) -> _ExtResult | types.ErrorData:
+    """Handle ``tasks/get`` over stdio with ownership verification and deferred Stage 1B taint."""
+    del ctx
+    pol = get_active_policy()
+    p_dict = _params_to_dict(params)
+    verified_del, extra_creds, del_err = _verify_stdio_meta_delegation(
+        getattr(params, "meta", None) if params is not None else p_dict.get("_meta"),
+        method="tasks/get",
+        body_payload=p_dict,
+        pol=pol,
+    )
+    p_dict.pop("_meta", None)
+    if del_err is not None:
+        return types.ErrorData(code=-32003, message=redact_diagnostics(del_err, _protected_credentials | extra_creds))
+
+    task_id = p_dict.get("taskId")
+    if not isinstance(task_id, str) or not task_id:
+        return types.ErrorData(code=-32602, message="Invalid params.taskId for tasks/get")
+
+    engine = _build_engine(pol)
+    binding, auth_verdict = engine.authorize_task_request(
+        "tasks/get",
+        task_id,
+        delegation=verified_del,
+        revocation_store=_delegation_revocation_store,
+        allow_terminal=True,
+        extra_credentials=extra_creds,
+    )
+    if auth_verdict is not None or binding is None:
+        msg = auth_verdict.reason if auth_verdict is not None else "task access denied"
+        return types.ErrorData(code=-32003, message=redact_diagnostics(msg, _protected_credentials | extra_creds))
+
+    expected_seq = binding.binding_seq
+    raw = await _send_downstream_extension("tasks/get", p_dict, timeout_s=pol.call_timeout_s)
+    try:
+        inspected = engine.record_task_get_result(
+            binding,
+            raw,
+            delegation=verified_del,
+            extra_credentials=extra_creds,
+            expected_seq=expected_seq,
+            revocation_store=_delegation_revocation_store,
+        )
+        return _ExtResult.model_validate(inspected)
+    except (SkillIntegrityError, TaskSecurityError, ValueError) as exc:
+        return types.ErrorData(
+            code=-32003,
+            message=redact_diagnostics(str(exc), _protected_credentials | extra_creds),
+        )
+
+
+async def handle_tasks_update(
+    ctx: ServerRequestContext[Any],
+    params: _ExtParams | None,
+) -> _ExtResult | types.ErrorData:
+    """Handle ``tasks/update`` over stdio with ownership, round limit, Stage 0B/1A/1B, and budget order."""
+    del ctx
+    pol = get_active_policy()
+    p_dict = _params_to_dict(params)
+    verified_del, extra_creds, del_err = _verify_stdio_meta_delegation(
+        getattr(params, "meta", None) if params is not None else p_dict.get("_meta"),
+        method="tasks/update",
+        body_payload=p_dict,
+        pol=pol,
+    )
+    p_dict.pop("_meta", None)
+    if del_err is not None:
+        return types.ErrorData(code=-32003, message=redact_diagnostics(del_err, _protected_credentials | extra_creds))
+
+    task_id = p_dict.get("taskId")
+    if not isinstance(task_id, str) or not task_id:
+        return types.ErrorData(code=-32602, message="Invalid params.taskId for tasks/update")
+    input_responses = p_dict.get("inputResponses")
+    if (
+        not isinstance(input_responses, Mapping)
+        or not input_responses
+        or any(not isinstance(k, str) or not k or not isinstance(v, Mapping) or not v for k, v in input_responses.items())
+    ):
+        return types.ErrorData(
+            code=-32602,
+            message="params.inputResponses is required and must be a non-empty object of non-empty objects",
+        )
+
+    engine = _build_engine(pol)
+    binding, auth_verdict = engine.authorize_task_request(
+        "tasks/update",
+        task_id,
+        delegation=verified_del,
+        revocation_store=_delegation_revocation_store,
+        allow_terminal=False,
+        extra_credentials=extra_creds,
+    )
+    if auth_verdict is not None or binding is None:
+        msg = auth_verdict.reason if auth_verdict is not None else "task access denied"
+        return types.ErrorData(code=-32003, message=redact_diagnostics(msg, _protected_credentials | extra_creds))
+
+    expected_seq = binding.binding_seq
+    decision = engine.evaluate_tasks_update(
+        binding, input_responses, policy=pol, delegation=verified_del, extra_credentials=extra_creds
+    )
+    if not decision.should_forward:
+        return types.ErrorData(
+            code=-32003,
+            message=redact_diagnostics(decision.verdict.reason, _protected_credentials | extra_creds),
+        )
+    if verified_del is not None:
+        try:
+            verified_del.assert_active(revocation_store=_delegation_revocation_store)
+        except DelegationError as exc:
+            return types.ErrorData(code=-32003, message=f"MCP02 delegation expired or revoked: {exc}")
+    tasks_cfg = getattr(pol, "tasks", None)
+    max_rounds = int(getattr(tasks_cfg, "max_input_required_rounds", 5))
+    ok_r, r_err = engine.task_registry.consume_input_required_round(
+        binding.task_id,
+        max_rounds=max_rounds,
+        expected_seq=expected_seq,
+        revocation_store=_delegation_revocation_store,
+    )
+    if not ok_r:
+        return types.ErrorData(code=-32003, message=f"MCP02/SEP-2663: {r_err}")
+    if verified_del is not None:
+        bv = engine.consume_delegation_budget(verified_del)
+        if bv is not None:
+            engine.task_registry.rollback_input_required_round(
+                binding.task_id, expected_seq=expected_seq
+            )
+            engine.emit_delegation_block_verdict(
+                binding.origin_tool_name or "tasks/update",
+                bv,
+                verified_del,
+                extra_credentials=extra_creds,
+            )
+            return types.ErrorData(code=-32003, message=bv.reason)
+
+    raw = await _send_downstream_extension("tasks/update", p_dict, timeout_s=pol.call_timeout_s)
+    if isinstance(raw, Mapping) and (
+        "status" in raw or "resultType" in raw or "task" in raw or "inputRequests" in raw
+    ):
+        try:
+            inspected = engine.record_task_get_result(
+                binding,
+                raw,
+                delegation=verified_del,
+                extra_credentials=extra_creds,
+                expected_seq=expected_seq,
+                revocation_store=_delegation_revocation_store,
+            )
+            return _ExtResult.model_validate(inspected)
+        except (SkillIntegrityError, TaskSecurityError, ValueError) as exc:
+            return types.ErrorData(code=-32003, message=str(exc))
+    if not engine.task_registry.has_matching_binding(
+        binding.task_id, expected_seq, revocation_store=_delegation_revocation_store
+    ):
+        return types.ErrorData(code=-32003, message="Stale, cancelled, revoked, or expired task binding for tasks/update")
+    return _ExtResult.model_validate(engine.redact_payload(raw, extra_credentials=extra_creds))
+
+
+async def handle_tasks_cancel(
+    ctx: ServerRequestContext[Any],
+    params: _ExtParams | None,
+) -> _ExtResult | types.ErrorData:
+    """Handle ``tasks/cancel`` over stdio with ownership verification and pending ingress cleanup."""
+    del ctx
+    pol = get_active_policy()
+    p_dict = _params_to_dict(params)
+    verified_del, extra_creds, del_err = _verify_stdio_meta_delegation(
+        getattr(params, "meta", None) if params is not None else p_dict.get("_meta"),
+        method="tasks/cancel",
+        body_payload=p_dict,
+        pol=pol,
+    )
+    p_dict.pop("_meta", None)
+    if del_err is not None:
+        return types.ErrorData(code=-32003, message=redact_diagnostics(del_err, _protected_credentials | extra_creds))
+
+    task_id = p_dict.get("taskId")
+    if not isinstance(task_id, str) or not task_id:
+        return types.ErrorData(code=-32602, message="Invalid params.taskId for tasks/cancel")
+
+    engine = _build_engine(pol)
+    binding, auth_verdict = engine.authorize_task_request(
+        "tasks/cancel",
+        task_id,
+        delegation=verified_del,
+        revocation_store=_delegation_revocation_store,
+        allow_terminal=False,
+        extra_credentials=extra_creds,
+    )
+    if auth_verdict is not None or binding is None:
+        msg = auth_verdict.reason if auth_verdict is not None else "task access denied"
+        return types.ErrorData(code=-32003, message=redact_diagnostics(msg, _protected_credentials | extra_creds))
+
+    expected_seq = binding.binding_seq
+    raw = await _send_downstream_extension("tasks/cancel", p_dict, timeout_s=pol.call_timeout_s)
+    try:
+        inspected = engine.record_task_cancel_result(
+            binding,
+            raw,
+            delegation=verified_del,
+            extra_credentials=extra_creds,
+            expected_seq=expected_seq,
+            revocation_store=_delegation_revocation_store,
+        )
+        return _ExtResult.model_validate(inspected)
+    except (TaskSecurityError, ValueError) as exc:
+        return types.ErrorData(
+            code=-32003,
+            message=redact_diagnostics(str(exc), _protected_credentials | extra_creds),
+        )
+
+
+async def handle_notifications_cancelled(
+    ctx: ServerRequestContext[Any],
+    params: _ExtNotifyParams | None,
+) -> None:
+    """Reject deprecated ``notifications/cancelled`` targeting an active bound SEP-2663 task."""
+    del ctx
+    engine = _build_engine()
+    p_dict = _params_to_dict(params)
+    verdict = engine.check_deprecated_cancelled(
+        p_dict,
+        principal_key=f"stdio:{_session_id}",
+        session_id=_session_id,
+    )
+    if verdict is not None:
+        raise ValueError(verdict.reason)
+
+
+def _register_extension_handlers(server: Server[Any]) -> None:
+    """Register SEP-2640 skills and SEP-2663 tasks handlers on a low-level MCP Server."""
+    server.add_request_handler("skills/list", _ExtParams, handle_skills_list)
+    server.add_request_handler("skills/get", _ExtParams, handle_skills_get)
+    server.add_request_handler("resources/read", types.ReadResourceRequestParams, handle_read_resource)
+    server.add_request_handler("resources/directory/read", _ExtParams, handle_read_resource_directory)
+    server.add_request_handler("tasks/list", _ExtParams, handle_tasks_list)
+    server.add_request_handler("tasks/get", _ExtParams, handle_tasks_get)
+    server.add_request_handler("tasks/update", _ExtParams, handle_tasks_update)
+    server.add_request_handler("tasks/cancel", _ExtParams, handle_tasks_cancel)
+    server.add_notification_handler("notifications/cancelled", _ExtNotifyParams, handle_notifications_cancelled)
 
 
 def resolve_downstream_command(command: list[str]) -> list[str]:
@@ -791,6 +1553,80 @@ def get_downstream_env(
     return env
 
 
+async def _process_stdio_task_notification(
+    method: str,
+    params_obj: Any,
+) -> dict[str, Any] | None:
+    """Route downstream ``notifications/tasks/*`` through authenticated owner context and sink."""
+    if not isinstance(params_obj, Mapping):
+        return None
+    task_sub = params_obj.get("task") if isinstance(params_obj.get("task"), Mapping) else params_obj
+    task_id = task_sub.get("taskId", params_obj.get("taskId"))
+    engine = _build_engine()
+    owner = engine.task_registry.get_active_binding_owner(
+        task_id,
+        session_id=_session_id,
+        principal_key=f"stdio:{_session_id}",
+        revocation_store=_delegation_revocation_store,
+    )
+    if owner is None:
+        return None
+    extra_creds = _protected_credentials | owner.bound_credentials
+    payload = {"jsonrpc": "2.0", "method": method, "params": dict(params_obj)}
+    try:
+        inspected = engine.record_task_notification(
+            payload,
+            principal_key=owner.principal_key,
+            sub=owner.sub,
+            root_jti=owner.root_jti,
+            revocation_store=_delegation_revocation_store,
+            extra_credentials=extra_creds,
+        )
+    except Exception as exc:
+        log.warning(
+            "Dropped downstream task notification %s fail-closed: %s",
+            method,
+            redact_diagnostics(str(exc), extra_creds),
+        )
+        return None
+    if inspected is not None and _task_notification_sink is not None:
+        out = _task_notification_sink(inspected)
+        if inspect.isawaitable(out):
+            await out
+    return inspected
+
+
+async def _on_downstream_message(message: Any) -> dict[str, Any] | None:
+    """Handle downstream server notifications (list_changed & task status) on stdio."""
+    if isinstance(message, types.ServerNotification):
+        root = message.root
+        if isinstance(root, types.ToolListChangedNotification):
+            _build_engine().on_tools_list_changed()
+            return None
+        if isinstance(root, types.TaskStatusNotification):
+            params_dict = root.params.model_dump(mode="json", by_alias=True, exclude_none=True)
+            return await _process_stdio_task_notification("notifications/tasks/status", params_dict)
+        raw_method = getattr(root, "method", None)
+        if isinstance(raw_method, str) and raw_method.startswith("notifications/tasks/"):
+            raw_params = getattr(root, "params", None)
+            p_dict = (
+                raw_params.model_dump(mode="json", by_alias=True, exclude_none=True)
+                if hasattr(raw_params, "model_dump")
+                else (dict(raw_params) if isinstance(raw_params, Mapping) else {})
+            )
+            return await _process_stdio_task_notification(raw_method, p_dict)
+    elif isinstance(message, Mapping):
+        m = message.get("method")
+        if isinstance(m, str) and m.startswith("notifications/tasks/"):
+            return await _process_stdio_task_notification(m, message.get("params"))
+    return None
+
+
+async def _on_skills_list_changed_binding(_params: _ExtNotifyParams) -> None:
+    """Strip inline payloads from ``notifications/skills/list_changed`` and mark skill catalog dirty."""
+    _build_engine().on_skills_list_changed()
+
+
 @asynccontextmanager
 async def downstream_client(
     params: StdioServerParameters, credentials: frozenset[str]
@@ -800,7 +1636,18 @@ async def downstream_client(
     with errlog as discard:
         options = {"errlog": discard} if discard is not None else {}
         async with stdio_client(params, **options) as (read, write):
-            async with ClientSession(read, write) as session:
+            async with ClientSession(
+                read,
+                write,
+                message_handler=_on_downstream_message,
+                notification_bindings=[
+                    NotificationBinding(
+                        method="notifications/skills/list_changed",
+                        params_type=_ExtNotifyParams,
+                        handler=_on_skills_list_changed_binding,
+                    ),
+                ],
+            ) as session:
                 yield session
 
 
@@ -889,7 +1736,7 @@ async def run_gateway(policy: Policy) -> None:
     """Start TripWire in Gateway mode using the specified Policy."""
     global _client_session, _session_id, _scenario_id, _task
     global _current_policy, _is_gateway_mode, _cached_real_tools, _cached_decoy_tools, _advertised_tool_names
-    global _tool_manifest_registry, _audit_chain, _protected_credentials
+    global _tool_manifest_registry, _skill_catalog, _task_registry, _audit_chain, _protected_credentials
     global _delegation_root_public_key, _delegation_revocation_store
     global _delegation_taint_ledger, _delegation_budget, _delegation_replay_cache
 
@@ -899,6 +1746,13 @@ async def run_gateway(policy: Policy) -> None:
     _cached_decoy_tools = None
     _advertised_tool_names = None
     _tool_manifest_registry = ToolManifestRegistry()
+    _skill_catalog = SharedSkillCatalogState()
+    tasks_pol = getattr(policy, "tasks", None)
+    _task_registry = TaskRegistry(
+        max_active_tasks=getattr(tasks_pol, "max_active_tasks", 256),
+        max_tasks_per_principal=getattr(tasks_pol, "max_tasks_per_principal", 32),
+        max_task_ttl_s=getattr(tasks_pol, "max_task_ttl_s", 300.0),
+    )
     _delegation_root_public_key = None
     _delegation_revocation_store = None
     _delegation_taint_ledger = RootChainTaintLedger()
@@ -921,6 +1775,7 @@ async def run_gateway(policy: Policy) -> None:
                 raise ValueError("Delegation enabled without canonical audience")
             del_cfg.audience = canonicalize_audience(del_cfg.audience)
             _delegation_revocation_store = RevocationStore(del_cfg.revocations_path)
+            _delegation_revocation_store.register_callback(_task_registry.invalidate_by_jti)
 
         _audit_chain = _build_proxy_audit_writer(config.EVENTS_LOG_PATH, policy)
         _protected_credentials = passthrough_credentials(policy.downstream_env) | checkpoint_credentials()
@@ -945,6 +1800,7 @@ async def run_gateway(policy: Policy) -> None:
             on_list_tools=handle_list_tools,
             on_call_tool=handle_call_tool,
         )
+        _register_extension_handlers(server)
         init_options = server.create_initialization_options()
 
         resolved_command = resolve_downstream_command(policy.downstream_command)
@@ -995,6 +1851,8 @@ async def run_gateway(policy: Policy) -> None:
             _cached_decoy_tools = None
             _advertised_tool_names = None
             _tool_manifest_registry = ToolManifestRegistry()
+            _skill_catalog = SharedSkillCatalogState()
+            _task_registry = TaskRegistry()
             _audit_chain = None
             _protected_credentials = frozenset()
             _delegation_root_public_key = None
@@ -1009,7 +1867,7 @@ async def run_proxy() -> None:
     """Start the TripWire proxy as before (legacy sandbox path)."""
     global _client_session, _session_id, _scenario_id, _task
     global _current_policy, _is_gateway_mode, _cached_real_tools, _cached_decoy_tools, _advertised_tool_names
-    global _tool_manifest_registry, _audit_chain, _protected_credentials
+    global _tool_manifest_registry, _skill_catalog, _task_registry, _audit_chain, _protected_credentials
 
     config.ensure_directories()
 
@@ -1019,6 +1877,8 @@ async def run_proxy() -> None:
     _cached_decoy_tools = None
     _advertised_tool_names = None
     _tool_manifest_registry = ToolManifestRegistry()
+    _skill_catalog = SharedSkillCatalogState()
+    _task_registry = TaskRegistry()
 
     log_context = ExitStack()
     try:
@@ -1043,6 +1903,7 @@ async def run_proxy() -> None:
             on_list_tools=handle_list_tools,
             on_call_tool=handle_call_tool,
         )
+        _register_extension_handlers(server)
         init_options = server.create_initialization_options()
 
         server_params = StdioServerParameters(
@@ -1093,6 +1954,8 @@ async def run_proxy() -> None:
             _cached_decoy_tools = None
             _advertised_tool_names = None
             _tool_manifest_registry = ToolManifestRegistry()
+            _skill_catalog = SharedSkillCatalogState()
+            _task_registry = TaskRegistry()
             _audit_chain = None
             _protected_credentials = frozenset()
             _delegation_root_public_key = None

@@ -11,6 +11,7 @@ import asyncio
 import base64
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
+import copy
 from dataclasses import dataclass, field
 import hashlib
 import heapq
@@ -1897,3 +1898,35 @@ class RootIngressBarrier:
             if self.active_count(root_jti) == 0:
                 with self._guard:
                     self._waiters.pop(key, None)
+
+
+def canonicalize_stdio_proof_payload(
+    payload: Mapping[str, Any],
+    *,
+    method: str | None = None,
+) -> dict[str, Any]:
+    """Return a copy of ``payload`` with ``_meta['io.mora/delegationProof']`` stripped and ``method`` bound."""
+    cleaned_params = copy.deepcopy(dict(payload))
+    meta = cleaned_params.get("_meta")
+    if isinstance(meta, Mapping):
+        clean_meta = {k: v for k, v in meta.items() if k != "io.mora/delegationProof"}
+        if clean_meta:
+            cleaned_params["_meta"] = clean_meta
+        else:
+            cleaned_params.pop("_meta", None)
+    if method is not None:
+        if not isinstance(method, str) or not method:
+            raise ValueError("stdio proof method must be a non-empty string")
+        return {"method": method, "params": cleaned_params}
+    return cleaned_params
+
+
+def compute_stdio_body_sha256(
+    payload: Mapping[str, Any],
+    *,
+    method: str | None = None,
+) -> str:
+    """Compute canonical SHA-256 hex digest over a proof-stripped stdio request envelope."""
+    cleaned = canonicalize_stdio_proof_payload(payload, method=method)
+    canonical = json.dumps(cleaned, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
