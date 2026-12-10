@@ -347,10 +347,19 @@ def _is_in_ml_scope(call: ToolCall, policy: Policy | None = None) -> bool:
 async def handle_list_tools(
     ctx: ServerRequestContext[Any],
     params: types.PaginatedRequestParams | None,
-) -> types.ListToolsResult:
+) -> types.ListToolsResult | types.ErrorData:
     """Handle ``tools/list``: return real tools + injected decoys."""
     global _cached_real_tools, _cached_decoy_tools, _advertised_tool_names
     pol = get_active_policy()
+    _, extra_creds, del_err = _verify_stdio_meta_delegation(
+        getattr(params, "meta", None),
+        method="tools/list",
+        body_payload=_params_to_dict(params),
+        pol=pol,
+    )
+    if del_err is not None:
+        return types.ErrorData(code=-32003, message=redact_diagnostics(del_err, _protected_credentials | extra_creds))
+
     # Refresh the catalog so mutations are compared with the pinned definitions.
     if _client_session is not None:
         try:
@@ -850,6 +859,22 @@ def _params_to_dict(params: Any) -> dict[str, Any]:
     return {}
 
 
+async def _wait_for_stdio_continuation(
+    delegation: VerifiedDelegation, policy: Policy, credentials: frozenset[str],
+) -> types.ErrorData | None:
+    try:
+        await _delegation_taint_barrier.wait_for_ingress(
+            delegation.root_jti, timeout=float(policy.call_timeout_s)
+        )
+        delegation.assert_active(revocation_store=_delegation_revocation_store)
+    except TimeoutError:
+        return types.ErrorData(code=-32003, message="Timed out waiting for in-flight root ingress classification")
+    except DelegationError as exc:
+        reason = redact_diagnostics(str(exc), _protected_credentials | credentials)
+        return types.ErrorData(code=-32003, message=f"MCP02 delegation expired or revoked: {reason}")
+    return None
+
+
 async def _send_downstream_extension(method: str, params_dict: dict[str, Any], *, timeout_s: float) -> Any:
     assert _client_session is not None, "Client session not initialised"
     req = types.Request[_ExtParams, str](
@@ -980,11 +1005,16 @@ async def handle_read_resource(
     engine = _build_engine(pol)
 
     input_responses = getattr(params, "input_responses", None) or p_dict.get("inputResponses")
-    if isinstance(input_responses, Mapping):
+    is_retry = isinstance(input_responses, Mapping)
+    if is_retry:
+        if verified_del is not None:
+            wait_err = await _wait_for_stdio_continuation(verified_del, pol, extra_creds)
+            if wait_err is not None:
+                return wait_err
         ir_dec = engine.evaluate_input_responses(
             "resources/read",
             uri or "resources/read",
-            input_responses,
+            p_dict.get("inputResponses", input_responses),
             delegation=verified_del,
             extra_credentials=extra_creds,
         )
@@ -993,11 +1023,6 @@ async def handle_read_resource(
                 code=-32003,
                 message=redact_diagnostics(ir_dec.verdict.reason, _protected_credentials | extra_creds),
             )
-        if verified_del is not None:
-            bv = engine.consume_delegation_budget(verified_del)
-            if bv is not None:
-                return types.ErrorData(code=-32003, message=bv.reason)
-
     is_skill = uri.strip().lower().startswith("skill://")
     pinned_skill = None
     pinned_entry = None
@@ -1024,11 +1049,14 @@ async def handle_read_resource(
     eff_root = verified_del.root_jti if verified_del is not None else None
     res_token = engine.task_registry.reserve_pending_ingress(principal_key=eff_pk, root_jti=eff_root)
     began_del_ingress = False
-    if verified_del is not None:
-        _delegation_taint_barrier.begin_ingress(verified_del.root_jti)
-        began_del_ingress = True
-
     try:
+        if verified_del is not None:
+            _delegation_taint_barrier.begin_ingress(verified_del.root_jti)
+            began_del_ingress = True
+            if is_retry:
+                bv = engine.consume_delegation_budget(verified_del)
+                if bv is not None:
+                    return types.ErrorData(code=-32003, message=bv.reason)
         with anyio.fail_after(pol.call_timeout_s):
             raw_res = await _client_session.read_resource(
                 params.uri if hasattr(params, "uri") else uri,  # type: ignore[arg-type]
@@ -1307,6 +1335,11 @@ async def handle_tasks_update(
             code=-32602,
             message="params.inputResponses is required and must be a non-empty object of non-empty objects",
         )
+
+    if verified_del is not None:
+        wait_err = await _wait_for_stdio_continuation(verified_del, pol, extra_creds)
+        if wait_err is not None:
+            return wait_err
 
     engine = _build_engine(pol)
     binding, auth_verdict = engine.authorize_task_request(

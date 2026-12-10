@@ -24,6 +24,7 @@ import config
 import proxy
 from models import ToolCall, Verdict
 from tripwire.cli import main as gateway_main
+from test_http_sse_proxy import _verified_principal_headers
 from tripwire.delegation import (
     DelegationBudgetTracker,
     DelegationScopeError,
@@ -560,9 +561,12 @@ async def test_skills_modern_http_pinning_private_isolation_and_attacks(tmp_path
     up_app = Starlette(routes=[Route("/mcp", skill_upstream, methods=["POST"])])
     up_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=up_app), follow_redirects=False)
     events_path = tmp_path / "events.jsonl"
+    policy = _make_policy(tmp_path, skills=SkillsPolicy(max_skill_bytes=512))
+    root_public, principal_headers = _verified_principal_headers(policy)
     cfg = HttpProxyConfig(
         upstream_url="https://upstream.example/mcp",
-        policy=_make_policy(tmp_path, skills=SkillsPolicy(max_skill_bytes=512)),
+        policy=policy,
+        delegation_root_public_key=root_public,
         events_path=events_path,
         proxy_token="",
         http_client=up_client,
@@ -572,8 +576,8 @@ async def test_skills_modern_http_pinning_private_isolation_and_attacks(tmp_path
         base_url="http://127.0.0.1:8765",
     )
 
-    auth_a = {"Authorization": "Bearer user-a"}
-    auth_b = {"Authorization": "Bearer user-b"}
+    auth_a = principal_headers("user-a")
+    auth_b = principal_headers("user-b")
 
     async with px_client, up_client:
         # 1. Private skill catalog for A is isolated from B.
@@ -669,7 +673,7 @@ async def test_skills_modern_http_pinning_private_isolation_and_attacks(tmp_path
             # Re-pin clean reader each time because integrity violation quarantines 'reader' fail-closed!
             await px_client.post(
                 "/mcp",
-                headers=_modern_headers("skills/list", extra={"Authorization": f"Bearer user-c{idx}"}),
+                headers=_modern_headers("skills/list", extra=principal_headers(f"user-c{idx}")),
                 json={"jsonrpc": "2.0", "id": idx * 10, "method": "skills/list", "params": {"_meta": _modern_meta()}},
             )
         # Note: modern shared skill catalog quarantined 'reader' on first failure! Let's test on fresh apps or private scope:
@@ -992,9 +996,12 @@ async def test_tasks_modern_http_ownership_deferred_taint_notifications_and_canc
 
     up_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=Starlette(routes=[Route("/mcp", task_upstream, methods=["POST"])])))
     events_path = tmp_path / "events.jsonl"
+    policy = _make_policy(tmp_path)
+    root_public, principal_headers = _verified_principal_headers(policy)
     cfg = HttpProxyConfig(
         upstream_url="https://upstream.example/mcp",
-        policy=_make_policy(tmp_path),
+        policy=policy,
+        delegation_root_public_key=root_public,
         events_path=events_path,
         upstream_headers={"Authorization": f"Bearer {upstream_secret}"},
         proxy_token="",
@@ -1002,8 +1009,8 @@ async def test_tasks_modern_http_ownership_deferred_taint_notifications_and_canc
     )
     px_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=create_http_proxy_app(cfg)), base_url="http://127.0.0.1:8765")
 
-    auth_a = {"Authorization": "Bearer principal-a"}
-    auth_b = {"Authorization": "Bearer principal-b"}
+    auth_a = principal_headers("principal-a")
+    auth_b = principal_headers("principal-b")
 
     async with px_client, up_client:
         await px_client.post("/mcp", headers=_modern_headers("tools/list", extra=auth_a), json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"_meta": _modern_meta()}})

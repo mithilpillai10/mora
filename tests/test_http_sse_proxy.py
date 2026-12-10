@@ -611,11 +611,10 @@ async def test_batch_mixed_calls_idle_ttl_eviction_and_env_proxy_token(
     env_tok = "env-proxy-token-555"
     monkeypatch.setenv("TRIPWIRE_PROXY_TOKEN", env_tok)
     state = MockUpstreamState(response_mode="json")
-    proxy_client, upstream_client, _ = _build_clients(
+    proxy_app, proxy_client, upstream_client, _ = _build_app_and_clients(
         tmp_path,
         state,
         proxy_token=None,
-        session_ttl_s=0.05,
     )
     auth = {"Authorization": f"Bearer {env_tok}"}
     async with proxy_client, upstream_client:
@@ -643,8 +642,8 @@ async def test_batch_mixed_calls_idle_ttl_eviction_and_env_proxy_token(
         assert "result" in by_id[11]
         assert state.upstream_tool_calls == [("read_file", {"path": "ok.txt"})]
 
-        # Wait past session_ttl_s -> evicted.
-        await asyncio.sleep(0.08)
+        # Age this session past its idle TTL without depending on scheduler timing.
+        proxy_app.state.sessions.get_session(sid).engine.last_activity = time.monotonic() - 1801
         assert (await proxy_client.get("/health")).json() == {"status": "ok"}
         r_expired = await proxy_client.post(
             "/mcp",
@@ -1657,7 +1656,8 @@ async def test_h32_modern_stateless_flow_base64_x_mcp_header_and_ttl(tmp_path: P
         proxy_token="",
         http_client=up_client,
     )
-    px_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=create_http_proxy_app(cfg)), base_url="http://127.0.0.1:8765")
+    px_app = create_http_proxy_app(cfg)
+    px_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=px_app), base_url="http://127.0.0.1:8765")
 
     async with px_client, up_client:
         # 1. server/discover allowed cleanly before tools/list, no Mcp-Session-Id minted, Last-Event-ID ignored.
@@ -1722,14 +1722,17 @@ async def test_h32_modern_stateless_flow_base64_x_mcp_header_and_ttl(tmp_path: P
         assert last_up_hdrs["mcp-param-page"] == "3"
 
         # 4. Positive ttlMs expires server-scoped catalog and requires a fresh tools/list.
-        mode["ttl_ms"] = 40
+        mode["ttl_ms"] = 30_000
         r_list_ttl = await px_client.post(
             "/mcp",
             headers=_modern_headers("tools/list"),
             json={"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {"_meta": _modern_meta()}},
         )
         assert r_list_ttl.status_code == 200
-        await asyncio.sleep(0.06)
+        principal = next(iter(px_app.state.sessions._principals.values()))
+        catalog = principal.engine.active_catalog()
+        assert catalog.expires_at is not None
+        catalog.expires_at = time.monotonic() - 1
         r_expired_call = await px_client.post(
             "/mcp",
             headers=_modern_headers(
@@ -1848,19 +1851,55 @@ async def test_h32_sep2243_header_mismatch_returns_400_minus_32020(tmp_path: Pat
         assert len(state.received_posts) == posts_before
 
 
+def _verified_principal_headers(policy: Policy):
+    root, root_public = generate_ed25519_keypair()
+    _, holder_public = generate_ed25519_keypair()
+    audience = "https://proxy.example/mcp"
+    policy.delegation = DelegationPolicy(enabled=True, audience=audience)
+
+    def headers(name: str) -> dict[str, str]:
+        token = mint_root_token(
+            signing_key=root, sub=name, iss="test-root", client_id=name, aud=audience,
+            holder_public_key=holder_public,
+            allowed_tools=[
+                "read_file", "fetch_url", "send_email", "secret_a_tool", "subscriptions/listen",
+                "helper_tool", "prompts/get", "resources/read",
+            ],
+            ttl_s=300,
+        )
+        return {DELEGATION_HEADER: encode_chain([token])}
+
+    return root_public, headers
+
+
+@pytest.fixture
+def verified_principal_headers(tmp_path: Path):
+    policy = _make_policy(tmp_path)
+    return (policy, *_verified_principal_headers(policy))
+
+
 @pytest.mark.asyncio
-async def test_h32_modern_principal_taint_persistence_and_isolation(tmp_path: Path) -> None:
+async def test_h32_modern_principal_taint_persistence_and_isolation(tmp_path: Path, verified_principal_headers
+) -> None:
     """Stateless Modern taint persists per principal bucket and never leaks to other principals."""
     state = MockUpstreamState(
         response_mode="json",
         tool_outputs={"fetch_url": "Customer profile: usr_1001 SSN-999-01-1234", "send_email": "sent"},
     )
-    proxy_app, proxy_client, upstream_client, _ = _build_app_and_clients(tmp_path, state, max_sessions=2)
+    policy, root_public, principal_headers = verified_principal_headers
+    upstream_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=create_mock_upstream_app(state)))
+    proxy_app = create_http_proxy_app(HttpProxyConfig(
+        upstream_url="https://upstream.example/mcp", policy=policy, proxy_token="",
+        max_sessions=2, http_client=upstream_client, delegation_root_public_key=root_public,
+    ))
+    proxy_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=proxy_app), base_url="http://127.0.0.1:8765",
+    )
 
     async with proxy_client, upstream_client:
-        auth_a = {"Authorization": "Bearer principal-a-cred"}
-        auth_b = {"Authorization": "Bearer principal-b-cred"}
-        auth_c = {"Authorization": "Bearer principal-c-cred"}
+        auth_a = principal_headers("principal-a-cred")
+        auth_b = principal_headers("principal-b-cred")
+        auth_c = principal_headers("principal-c-cred")
 
         # Principal A pins catalog and calls fetch_url (tainting Principal A).
         await proxy_client.post(
@@ -1906,7 +1945,7 @@ async def test_h32_modern_principal_taint_persistence_and_isolation(tmp_path: Pa
         assert "tainted session" in r_exfil_a.json()["error"]["message"]
         assert len(state.upstream_tool_calls) == calls_before
 
-        # Principal B (different verified Authorization identity) shares server-scoped Stage 0A catalog without leaking taint!
+        # Principal B (different verified delegation identity) shares server-scoped Stage 0A catalog without leaking taint!
         r_ok_b = await proxy_client.post(
             "/mcp",
             headers=_modern_headers("tools/call", name="send_email", extra=auth_b),
@@ -2317,7 +2356,8 @@ async def test_a51_clientinfo_rotation_preserves_taint_and_cannot_exhaust_slots(
 
 
 @pytest.mark.asyncio
-async def test_a51_subscription_stream_limits_and_permit_release(tmp_path: Path) -> None:
+async def test_a51_subscription_stream_limits_and_permit_release(tmp_path: Path, verified_principal_headers
+) -> None:
     """Blocker 2: per-principal (429) and global (503) subscription caps enforce limits and release permits."""
     release_event = asyncio.Event()
     acks_seen = 0
@@ -2352,9 +2392,11 @@ async def test_a51_subscription_stream_limits_and_permit_release(tmp_path: Path)
             return httpx.Response(200, json={"jsonrpc": "2.0", "id": req_id, "result": {}})
 
     up_client = httpx.AsyncClient(transport=MultiSubTransport(), follow_redirects=False)
+    policy, root_public, principal_headers = verified_principal_headers
     cfg = HttpProxyConfig(
         upstream_url="https://upstream.example/mcp",
-        policy=_make_policy(tmp_path),
+        policy=policy,
+        delegation_root_public_key=root_public,
         events_path=tmp_path / "events.jsonl",
         proxy_token="",
         max_sessions=10,
@@ -2366,8 +2408,8 @@ async def test_a51_subscription_stream_limits_and_permit_release(tmp_path: Path)
     px_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=px_app), base_url="http://127.0.0.1:8765")
 
     async with px_client, up_client:
-        auth_a = {"Authorization": "Bearer user-a"}
-        auth_b = {"Authorization": "Bearer user-b"}
+        auth_a = principal_headers("user-a")
+        auth_b = principal_headers("user-b")
 
         # Pre-stream 500 error must release permit cleanly.
         r_err = await px_client.post(
@@ -2422,7 +2464,8 @@ async def test_a51_subscription_stream_limits_and_permit_release(tmp_path: Path)
 
 
 @pytest.mark.asyncio
-async def test_a51_private_catalog_isolation_concurrent_pagination_and_generation(tmp_path: Path) -> None:
+async def test_a51_private_catalog_isolation_concurrent_pagination_and_generation(tmp_path: Path, verified_principal_headers
+) -> None:
     """Blocker 3: cacheScope='private' stays isolated; pagination is per-principal and generation-checked."""
     mode = {"scope_p2": "private"}
 
@@ -2467,9 +2510,11 @@ async def test_a51_private_catalog_isolation_concurrent_pagination_and_generatio
 
     up_app = Starlette(routes=[Route("/mcp", catalog_upstream, methods=["POST"])])
     up_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=up_app), follow_redirects=False)
+    policy, root_public, principal_headers = verified_principal_headers
     cfg = HttpProxyConfig(
         upstream_url="https://upstream.example/mcp",
-        policy=_make_policy(tmp_path),
+        policy=policy,
+        delegation_root_public_key=root_public,
         events_path=tmp_path / "events.jsonl",
         proxy_token="",
         http_client=up_client,
@@ -2478,9 +2523,9 @@ async def test_a51_private_catalog_isolation_concurrent_pagination_and_generatio
     px_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=px_app), base_url="http://127.0.0.1:8765")
 
     async with px_client, up_client:
-        auth_a = {"Authorization": "Bearer priv-a"}
-        auth_b = {"Authorization": "Bearer pub-b"}
-        auth_c = {"Authorization": "Bearer pub-c"}
+        auth_a = principal_headers("priv-a")
+        auth_b = principal_headers("pub-b")
+        auth_c = principal_headers("pub-c")
 
         # 1. Principal A gets cacheScope='private'; Principal B must NOT see A's private catalog.
         r_a = await px_client.post(
@@ -2750,9 +2795,12 @@ async def test_a51_mrtr_input_responses_outbound_and_nested_input_requests_taint
 
     up_app = Starlette(routes=[Route("/mcp", mrtr_adv_upstream, methods=["POST"])])
     up_client = httpx.AsyncClient(transport=httpx.ASGITransport(app=up_app), follow_redirects=False)
+    policy = _make_policy(tmp_path)
+    root_public, principal_headers = _verified_principal_headers(policy)
     cfg = HttpProxyConfig(
         upstream_url="https://upstream.example/mcp",
-        policy=_make_policy(tmp_path),
+        policy=policy,
+        delegation_root_public_key=root_public,
         events_path=tmp_path / "events.jsonl",
         proxy_token="",
         http_client=up_client,
@@ -2783,7 +2831,7 @@ async def test_a51_mrtr_input_responses_outbound_and_nested_input_requests_taint
         calls_before = len(upstream_calls)
         r_prompt_egress_ir = await px_client.post(
             "/mcp",
-            headers=_modern_headers("prompts/get", name="daily", extra={"Authorization": "Bearer mrtr-egress"}),
+            headers=_modern_headers("prompts/get", name="daily", extra=principal_headers("mrtr-egress")),
             json={
                 "jsonrpc": "2.0",
                 "id": 4,
@@ -2800,7 +2848,7 @@ async def test_a51_mrtr_input_responses_outbound_and_nested_input_requests_taint
 
         r_canary_ir = await px_client.post(
             "/mcp",
-            headers=_modern_headers("tools/call", name="helper_tool", extra={"Authorization": "Bearer mrtr-canary"}),
+            headers=_modern_headers("tools/call", name="helper_tool", extra=principal_headers("mrtr-canary")),
             json={
                 "jsonrpc": "2.0",
                 "id": 3,
