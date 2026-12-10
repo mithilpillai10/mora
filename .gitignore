@@ -32,4 +32,4 @@ end-term-report*
 scripts/build_pbl3_report.py
 
 # Private agent handoffs and review transcripts
-/handoff files/
+/handoff-files/
