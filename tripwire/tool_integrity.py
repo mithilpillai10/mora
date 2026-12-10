@@ -191,6 +191,14 @@ def inspect_and_sanitize_tool_description(
     return sanitized.strip(), findings
 
 
+_SCHEMA_INSPECT_ALL_KEYS = frozenset({"title", "description", "examples", "default", "enum"})
+DEFAULT_MAX_REGISTRY_ENTRIES = 1024
+
+
+class ToolRegistryCapacityError(ValueError):
+    """Raised when ``ToolManifestRegistry`` reaches its cumulative retained entry cap."""
+
+
 def inspect_tool_metadata(tool: dict[str, Any]) -> list[str]:
     """Report suspicious descriptive strings without rewriting tool contracts."""
     findings: list[str] = []
@@ -198,7 +206,19 @@ def inspect_tool_metadata(tool: dict[str, Any]) -> list[str]:
     def inspect(value: Any, path: str, *, all_strings: bool = False) -> None:
         if isinstance(value, dict):
             for key, child in value.items():
-                inspect(child, f"{path}.{key}", all_strings=all_strings or key in {"title", "description"})
+                if key == "properties" and isinstance(child, dict):
+                    for prop_name in child:
+                        if isinstance(prop_name, str):
+                            _, key_issues = inspect_and_sanitize_tool_description("", prop_name)
+                            findings.extend(f"{path}.properties.{prop_name}: {issue}" for issue in key_issues)
+                elif all_strings and isinstance(key, str):
+                    _, key_issues = inspect_and_sanitize_tool_description("", key)
+                    findings.extend(f"{path}.{key}: {issue}" for issue in key_issues)
+                inspect(
+                    child,
+                    f"{path}.{key}",
+                    all_strings=all_strings or key in _SCHEMA_INSPECT_ALL_KEYS,
+                )
         elif isinstance(value, list):
             for index, child in enumerate(value):
                 inspect(child, f"{path}[{index}]", all_strings=all_strings)
@@ -220,8 +240,14 @@ def inspect_tool_metadata(tool: dict[str, Any]) -> list[str]:
 class ToolManifestRegistry:
     """Pin tool definitions, sanitize descriptions, and quarantine mutations."""
 
-    def __init__(self, *, quarantine_poisoned: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        quarantine_poisoned: bool = False,
+        max_entries: int = DEFAULT_MAX_REGISTRY_ENTRIES,
+    ) -> None:
         self.quarantine_poisoned = quarantine_poisoned
+        self._max_entries = max(1, int(max_entries))
         self._pinned_fingerprints: dict[str, str] = {}
         self._pinned_names: dict[str, str] = {}
         self._quarantined: dict[str, str] = {}
@@ -233,6 +259,30 @@ class ToolManifestRegistry:
         self.rug_pull_detected: bool = False
         self.reason: str = ""
         self.last_findings: dict[str, list[str]] = {}
+
+    def clone_for_probe(self) -> ToolManifestRegistry:
+        """Return an isolated copy preserving pins and quarantines for staged pagination checks."""
+        clone = ToolManifestRegistry(
+            quarantine_poisoned=self.quarantine_poisoned,
+            max_entries=self._max_entries,
+        )
+        clone._pinned_fingerprints = dict(self._pinned_fingerprints)
+        clone._pinned_names = dict(self._pinned_names)
+        clone._quarantined = dict(self._quarantined)
+        clone._description_findings = {k: list(v) for k, v in self._description_findings.items()}
+        clone._sanitized_objects = dict(self._sanitized_objects)
+        return clone
+
+    def _retained_entry_count(self) -> int:
+        return len(self._pinned_fingerprints.keys() | self._quarantined.keys())
+
+    def _ensure_entry_capacity(self, name: str) -> None:
+        if name in self._pinned_fingerprints or name in self._quarantined:
+            return
+        if self._retained_entry_count() >= self._max_entries:
+            raise ToolRegistryCapacityError(
+                f"ToolManifestRegistry cumulative entry capacity ({self._max_entries}) reached (fail-closed)"
+            )
 
     @property
     def pinned_fingerprints(self) -> dict[str, str]:
@@ -275,6 +325,7 @@ class ToolManifestRegistry:
                 or key in reserved_keys
                 or self._pinned_names.get(key, name) != name
             ):
+                self._ensure_entry_capacity(name)
                 self._quarantined[name] = "invalid, duplicate, or shadowed tool identifier"
                 continue
 
@@ -292,6 +343,7 @@ class ToolManifestRegistry:
 
             pinned = self._pinned_fingerprints.get(name)
             if pinned is None:
+                self._ensure_entry_capacity(name)
                 self._pinned_fingerprints[name] = fingerprint
                 self._pinned_names[key] = name
             elif pinned != fingerprint:
@@ -312,6 +364,8 @@ class ToolManifestRegistry:
                 if sanitized != description:
                     tool["description"] = sanitized
                     sanitized_fingerprint = compute_tool_fingerprint(tool)
+                    if len(self._sanitized_objects) >= self._max_entries and id(tool) not in self._sanitized_objects:
+                        self._sanitized_objects.pop(next(iter(self._sanitized_objects)), None)
                     self._sanitized_objects[id(tool)] = (
                         tool,
                         raw_fingerprint,

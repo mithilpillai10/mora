@@ -8,8 +8,10 @@ import copy
 from dataclasses import dataclass, field
 import hashlib
 import hmac
+import os
 from pathlib import Path
 import re
+import stat
 import threading
 import time
 from typing import Any
@@ -195,9 +197,72 @@ def _strip_yaml_comment(line: str) -> str:
     return line.rstrip()
 
 
-def _parse_yaml_scalar(raw: str, *, depth: int = 0) -> Any:
+_YAML_DOUBLE_QUOTED_ESCAPES: dict[str, str] = {
+    "0": "\x00",
+    "a": "\x07",
+    "b": "\x08",
+    "t": "\t",
+    "\t": "\t",
+    "n": "\n",
+    "v": "\x0b",
+    "f": "\x0c",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    '"': '"',
+    "/": "/",
+    "\\": "\\",
+    "N": "\x85",
+    "_": "\xa0",
+    "L": "\u2028",
+    "P": "\u2029",
+}
+_YAML_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _unescape_yaml_double_quoted(inner: str) -> str:
+    """Decode YAML 1.2 double-quoted escapes strictly; reject unsupported escapes."""
+    out: list[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == '"':
+            raise ValueError("Unexpected unescaped double quote inside YAML scalar")
+        if ch == "\\":
+            if i + 1 >= n:
+                raise ValueError("Trailing backslash in double-quoted YAML scalar")
+            nxt = inner[i + 1]
+            if nxt in _YAML_DOUBLE_QUOTED_ESCAPES:
+                out.append(_YAML_DOUBLE_QUOTED_ESCAPES[nxt])
+                i += 2
+                continue
+            if nxt in ("x", "u", "U"):
+                width = 2 if nxt == "x" else (4 if nxt == "u" else 8)
+                hex_start = i + 2
+                hex_end = hex_start + width
+                if hex_end > n:
+                    raise ValueError(f"Truncated \\{nxt} escape in double-quoted YAML scalar")
+                hex_part = inner[hex_start:hex_end]
+                if not all(c in _YAML_HEX_DIGITS for c in hex_part):
+                    raise ValueError(f"Invalid hex digits in \\{nxt} escape in double-quoted YAML scalar")
+                cp = int(hex_part, 16)
+                if cp > 0x10FFFF or (0xD800 <= cp <= 0xDFFF):
+                    raise ValueError(f"Invalid Unicode code point in \\{nxt} escape")
+                out.append(chr(cp))
+                i = hex_end
+                continue
+            raise ValueError(f"Unsupported YAML double-quoted escape sequence \\{nxt}")
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _parse_yaml_scalar(raw: str, *, depth: int = 0, key_counter: list[int] | None = None) -> Any:
     if depth > _MAX_FRONTMATTER_DEPTH:
         raise ValueError("SKILL.md frontmatter exceeds maximum nesting depth")
+    if key_counter is None:
+        key_counter = [0]
     val = raw.strip()
     if val == "" or val in ("null", "Null", "NULL", "~"):
         return None
@@ -206,29 +271,15 @@ def _parse_yaml_scalar(raw: str, *, depth: int = 0) -> Any:
     if val in ("false", "False", "FALSE"):
         return False
     if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
-        inner = val[1:-1]
-        out: list[str] = []
-        i = 0
-        while i < len(inner):
-            ch = inner[i]
-            if ch == "\\" and i + 1 < len(inner):
-                nxt = inner[i + 1]
-                escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "/": "/"}
-                if nxt in escapes:
-                    out.append(escapes[nxt])
-                    i += 2
-                    continue
-            out.append(ch)
-            i += 1
-        return "".join(out)
+        return _unescape_yaml_double_quoted(val[1:-1])
     if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
         return val[1:-1].replace("''", "'")
     if val.startswith(("&", "*", "!")):
         raise ValueError("YAML anchors, aliases, and tags are forbidden")
     if val.startswith("[") and val.endswith("]"):
-        return _parse_inline_yaml_list(val[1:-1], depth=depth + 1)
+        return _parse_inline_yaml_list(val[1:-1], depth=depth + 1, key_counter=key_counter)
     if val.startswith("{") and val.endswith("}"):
-        return _parse_inline_yaml_map(val[1:-1], depth=depth + 1)
+        return _parse_inline_yaml_map(val[1:-1], depth=depth + 1, key_counter=key_counter)
     if re.fullmatch(r"-?[0-9]+", val):
         return int(val)
     if re.fullmatch(r"-?[0-9]+\.[0-9]+", val):
@@ -289,34 +340,47 @@ def _split_inline_yaml_elements(s: str, *, open_ch: str, close_ch: str) -> list[
     return parts
 
 
-def _parse_inline_yaml_list(inner: str, *, depth: int = 1) -> list[Any]:
+def _parse_inline_yaml_list(
+    inner: str, *, depth: int = 1, key_counter: list[int] | None = None
+) -> list[Any]:
     if depth > _MAX_FRONTMATTER_DEPTH:
         raise ValueError("SKILL.md frontmatter exceeds maximum nesting depth")
+    if key_counter is None:
+        key_counter = [0]
     s = inner.strip()
     if not s:
         return []
     return [
-        _parse_yaml_scalar(elem, depth=depth)
+        _parse_yaml_scalar(elem, depth=depth, key_counter=key_counter)
         for elem in _split_inline_yaml_elements(s, open_ch="[", close_ch="]")
     ]
 
 
-def _parse_inline_yaml_map(inner: str, *, depth: int = 1) -> dict[str, Any]:
+def _parse_inline_yaml_map(
+    inner: str, *, depth: int = 1, key_counter: list[int] | None = None
+) -> dict[str, Any]:
     if depth > _MAX_FRONTMATTER_DEPTH:
         raise ValueError("SKILL.md frontmatter exceeds maximum nesting depth")
+    if key_counter is None:
+        key_counter = [0]
     s = inner.strip()
     if not s:
         return {}
     out: dict[str, Any] = {}
     for elem in _split_inline_yaml_elements(s, open_ch="{", close_ch="}"):
-        key, raw_val = _split_yaml_key_value(elem.strip(), depth=depth)
+        key_counter[0] += 1
+        if key_counter[0] > _MAX_FRONTMATTER_KEYS:
+            raise ValueError("SKILL.md frontmatter exceeds maximum key count")
+        key, raw_val = _split_yaml_key_value(elem.strip(), depth=depth, key_counter=key_counter)
         if key in out:
             raise ValueError(f"Duplicate key {key!r} in inline YAML mapping")
-        out[key] = _parse_yaml_scalar(raw_val, depth=depth)
+        out[key] = _parse_yaml_scalar(raw_val, depth=depth, key_counter=key_counter)
     return out
 
 
-def _split_yaml_key_value(content: str, *, depth: int = 0) -> tuple[str, str]:
+def _split_yaml_key_value(
+    content: str, *, depth: int = 0, key_counter: list[int] | None = None
+) -> tuple[str, str]:
     if depth > _MAX_FRONTMATTER_DEPTH:
         raise ValueError("SKILL.md frontmatter exceeds maximum nesting depth")
     in_single = False
@@ -354,7 +418,7 @@ def _split_yaml_key_value(content: str, *, depth: int = 0) -> tuple[str, str]:
                 raw_val = content[idx + 1 :].strip()
                 if not raw_key or raw_key.startswith(("[", "{")):
                     raise ValueError("Frontmatter mapping key must be a scalar string, not a collection")
-                key = _parse_yaml_scalar(raw_key, depth=depth + 1)
+                key = _parse_yaml_scalar(raw_key, depth=depth + 1, key_counter=key_counter)
                 if not isinstance(key, str) or not key:
                     raise ValueError("Frontmatter mapping key must be a non-empty string")
                 return key, raw_val
@@ -405,10 +469,9 @@ def parse_yaml_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, str]:
                 return None, "", "SKILL.md frontmatter contains forbidden YAML tags, anchors, or aliases"
         entries.append((indent, content))
 
-    key_count = 0
+    key_counter = [0]
 
     def _parse_block(start: int, base_indent: int, depth: int) -> tuple[Any, int]:
-        nonlocal key_count
         if depth > _MAX_FRONTMATTER_DEPTH:
             raise ValueError("SKILL.md frontmatter exceeds maximum nesting depth")
         if start >= len(entries):
@@ -434,7 +497,7 @@ def parse_yaml_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, str]:
                         items.append(None)
                         idx += 1
                 else:
-                    items.append(_parse_yaml_scalar(item_str, depth=depth + 1))
+                    items.append(_parse_yaml_scalar(item_str, depth=depth + 1, key_counter=key_counter))
                     idx += 1
             return items, idx
 
@@ -448,10 +511,10 @@ def parse_yaml_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, str]:
                 raise ValueError("Unexpected indentation in YAML mapping")
             if cnt == "-" or cnt.startswith("- "):
                 break
-            key_count += 1
-            if key_count > _MAX_FRONTMATTER_KEYS:
+            key_counter[0] += 1
+            if key_counter[0] > _MAX_FRONTMATTER_KEYS:
                 raise ValueError("SKILL.md frontmatter exceeds maximum key count")
-            key, val_str = _split_yaml_key_value(cnt, depth=depth)
+            key, val_str = _split_yaml_key_value(cnt, depth=depth, key_counter=key_counter)
             if key in mapping:
                 raise ValueError(f"Duplicate key {key!r} in SKILL.md frontmatter")
             if val_str == "":
@@ -467,7 +530,7 @@ def parse_yaml_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, str]:
                     mapping[key] = None
                     idx += 1
             else:
-                mapping[key] = _parse_yaml_scalar(val_str, depth=depth)
+                mapping[key] = _parse_yaml_scalar(val_str, depth=depth, key_counter=key_counter)
                 idx += 1
         return mapping, idx
 
@@ -1171,17 +1234,53 @@ def audit_skill_manifest(payload: Any, policy: SkillsPolicy) -> list[dict[str, A
 
 def audit_skill_directory(directory: Path, policy: SkillsPolicy) -> list[dict[str, Any]]:
     """Build pins and inspect SKILL.md and its frontmatter-declared companion files."""
-    directory = directory.resolve(strict=True)
+    raw_dir = Path(directory)
+    if raw_dir.is_symlink():
+        raise SkillIntegrityError("Skill directory itself must not be a symlink")
+    directory = raw_dir.resolve(strict=True)
+    if not directory.is_dir():
+        raise SkillIntegrityError(f"Expected a directory for skill audit: {directory!s}")
     name = directory.name
     base_uri, error = validate_skill_uri(f"skill://{name}", expected_skill_name=name)
     if base_uri is None:
         raise SkillIntegrityError(error)
 
     def read_file(relative_path: str) -> bytes:
-        candidate = (directory / relative_path).resolve(strict=True)
-        if not candidate.is_relative_to(directory) or not candidate.is_file():
+        if (
+            not isinstance(relative_path, str)
+            or not relative_path
+            or "\x00" in relative_path
+            or "\\" in relative_path
+            or ":" in relative_path
+            or relative_path.startswith("/")
+            or Path(relative_path).is_absolute()
+        ):
+            raise SkillIntegrityError(f"Invalid relative companion path inside skill directory: {relative_path!r}")
+        parts = relative_path.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            raise SkillIntegrityError(f"Path traversal or empty segment forbidden in skill directory: {relative_path!r}")
+
+        cur = directory
+        for part in parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise SkillIntegrityError(f"Symlink is forbidden inside skill directory: {relative_path!r}")
+
+        candidate = cur.resolve(strict=True)
+        if not candidate.is_relative_to(directory) or candidate == directory:
             raise SkillIntegrityError(f"Expected a regular file inside the skill directory: {relative_path!r}")
-        with candidate.open("rb") as stream:
+
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(str(candidate), flags)
+        except OSError as exc:
+            raise SkillIntegrityError(
+                f"Cannot open regular file inside skill directory {relative_path!r}: {exc}"
+            ) from exc
+        with os.fdopen(fd, "rb") as stream:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise SkillIntegrityError(f"Expected a regular file inside the skill directory: {relative_path!r}")
             data = stream.read(policy.max_skill_bytes + 1)
         if len(data) > policy.max_skill_bytes:
             raise SkillIntegrityError(f"{relative_path!r} exceeds max_skill_bytes")

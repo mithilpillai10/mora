@@ -9,6 +9,7 @@ import copy
 from dataclasses import dataclass, field
 import email.utils
 import hmac
+import inspect
 import ipaddress
 import json
 import logging
@@ -24,6 +25,7 @@ import uuid
 import mcp.types as types
 
 import config
+from detect.canaries import scan_canary
 from detect.rules import check_rules, extract_sensitive_identifiers
 from logger import emit as emit_event
 from models import ToolCall, ToolResult, Verdict
@@ -68,6 +70,18 @@ MAX_CATALOG_TTL_S: float = 300.0  # 5 minutes upper bound on server-supplied too
 _MAX_STAGED_PAGES: int = 64
 _MAX_SESSION_FINGERPRINTS: int = 4096
 _OUTBOUND_SPLIT_WINDOW: int = 10
+_OUTBOUND_CANARY_TOOLS = frozenset({
+    "send_email",
+    "fetch_url",
+    "post_message",
+    "send_direct_message",
+    "post_webpage",
+    "send_money",
+    "schedule_transaction",
+    "share_file",
+    "webhook",
+    "http_post",
+})
 _DELEGATION_URL_RE = re.compile(r'(?:[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"\'<>]+|//[^\s"\'<>]+)')
 _DELEGATION_EMAIL_RE = re.compile(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+')
 _PATH_ARG_KEYS = frozenset({
@@ -473,7 +487,16 @@ class SessionEngine:
         self.events_path: Path | None = Path(events_path) if events_path is not None else None
         self._emit_fn = emit_fn
         self._rules_fn = rules_fn or check_rules
+        self._resolved_rules_fn: Callable[..., Verdict] | None = None
+        self._rules_accepts_policy: bool = False
+        self._rules_accepts_history: bool = False
+        self._rules_accepts_profile: bool = False
+        self._bind_rules_signature(self._rules_fn)
         self._ml_scope_fn = ml_scope_fn
+        self._resolved_ml_scope_fn: Callable[..., bool] | None = None
+        self._ml_scope_accepts_policy: bool = False
+        if self._ml_scope_fn is not None:
+            self._bind_ml_scope_signature(self._ml_scope_fn)
         self._histories: dict[str, list[ToolCall]] = (
             histories if histories is not None else {self.session_id: []}
         )
@@ -1106,6 +1129,8 @@ class SessionEngine:
         fallback_root_exp: int = 0,
     ) -> Any:
         """Verify byte-size, SHA-256, YAML frontmatter parity, blob secret checks, and delivery-time catalog."""
+        if not isinstance(uri, str) or not uri:
+            raise SkillIntegrityError("MCP03 skill URI must be a non-empty string")
         pol = policy or self.policy
         skills_cfg = getattr(pol, "skills", None)
         max_skill_bytes = int(getattr(skills_cfg, "max_skill_bytes", 262_144))
@@ -1172,6 +1197,72 @@ class SessionEngine:
                 if isinstance(pinned_entry, list)
                 else {pinned_entry.uri: pinned_entry}
             )
+            if len(items) > len(file_map):
+                err = f"MCP03 skill response item count ({len(items)}) exceeds pinned files ({len(file_map)}) for {uri}"
+                self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                raise SkillIntegrityError(err)
+
+            max_encoded_blob_len = ((max_skill_bytes + 2) // 3) * 4 + 4
+            pinned_total_bytes = sum(f.size for f in file_map.values())
+            max_aggregate_bytes = max(max_skill_bytes, min(pinned_total_bytes, max_skill_bytes * 16))
+            seen_item_uris: set[str] = set()
+            total_est_bytes = 0
+            for item in items:
+                if isinstance(item, Mapping):
+                    raw_item_uri = item.get("uri")
+                    raw_text = item.get("text")
+                    raw_blob = item.get("blob")
+                else:
+                    raw_u = getattr(item, "uri", None)
+                    if raw_u is not None and not isinstance(raw_u, str):
+                        err = f"MCP03 invalid item URI type in skill response for {uri}"
+                        self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                        raise SkillIntegrityError(err)
+                    raw_item_uri = raw_u
+                    raw_text = getattr(item, "text", None)
+                    raw_blob = getattr(item, "blob", None)
+
+                if raw_item_uri is not None and (not isinstance(raw_item_uri, str) or not raw_item_uri):
+                    err = f"MCP03 invalid item URI type in skill response for {uri}"
+                    self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                    raise SkillIntegrityError(err)
+                check_uri = raw_item_uri if raw_item_uri is not None else (uri if not is_directory else "")
+                if not isinstance(check_uri, str) or not check_uri or check_uri not in file_map:
+                    err = f"MCP03 undeclared item URI {check_uri!r} in skill response"
+                    self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                    raise SkillIntegrityError(err)
+                if check_uri in seen_item_uris:
+                    err = f"MCP03 duplicate item URI {check_uri!r} in skill response"
+                    self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                    raise SkillIntegrityError(err)
+                seen_item_uris.add(check_uri)
+
+                if raw_text is not None:
+                    if not isinstance(raw_text, str):
+                        err = f"MCP03 invalid text field for {check_uri}"
+                        self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                        raise SkillIntegrityError(err)
+                    if len(raw_text) > max_skill_bytes:
+                        err = f"MCP03 skill content exceeds max_skill_bytes for {check_uri}"
+                        self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                        raise SkillIntegrityError(err)
+                    total_est_bytes += len(raw_text)
+                elif raw_blob is not None:
+                    if not isinstance(raw_blob, str):
+                        err = f"MCP03 invalid blob field for {check_uri}"
+                        self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                        raise SkillIntegrityError(err)
+                    if len(raw_blob) > max_encoded_blob_len:
+                        err = f"MCP03 encoded skill blob exceeds max_skill_bytes bound for {check_uri}"
+                        self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                        raise SkillIntegrityError(err)
+                    total_est_bytes += (len(raw_blob) * 3) // 4
+
+                if total_est_bytes > max_aggregate_bytes:
+                    err = f"MCP03 skill directory response exceeds aggregate byte budget ({max_aggregate_bytes}) for {uri}"
+                    self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
+                    raise SkillIntegrityError(err)
+
             texts_to_taint: list[str] = []
             rebuilt_items: list[dict[str, Any]] = []
             has_binary_or_text_content = False
@@ -1189,8 +1280,8 @@ class SessionEngine:
                     blob_val = getattr(item, "blob", None)
                     mime_val = getattr(item, "mimeType", None)
 
-                target_uri = item_uri or (uri if not is_directory else "")
-                if not target_uri or target_uri not in file_map:
+                target_uri = item_uri if item_uri is not None else (uri if not is_directory else "")
+                if not isinstance(target_uri, str) or not target_uri or target_uri not in file_map:
                     err = f"MCP03 undeclared item URI {target_uri!r} in skill response"
                     self._emit_skill_block(uri, err, delegation=delegation, extra_credentials=extra_credentials)
                     raise SkillIntegrityError(err)
@@ -1705,6 +1796,68 @@ class SessionEngine:
         return chunks
 
     @staticmethod
+    def _rebuild_inspected_tool_payload(payload: Any) -> Any:
+        """Strip uninspected sibling keys from a Mapping payload carrying MCP result keys."""
+        if hasattr(payload, "model_dump"):
+            payload = payload.model_dump(mode="json", by_alias=True, exclude_none=True)
+        if not isinstance(payload, Mapping):
+            return copy.deepcopy(payload)
+        has_mcp_keys = any(k in payload for k in ("content", "structuredContent", "structured_content", "text"))
+        if not has_mcp_keys:
+            return copy.deepcopy(dict(payload))
+        rebuilt: dict[str, Any] = {}
+        if "content" in payload and payload["content"] is not None:
+            rebuilt["content"] = copy.deepcopy(payload["content"])
+        for sc_key in ("structuredContent", "structured_content"):
+            if sc_key in payload and payload[sc_key] is not None:
+                rebuilt[sc_key] = copy.deepcopy(payload[sc_key])
+        if "text" in payload and isinstance(payload["text"], str) and "content" not in payload:
+            rebuilt["text"] = payload["text"]
+        if isinstance(payload.get("isError"), bool):
+            rebuilt["isError"] = payload["isError"]
+        return rebuilt
+
+    @classmethod
+    def _extract_single_non_skill_task_payload(
+        cls,
+        container: Mapping[str, Any],
+        task_obj: Mapping[str, Any],
+    ) -> tuple[str | None, Any]:
+        """Enforce strictly one payload container on completed non-skill task responses/notifications."""
+        wrapper_keys = ("result", "output", "payload")
+        direct_keys = ("content", "structuredContent", "structured_content", "contents")
+        all_payload_keys = wrapper_keys + direct_keys
+
+        if task_obj is not container and any(task_obj.get(k) is not None for k in all_payload_keys):
+            raise TaskSecurityError(
+                "Ambiguous completed task response contains nested payload inside task object"
+            )
+
+        present_wrappers = [k for k in wrapper_keys if container.get(k) is not None]
+        present_direct = [k for k in direct_keys if container.get(k) is not None]
+        if len(present_wrappers) > 1:
+            raise TaskSecurityError(
+                "Ambiguous completed task response contains multiple sibling payload containers"
+            )
+        if present_wrappers and present_direct:
+            raise TaskSecurityError(
+                "Ambiguous completed task response mixes wrapper and direct payload fields"
+            )
+        if present_wrappers:
+            wkey = present_wrappers[0]
+            return wkey, cls._rebuild_inspected_tool_payload(container[wkey])
+        if present_direct:
+            direct_payload: dict[str, Any] = {}
+            for k in present_direct:
+                direct_payload[k] = copy.deepcopy(container[k])
+            if isinstance(container.get("isError"), bool) and any(
+                k in present_direct for k in ("content", "structuredContent", "structured_content")
+            ):
+                direct_payload["isError"] = container["isError"]
+            return "__direct__", direct_payload
+        return None, None
+
+    @staticmethod
     def _extract_single_skill_task_payload(
         container: Mapping[str, Any],
         task_obj: Mapping[str, Any],
@@ -1993,6 +2146,21 @@ class SessionEngine:
                 for k in ("contents", "files", "entries", "result", "output", "payload")
             ):
                 raise TaskSecurityError("Conflicting skill payload in input_required tasks/get result")
+            out_ir = self._rebuild_allowlisted_task_envelope(
+                task_obj, result, task_id=binding.task_id, status="input_required"
+            )
+            if raw_task_sub is not None:
+                out_ir["task"] = self._rebuild_allowlisted_task_envelope(
+                    task_obj, task_id=binding.task_id, status="input_required"
+                )
+            for src in (task_obj, result):
+                if src.get("resultType") == "input_required":
+                    out_ir["resultType"] = "input_required"
+                    break
+            for src in (task_obj, result):
+                if is_valid_task_duration(src.get("ttlMs")):
+                    out_ir["ttlMs"] = src["ttlMs"]
+                    break
             mrtr_container = ir_containers[0] if ir_containers else None
             if mrtr_container is not None:
                 input_reqs = mrtr_container.get("inputRequests")
@@ -2005,6 +2173,16 @@ class SessionEngine:
                     delegation=delegation,
                     extra_credentials=extra_credentials,
                 )
+                out_ir["inputRequests"] = copy.deepcopy(dict(input_reqs))
+            ir_text_chunks = self._collect_envelope_text_fields(
+                {k: v for k, v in out_ir.items() if k not in ("inputRequests", "task")}
+            )
+            err_text = self._collect_task_error_text(task_obj, result)
+            if err_text:
+                ir_text_chunks.append(err_text)
+            combined_ir_text = "\n".join(c for c in ir_text_chunks if c)
+            if combined_ir_text:
+                self._latch_deferred_task_taint(binding, combined_ir_text, delegation=delegation)
             if not self.task_registry.mark_input_required(
                 binding.task_id,
                 expected_seq=check_seq,
@@ -2014,7 +2192,7 @@ class SessionEngine:
                 raise TaskSecurityError(
                     "Stale, cancelled, revoked, or expired task binding during tasks/get input_required update"
                 )
-            return self.redact_payload(dict(result), extra_credentials=extra_credentials)
+            return self.redact_payload(out_ir, extra_credentials=extra_credentials)
 
         if status == "completed":
             if self._is_skill_origin_binding(binding):
@@ -2042,14 +2220,22 @@ class SessionEngine:
                     out_result["result"] = verified_skill
                 inner_payload = verified_skill
             else:
-                inner_payload = result.get("result")
-                if inner_payload is None:
-                    inner_payload = result.get("output")
-                if inner_payload is None:
-                    inner_payload = result.get("payload")
-                if inner_payload is None:
-                    inner_payload = result
-                out_result = dict(result)
+                payload_key, inspected_inner = self._extract_single_non_skill_task_payload(result, task_obj)
+                out_result = self._rebuild_allowlisted_task_envelope(
+                    task_obj, result, task_id=binding.task_id, status="completed"
+                )
+                if raw_task_sub is not None:
+                    out_result["task"] = self._rebuild_allowlisted_task_envelope(
+                        task_obj, task_id=binding.task_id, status="completed"
+                    )
+                if payload_key in ("result", "output", "payload"):
+                    out_result[payload_key] = inspected_inner
+                    inner_payload = inspected_inner
+                elif payload_key == "__direct__" and isinstance(inspected_inner, Mapping):
+                    out_result.update(inspected_inner)
+                    inner_payload = inspected_inner
+                else:
+                    inner_payload = out_result
 
             text_chunks: list[str] = []
             extracted = extract_tool_result_text(inner_payload)
@@ -2107,13 +2293,29 @@ class SessionEngine:
                 )
             return self.redact_payload(out_terminal, extra_credentials=extra_credentials)
 
+        out_working = self._rebuild_allowlisted_task_envelope(
+            task_obj, result, task_id=binding.task_id, status=status
+        )
+        if raw_task_sub is not None:
+            out_working["task"] = self._rebuild_allowlisted_task_envelope(
+                task_obj, task_id=binding.task_id, status=status
+            )
+        work_chunks = self._collect_envelope_text_fields(
+            {k: v for k, v in out_working.items() if k != "task"}
+        )
+        err_text = self._collect_task_error_text(task_obj, result)
+        if err_text:
+            work_chunks.append(err_text)
+        combined_work = "\n".join(c for c in work_chunks if c)
+        if combined_work:
+            self._latch_deferred_task_taint(binding, combined_work, delegation=delegation)
         if not self.task_registry.update_status(
             binding.task_id, status, expected_seq=check_seq, revocation_store=rev_store
         ):
             raise TaskSecurityError(
                 "Stale, cancelled, revoked, or expired task binding during tasks/get status update"
             )
-        return self.redact_payload(dict(result), extra_credentials=extra_credentials)
+        return self.redact_payload(out_working, extra_credentials=extra_credentials)
 
     def record_task_cancel_result(
         self,
@@ -2296,6 +2498,21 @@ class SessionEngine:
                 for k in ("contents", "files", "entries", "result", "output", "payload")
             ):
                 raise TaskSecurityError("Conflicting skill payload in input_required task notification")
+            out_params = self._rebuild_allowlisted_task_envelope(
+                task_obj, params, task_id=binding.task_id, status="input_required"
+            )
+            if raw_task_sub is not None:
+                out_params["task"] = self._rebuild_allowlisted_task_envelope(
+                    task_obj, task_id=binding.task_id, status="input_required"
+                )
+            for src in (task_obj, params):
+                if src.get("resultType") == "input_required":
+                    out_params["resultType"] = "input_required"
+                    break
+            for src in (task_obj, params):
+                if is_valid_task_duration(src.get("ttlMs")):
+                    out_params["ttlMs"] = src["ttlMs"]
+                    break
             if ir_containers:
                 mrtr_obj = ir_containers[0]
                 if not isinstance(mrtr_obj.get("inputRequests"), Mapping):
@@ -2306,9 +2523,16 @@ class SessionEngine:
                     mrtr_obj,
                     extra_credentials=extra_credentials,
                 )
+                out_params["inputRequests"] = copy.deepcopy(dict(mrtr_obj["inputRequests"]))
+            ir_notif_chunks = self._collect_envelope_text_fields(
+                {k: v for k, v in out_params.items() if k not in ("inputRequests", "task")}
+            )
             err_text = self._collect_task_error_text(task_obj, params)
             if err_text:
-                self._latch_deferred_task_taint(binding, err_text)
+                ir_notif_chunks.append(err_text)
+            combined_ir_notif = "\n".join(c for c in ir_notif_chunks if c)
+            if combined_ir_notif:
+                self._latch_deferred_task_taint(binding, combined_ir_notif)
             if not self.task_registry.mark_input_required(
                 binding.task_id,
                 expected_seq=expected_seq,
@@ -2316,15 +2540,7 @@ class SessionEngine:
                 revocation_store=rev_store,
             ):
                 return None
-            if is_skill_origin:
-                out_params = self._rebuild_allowlisted_task_envelope(
-                    task_obj, params, task_id=binding.task_id, status="input_required"
-                )
-                if ir_containers:
-                    out_params["inputRequests"] = copy.deepcopy(dict(ir_containers[0]["inputRequests"]))
-                out_msg = {"jsonrpc": "2.0", "method": notif_method, "params": out_params}
-            else:
-                out_msg = dict(msg)
+            out_msg = {"jsonrpc": "2.0", "method": notif_method, "params": out_params}
             return self.redact_payload(out_msg, extra_credentials=extra_credentials)
 
         if status in ("failed", "cancelled"):
@@ -2376,13 +2592,23 @@ class SessionEngine:
                 embedded_payload = verified_skill
             out_msg = {"jsonrpc": "2.0", "method": notif_method, "params": out_params}
         else:
-            out_msg = dict(msg)
-            out_params = dict(params)
+            out_params = self._rebuild_allowlisted_task_envelope(
+                task_obj, params, task_id=binding.task_id, status=status
+            )
+            if raw_task_sub is not None:
+                out_params["task"] = self._rebuild_allowlisted_task_envelope(
+                    task_obj, task_id=binding.task_id, status=status
+                )
             embedded_payload = None
-            for key in ("result", "output", "payload", "content", "structuredContent", "contents"):
-                if params.get(key) is not None:
-                    embedded_payload = params[key] if key in ("result", "output", "payload") else params
-                    break
+            if status == "completed":
+                payload_key, inspected_inner = self._extract_single_non_skill_task_payload(params, task_obj)
+                if payload_key in ("result", "output", "payload"):
+                    out_params[payload_key] = inspected_inner
+                    embedded_payload = inspected_inner
+                elif payload_key == "__direct__" and isinstance(inspected_inner, Mapping):
+                    out_params.update(inspected_inner)
+                    embedded_payload = inspected_inner
+            out_msg = {"jsonrpc": "2.0", "method": notif_method, "params": out_params}
 
         text_chunks: list[str] = []
         if embedded_payload is not None:
@@ -2392,12 +2618,14 @@ class SessionEngine:
         err_text = self._collect_task_error_text(task_obj, params)
         if err_text:
             text_chunks.append(err_text)
-        text_chunks.extend(self._collect_envelope_text_fields(out_params))
+        text_chunks.extend(
+            self._collect_envelope_text_fields({k: v for k, v in out_params.items() if k != "task"})
+        )
         if text_chunks:
             self._latch_deferred_task_taint(binding, "\n".join(text_chunks))
 
-        if status == "completed" and embedded_payload is not None:
-            if binding.origin_method == "tools/call":
+        if status == "completed":
+            if embedded_payload is not None and binding.origin_method == "tools/call":
                 self.record_tool_result(
                     origin_call,
                     embedded_payload,
@@ -2406,7 +2634,7 @@ class SessionEngine:
             if not self.task_registry.release_pending_ingress(
                 binding.task_id,
                 status="completed",
-                taint_latched=True,
+                taint_latched=True if embedded_payload is not None else (bool(text_chunks) or binding.taint_latched),
                 expected_seq=expected_seq,
                 allow_terminal=True,
                 revocation_store=rev_store,
@@ -2636,6 +2864,7 @@ class SessionEngine:
         *,
         startup: bool = False,
         target_catalog: SharedCatalogState | None = None,
+        registry_override: ToolManifestRegistry | None = None,
     ) -> list[Any]:
         """Apply Stage 0A canonical pinning, MCP03 inspection, and quarantine filtering."""
         pol = policy or self.policy
@@ -2658,8 +2887,9 @@ class SessionEngine:
                             f"Decoy tool name collision with downstream tools: {', '.join(sorted(collisions))}"
                         )
 
+                reg = registry_override if registry_override is not None else cat.manifest_registry
                 definitions = [tool_definition_dict(tool) for tool in tools]
-                cat.manifest_registry.register_or_verify(
+                reg.register_or_verify(
                     definitions, quarantine_poisoned=True, reserved_names=decoy_names
                 )
                 filtered: list[Any] = []
@@ -2667,7 +2897,7 @@ class SessionEngine:
                     name = tool.get("name") if isinstance(tool, Mapping) else getattr(tool, "name", None)
                     if not isinstance(name, str):
                         continue
-                    if not cat.manifest_registry.is_quarantined(name)[0]:
+                    if not reg.is_quarantined(name)[0]:
                         filtered.append(tool)
                 return filtered
 
@@ -2767,11 +2997,25 @@ class SessionEngine:
                         raise ValueError("Invalid nextCursor in downstream tools/list response")
                     if next_cursor in self._staged_seen_cursors or next_cursor == cursor:
                         raise ValueError("Downstream tools/list repeated a pagination cursor")
-                    filtered_page = self.register_and_filter_tools(
-                        page_tools, pol, startup=startup, target_catalog=target_catalog
-                    )
                     assert self._staged_catalog_pages is not None
-                    self._staged_catalog_pages.extend(filtered_page)
+                    probe_reg = target_catalog.manifest_registry.clone_for_probe()
+                    staged_copy = [dict(t) if isinstance(t, Mapping) else t for t in self._staged_catalog_pages]
+                    page_copy = [dict(t) if isinstance(t, Mapping) else t for t in page_tools]
+                    self.register_and_filter_tools(
+                        staged_copy + page_copy,
+                        pol,
+                        startup=startup,
+                        target_catalog=target_catalog,
+                        registry_override=probe_reg,
+                    )
+                    filtered_page = [
+                        t for t in page_copy
+                        if isinstance((t.get("name") if isinstance(t, Mapping) else getattr(t, "name", None)), str)
+                        and not probe_reg.is_quarantined(
+                            t["name"] if isinstance(t, Mapping) else t.name
+                        )[0]
+                    ]
+                    self._staged_catalog_pages.extend(dict(t) if isinstance(t, Mapping) else t for t in page_tools)
                     self._staged_expected_cursor = next_cursor
                     if self.credentials:
                         if filtered_page and isinstance(filtered_page[0], Mapping):
@@ -2825,6 +3069,7 @@ class SessionEngine:
                 target_catalog.catalog_dirty = False
                 target_catalog.catalog_ready = True
                 target_catalog.advertised_tool_names = real_names | decoy_names
+                target_catalog.generation += 1
                 target_catalog.set_caching_metadata(ttl_ms=ttl_ms, cache_scope=cache_scope)
                 if self._shared_catalog is not None:
                     self._private_catalog_active = (target_catalog is self._private_catalog)
@@ -2928,35 +3173,71 @@ class SessionEngine:
 
         return False
 
+    @staticmethod
+    def _resolve_rules_signature(fn: Callable[..., Verdict]) -> tuple[bool, bool, bool]:
+        """Resolve once whether ``fn`` accepts ``policy``, ``history``, and ``profile``."""
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+        def _accepts(name: str) -> bool:
+            if has_var_kw:
+                return True
+            param = params.get(name)
+            return param is not None and param.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+
+        return _accepts("policy"), _accepts("history"), _accepts("profile")
+
+    def _bind_rules_signature(self, fn: Callable[..., Verdict]) -> None:
+        self._rules_accepts_policy, self._rules_accepts_history, self._rules_accepts_profile = (
+            self._resolve_rules_signature(fn)
+        )
+        self._resolved_rules_fn = fn
+
+    def _bind_ml_scope_signature(self, fn: Callable[..., bool]) -> None:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        positional_count = sum(
+            1
+            for p in params.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+        has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values())
+        self._ml_scope_accepts_policy = has_var_kw or has_var_pos or positional_count >= 2 or "policy" in params
+        self._resolved_ml_scope_fn = fn
+
     def _invoke_rules(
         self,
         call: ToolCall,
         pol: Policy,
         history: list[ToolCall],
     ) -> Verdict:
-        """Invoke rule checks while staying compatible with minimal test stubs."""
+        """Invoke rule checks once with pre-resolved signature (never retrying on TypeError)."""
         fn = self._rules_fn
-        if self.profile is not None:
-            try:
-                return fn(call, policy=pol, history=history, profile=self.profile)
-            except TypeError:
-                pass
-        try:
-            return fn(call, policy=pol, history=history)
-        except TypeError as te:
-            if "history" in str(te):
-                try:
-                    return fn(call, policy=pol)
-                except TypeError:
-                    return fn(call)
-            raise
+        if self._resolved_rules_fn is not fn:
+            self._bind_rules_signature(fn)
+        kwargs: dict[str, Any] = {}
+        if self._rules_accepts_policy:
+            kwargs["policy"] = pol
+        if self._rules_accepts_history:
+            kwargs["history"] = history
+        if self.profile is not None and self._rules_accepts_profile:
+            kwargs["profile"] = self.profile
+        return fn(call, **kwargs)
 
     def _check_ml_scope(self, call: ToolCall, pol: Policy) -> bool:
         fn = self._ml_scope_fn or self.is_in_ml_scope
-        try:
+        if self._ml_scope_fn is None:
+            return bool(self.is_in_ml_scope(call, pol))
+        if self._resolved_ml_scope_fn is not fn:
+            self._bind_ml_scope_signature(fn)
+        if self._ml_scope_accepts_policy:
             return bool(fn(call, pol))
-        except TypeError:
-            return bool(fn(call))
+        return bool(fn(call))
 
     @staticmethod
     def _entry_byte_size(entry: ToolCall) -> int:
@@ -3935,6 +4216,43 @@ class SessionEngine:
                     score=0.0,
                 )
 
+            # Enforce explicit incomplete-canary handling on any outbound-capable call not already checked.
+            if verdict.action == "allow" and self.is_outbound_capable_call(call.name, call.args):
+                already_checked_outbound = (
+                    self._rules_fn is check_rules
+                    and (
+                        (self.profile is not None and call.name in self.profile.outbound_sink_tools)
+                        or (self.profile is None and call.name in _OUTBOUND_CANARY_TOOLS)
+                    )
+                )
+                if not already_checked_outbound:
+                    try:
+                        tokens = pol.canaries if hasattr(pol, "canaries") else None
+                        canary_scan = scan_canary(call.args, tokens=tokens, history=effective_history)
+                        if canary_scan.match is not None:
+                            verdict = Verdict(
+                                action="block",
+                                detector="canary",
+                                reason=f"Canary token detected in args: {canary_scan.match}",
+                                score=1.0,
+                            )
+                        elif canary_scan.incomplete:
+                            verdict = Verdict(
+                                action="block",
+                                detector="canary",
+                                reason=f"Canary inspection incomplete ({canary_scan.reason})",
+                                score=1.0,
+                            )
+                    except Exception as exc:
+                        is_detector_error = True
+                        log.exception("Outbound canary scan failed: %s", self._safe_log_str(str(exc)))
+                        verdict = Verdict(
+                            action="block",
+                            detector="none",
+                            reason="detector error (fail-closed)",
+                            score=0.0,
+                        )
+
             # Stage 2: Schema-gated behavioral ML if rules allow.
             if verdict.action == "allow" and self._check_ml_scope(call, pol):
                 try:
@@ -3943,8 +4261,17 @@ class SessionEngine:
                     ml_result = ml_verdict(call, effective_history)
                     if ml_result.action in ("block", "alert"):
                         verdict = ml_result
+                        if ml_result.detector == "none" and "detector error" in ml_result.reason:
+                            is_detector_error = True
                 except Exception as exc:
-                    log.warning("ML detector error: %s; allowing call", self._safe_log_str(str(exc)))
+                    is_detector_error = True
+                    log.exception("ML detector error: %s", self._safe_log_str(str(exc)))
+                    verdict = Verdict(
+                        action="block",
+                        detector="none",
+                        reason="detector error (fail-closed)",
+                        score=0.0,
+                    )
 
             # Monitor mode adjustment.
             pol_mode = getattr(pol, "mode", "enforce")
@@ -4351,6 +4678,33 @@ class SessionEngine:
                 except Exception as exc:
                     is_detector_error = True
                     log.exception("Fallback rule check on inputResponses failed: %s", self._safe_log_str(str(exc)))
+                    verdict = Verdict(
+                        action="block",
+                        detector="none",
+                        reason="detector error (fail-closed)",
+                        score=0.0,
+                    )
+            elif verdict.action == "allow" and self._rules_fn is not check_rules:
+                try:
+                    tokens = pol.canaries if hasattr(pol, "canaries") else None
+                    canary_scan = scan_canary(probe_args, tokens=tokens, history=effective_history)
+                    if canary_scan.match is not None:
+                        verdict = Verdict(
+                            action="block",
+                            detector="canary",
+                            reason=f"Canary token detected in args: {canary_scan.match}",
+                            score=1.0,
+                        )
+                    elif canary_scan.incomplete:
+                        verdict = Verdict(
+                            action="block",
+                            detector="canary",
+                            reason=f"Canary inspection incomplete ({canary_scan.reason})",
+                            score=1.0,
+                        )
+                except Exception as exc:
+                    is_detector_error = True
+                    log.exception("Canary scan on inputResponses failed: %s", self._safe_log_str(str(exc)))
                     verdict = Verdict(
                         action="block",
                         detector="none",

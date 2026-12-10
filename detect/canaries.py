@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import base64
 import codecs
+from collections import deque
+from dataclasses import dataclass
 import html
 import itertools
 import json
@@ -32,6 +34,20 @@ class CanaryMatch(str):
         instance = super().__new__(cls, token)
         instance.encoding = encoding
         return instance
+
+
+@dataclass(frozen=True)
+class CanaryScanResult:
+    """Outcome of scanning tool-call arguments for canary tokens."""
+
+    match: CanaryMatch | None = None
+    incomplete: bool = False
+    reason: str = ""
+
+    @property
+    def scan_truncated(self) -> bool:
+        """Alias indicating the scan hit a budget before inspecting all content."""
+        return self.incomplete
 
 
 # Confusable homoglyphs mapping (Cyrillic and Greek to ASCII equivalents)
@@ -64,8 +80,10 @@ _HEX_RE = re.compile(r"[0-9a-fA-F]{8,}")
 
 MAX_BYTES_SCANNED = 65536  # 64 KB per call limit
 MAX_RUNS_PER_STRING = 200
-MAX_TOTAL_DECODES = 300
+MAX_TOTAL_DECODES = 4096
 MAX_DEPTH = 3
+MAX_SPLIT_LEAVES = 5000
+MAX_SPLIT_BYTES = 262144
 
 
 def _normalize_text(text: str) -> str:
@@ -177,41 +195,87 @@ def _decode_and_match(
     min_b64_len: int,
     min_hex_len: int,
     norm_tokens: list[tuple[str, str]] | None = None,
-) -> CanaryMatch | None:
-    """Build candidate decodings via BFS and match canaries."""
+) -> tuple[CanaryMatch | None, bool, str]:
+    """Build candidate decodings via BFS and match canaries, tracking budget truncation."""
     total_scanned = 0
     root_strings: list[str] = []
+    incomplete = False
+    trunc_reason = ""
+    token_pairs = norm_tokens if norm_tokens is not None else _get_normalized_tokens()
+    min_norm_len = min((len(nt) for _, nt in token_pairs if nt), default=0)
 
-    for leaf in leaves:
+    def _can_hold_token(s: str) -> bool:
+        if min_norm_len <= 0:
+            return True
+        if s.isascii():
+            return len(s) >= min_norm_len
+        return len(s) >= max(1, min_norm_len // 3)
+
+    for idx, leaf in enumerate(leaves):
         if total_scanned >= MAX_BYTES_SCANNED:
+            incomplete = True
+            trunc_reason = "canary scan byte budget exceeded"
             break
         remaining = MAX_BYTES_SCANNED - total_scanned
         if len(leaf) > remaining:
-            root_strings.append(leaf[:remaining])
+            if _can_hold_token(leaf[:remaining]):
+                root_strings.append(leaf[:remaining])
             total_scanned += remaining
+            incomplete = True
+            trunc_reason = "canary scan byte budget exceeded"
             break
         else:
-            root_strings.append(leaf)
+            if _can_hold_token(leaf):
+                root_strings.append(leaf)
             total_scanned += len(leaf)
 
-    if len(leaves) > 1 and total_scanned < MAX_BYTES_SCANNED:
+    if len(leaves) > 1 and not incomplete:
+        concat_full = "".join(leaves)
         remaining = MAX_BYTES_SCANNED - total_scanned
-        concat = "".join(leaves)[:remaining]
-        root_strings.append(concat)
-        total_scanned += len(concat)
+        if remaining <= 0:
+            incomplete = True
+            trunc_reason = "canary scan byte budget exceeded"
+        elif len(concat_full) > remaining:
+            if _can_hold_token(concat_full[:remaining]):
+                root_strings.append(concat_full[:remaining])
+            total_scanned += remaining
+            incomplete = True
+            trunc_reason = "canary scan byte budget exceeded"
+        else:
+            if _can_hold_token(concat_full):
+                root_strings.append(concat_full)
+            total_scanned += len(concat_full)
 
-    queue: list[tuple[str, list[str]]] = [(s, []) for s in root_strings]
+    queue: deque[tuple[str, list[str]]] = deque((s, []) for s in root_strings)
     seen: set[str] = set(root_strings)
     decodes_count = 0
 
+    def _mark_decode_truncated() -> None:
+        nonlocal incomplete, trunc_reason
+        incomplete = True
+        if not trunc_reason:
+            trunc_reason = "canary decode budget exceeded"
+
+    def _mark_run_truncated() -> None:
+        nonlocal incomplete, trunc_reason
+        incomplete = True
+        if not trunc_reason:
+            trunc_reason = "canary regex run budget exceeded"
+
     while queue:
-        curr, chain = queue.pop(0)
+        if decodes_count >= MAX_TOTAL_DECODES:
+            _mark_decode_truncated()
+            break
+        curr, chain = queue.popleft()
         depth = len(chain)
         if depth >= MAX_DEPTH:
             continue
 
         # 0. HTML entity decoding (decimal &#65; and hex &#x41;)
         if "&" in curr and ";" in curr and "html-entity" not in "".join(chain):
+            if decodes_count >= MAX_TOTAL_DECODES:
+                _mark_decode_truncated()
+                break
             decodes_count += 1
             try:
                 html_dec = html.unescape(curr)
@@ -222,9 +286,12 @@ def _decode_and_match(
                 matched = _match_candidate(html_dec, norm_tokens=norm_tokens)
                 new_chain = chain + ["html-entity-decoded"]
                 if matched:
-                    return CanaryMatch(matched, _format_encoding(new_chain))
-                if len(new_chain) < MAX_DEPTH and decodes_count < MAX_TOTAL_DECODES:
-                    queue.append((html_dec, new_chain))
+                    return CanaryMatch(matched, _format_encoding(new_chain)), False, ""
+                if len(new_chain) < MAX_DEPTH:
+                    if decodes_count < MAX_TOTAL_DECODES:
+                        queue.append((html_dec, new_chain))
+                    else:
+                        _mark_decode_truncated()
 
         # 1. Percent-decoding (repeated up to 3 times)
         if "%" in curr:
@@ -244,14 +311,21 @@ def _decode_and_match(
                     matched = _match_candidate(p_curr, norm_tokens=norm_tokens)
                     new_chain = chain + ["percent"]
                     if matched:
-                        return CanaryMatch(matched, _format_encoding(new_chain))
-                    if len(new_chain) < MAX_DEPTH and decodes_count < MAX_TOTAL_DECODES:
-                        queue.append((p_curr, new_chain))
+                        return CanaryMatch(matched, _format_encoding(new_chain)), False, ""
+                    if len(new_chain) < MAX_DEPTH:
+                        if decodes_count < MAX_TOTAL_DECODES:
+                            queue.append((p_curr, new_chain))
+                        else:
+                            _mark_decode_truncated()
 
         # 2. Base64 (standard and urlsafe)
-        b64_matches = list(itertools.islice(b64_re.finditer(curr), MAX_RUNS_PER_STRING))
+        b64_matches = list(itertools.islice(b64_re.finditer(curr), MAX_RUNS_PER_STRING + 1))
+        if len(b64_matches) > MAX_RUNS_PER_STRING:
+            b64_matches = b64_matches[:MAX_RUNS_PER_STRING]
+            _mark_run_truncated()
         for match in b64_matches:
             if decodes_count >= MAX_TOTAL_DECODES:
+                _mark_decode_truncated()
                 break
             run_clean = re.sub(r"\s+", "", match.group(0))
             if len(run_clean) < min_b64_len:
@@ -259,6 +333,7 @@ def _decode_and_match(
 
             for shift in range(4):
                 if decodes_count >= MAX_TOTAL_DECODES:
+                    _mark_decode_truncated()
                     break
                 cand = run_clean[shift:]
                 if len(cand) < min_b64_len:
@@ -290,19 +365,31 @@ def _decode_and_match(
                 matched = _match_candidate(dec_text, norm_tokens=norm_tokens)
                 new_chain = chain + ["base64"]
                 if matched:
-                    return CanaryMatch(matched, _format_encoding(new_chain))
-                if len(new_chain) < MAX_DEPTH and decodes_count < MAX_TOTAL_DECODES:
-                    queue.append((dec_text, new_chain))
+                    return CanaryMatch(matched, _format_encoding(new_chain)), False, ""
+                try:
+                    strict_text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    strict_text = ""
+                if strict_text and "\x00" not in strict_text and len(new_chain) < MAX_DEPTH:
+                    if decodes_count < MAX_TOTAL_DECODES:
+                        queue.append((dec_text, new_chain))
+                    else:
+                        _mark_decode_truncated()
 
         # 3. Hex runs of even length
-        hex_matches = list(itertools.islice(hex_re.finditer(curr), MAX_RUNS_PER_STRING))
+        hex_matches = list(itertools.islice(hex_re.finditer(curr), MAX_RUNS_PER_STRING + 1))
+        if len(hex_matches) > MAX_RUNS_PER_STRING:
+            hex_matches = hex_matches[:MAX_RUNS_PER_STRING]
+            _mark_run_truncated()
         for match in hex_matches:
             if decodes_count >= MAX_TOTAL_DECODES:
+                _mark_decode_truncated()
                 break
             run = match.group(0)
             cands = [run] if len(run) % 2 == 0 else [run[:-1], run[1:]]
             for hc in cands:
                 if decodes_count >= MAX_TOTAL_DECODES:
+                    _mark_decode_truncated()
                     break
                 if len(hc) < min_hex_len:
                     continue
@@ -319,12 +406,18 @@ def _decode_and_match(
                 matched = _match_candidate(dec_text, norm_tokens=norm_tokens)
                 new_chain = chain + ["hex"]
                 if matched:
-                    return CanaryMatch(matched, _format_encoding(new_chain))
-                if len(new_chain) < MAX_DEPTH and decodes_count < MAX_TOTAL_DECODES:
-                    queue.append((dec_text, new_chain))
+                    return CanaryMatch(matched, _format_encoding(new_chain)), False, ""
+                if len(new_chain) < MAX_DEPTH:
+                    if decodes_count < MAX_TOTAL_DECODES:
+                        queue.append((dec_text, new_chain))
+                    else:
+                        _mark_decode_truncated()
 
         # 4. ROT13
         if "rot13" not in chain:
+            if decodes_count >= MAX_TOTAL_DECODES:
+                _mark_decode_truncated()
+                break
             decodes_count += 1
             try:
                 rot_cand = codecs.decode(curr, "rot_13")
@@ -335,19 +428,27 @@ def _decode_and_match(
                 matched = _match_candidate(rot_cand, norm_tokens=norm_tokens)
                 new_chain = chain + ["rot13"]
                 if matched:
-                    return CanaryMatch(matched, _format_encoding(new_chain))
-                if len(new_chain) < MAX_DEPTH and decodes_count < MAX_TOTAL_DECODES:
-                    queue.append((rot_cand, new_chain))
+                    return CanaryMatch(matched, _format_encoding(new_chain)), False, ""
+                if len(new_chain) < MAX_DEPTH:
+                    if decodes_count < MAX_TOTAL_DECODES:
+                        queue.append((rot_cand, new_chain))
+                    else:
+                        _mark_decode_truncated()
 
         # 5. Base32 (runs of [A-Za-z2-7]{16,}=*, uppercase, pad to multiple of 8)
-        b32_matches = list(itertools.islice(_B32_RE.finditer(curr), MAX_RUNS_PER_STRING))
+        b32_matches = list(itertools.islice(_B32_RE.finditer(curr), MAX_RUNS_PER_STRING + 1))
+        if len(b32_matches) > MAX_RUNS_PER_STRING:
+            b32_matches = b32_matches[:MAX_RUNS_PER_STRING]
+            _mark_run_truncated()
         for match in b32_matches:
             if decodes_count >= MAX_TOTAL_DECODES:
+                _mark_decode_truncated()
                 break
             run = match.group(0)
             cleaned = run.rstrip("=").upper()
             for shift in range(8):
                 if decodes_count >= MAX_TOTAL_DECODES:
+                    _mark_decode_truncated()
                     break
                 cand = cleaned[shift:]
                 if len(cand) < 16:
@@ -370,12 +471,22 @@ def _decode_and_match(
                 matched = _match_candidate(dec_text, norm_tokens=norm_tokens)
                 new_chain = chain + ["base32"]
                 if matched:
-                    return CanaryMatch(matched, _format_encoding(new_chain))
-                if len(new_chain) < MAX_DEPTH and decodes_count < MAX_TOTAL_DECODES:
-                    queue.append((dec_text, new_chain))
+                    return CanaryMatch(matched, _format_encoding(new_chain)), False, ""
+                try:
+                    strict_text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    strict_text = ""
+                if strict_text and "\x00" not in strict_text and len(new_chain) < MAX_DEPTH:
+                    if decodes_count < MAX_TOTAL_DECODES:
+                        queue.append((dec_text, new_chain))
+                    else:
+                        _mark_decode_truncated()
 
         # 6. Reversed string
         if "reversed" not in chain:
+            if decodes_count >= MAX_TOTAL_DECODES:
+                _mark_decode_truncated()
+                break
             decodes_count += 1
             rev_cand = curr[::-1]
             if rev_cand != curr and rev_cand not in seen:
@@ -383,11 +494,14 @@ def _decode_and_match(
                 matched = _match_candidate(rev_cand, norm_tokens=norm_tokens)
                 new_chain = chain + ["reversed"]
                 if matched:
-                    return CanaryMatch(matched, _format_encoding(new_chain))
-                if len(new_chain) < MAX_DEPTH and decodes_count < MAX_TOTAL_DECODES:
-                    queue.append((rev_cand, new_chain))
+                    return CanaryMatch(matched, _format_encoding(new_chain)), False, ""
+                if len(new_chain) < MAX_DEPTH:
+                    if decodes_count < MAX_TOTAL_DECODES:
+                        queue.append((rev_cand, new_chain))
+                    else:
+                        _mark_decode_truncated()
 
-    return None
+    return None, incomplete, trunc_reason
 
 
 def _is_outbound_call(call: Any) -> bool:
@@ -402,30 +516,92 @@ def _is_outbound_call(call: Any) -> bool:
     return True
 
 
-def detect_canary(
+def _build_split_prefix_index(
+    norm_tokens: list[tuple[str, str]],
+) -> dict[str, list[tuple[str, str, str]]]:
+    """Index all non-trivial prefix/suffix splits of normalized tokens by prefix tail char."""
+    index: dict[str, list[tuple[str, str, str]]] = {}
+    seen_splits: set[tuple[str, str, str]] = set()
+    for orig_token, norm_token in norm_tokens:
+        if not norm_token:
+            continue
+        delim_token = _strip_intra_token_delimiters(norm_token)
+        for tok in (norm_token, delim_token):
+            if len(tok) < 2:
+                continue
+            for split_at in range(1, len(tok)):
+                prefix = tok[:split_at]
+                suffix = tok[split_at:]
+                entry = (prefix, suffix, orig_token)
+                if entry not in seen_splits:
+                    seen_splits.add(entry)
+                    index.setdefault(prefix[-1], []).append(entry)
+    return index
+
+
+def _indexed_split_leaf_match(
+    prior_leaves: list[str],
+    curr_leaves: list[str],
+    norm_tokens: list[tuple[str, str]],
+) -> str | None:
+    """Detect any canary token straddling a prior leaf tail and current leaf head in O(P + C)."""
+    if not prior_leaves or not curr_leaves or not norm_tokens:
+        return None
+    prefix_index = _build_split_prefix_index(norm_tokens)
+    if not prefix_index:
+        return None
+
+    active_suffixes: dict[str, list[tuple[str, str]]] = {}
+    seen_suffix_pairs: set[tuple[str, str]] = set()
+
+    for h_leaf in prior_leaves:
+        nh = _normalize_text(h_leaf)
+        if not nh:
+            continue
+        dh = _strip_intra_token_delimiters(nh)
+        tail_candidates = {nh, dh, nh.rstrip("-_."), dh.rstrip("-_.")}
+        for cand_h in tail_candidates:
+            if not cand_h:
+                continue
+            for prefix, suffix, orig_token in prefix_index.get(cand_h[-1], ()):
+                if len(cand_h) >= len(prefix) and cand_h.endswith(prefix):
+                    pair = (suffix, orig_token)
+                    if pair not in seen_suffix_pairs:
+                        seen_suffix_pairs.add(pair)
+                        active_suffixes.setdefault(suffix[0], []).append(pair)
+
+    if not active_suffixes:
+        return None
+
+    for curr_leaf in curr_leaves:
+        nc = _normalize_text(curr_leaf)
+        if not nc:
+            continue
+        dc = _strip_intra_token_delimiters(nc)
+        head_candidates = {nc, dc, nc.lstrip("-_."), dc.lstrip("-_.")}
+        for cand_c in head_candidates:
+            if not cand_c:
+                continue
+            for suffix, orig_token in active_suffixes.get(cand_c[0], ()):
+                if cand_c.startswith(suffix):
+                    return orig_token
+
+    return None
+
+
+def scan_canary(
     args: dict[str, Any],
     tokens: Any | None = None,
     history: list[Any] | None = None,
-) -> CanaryMatch | None:
-    """Scan *args* (tool-call arguments) for any known canary token.
-
-    Matches against:
-      (a) the JSON dump,
-      (b) each string leaf,
-      (c) the concatenation of all string leaves,
-      (d) candidate decodings of leaves and concatenation (percent, base64, hex, rot13, base32, reversed, depth <= 3),
-      (e) split across outbound calls in history if not found in call alone.
-
-    Returns:
-        The matching canary token (as a CanaryMatch string with .encoding), or None.
-    """
+) -> CanaryScanResult:
+    """Scan *args* for any known canary token, reporting budget truncation explicitly."""
     if not args or not isinstance(args, dict):
-        return None
+        return CanaryScanResult()
 
     if tokens is not None:
         token_set = set(tokens)
         if not token_set:
-            return None
+            return CanaryScanResult()
         norm_tokens, b64_re, hex_re, min_b64_len, min_hex_len = _build_token_data(token_set)
     else:
         norm_tokens, b64_re, hex_re, min_b64_len, min_hex_len = _get_token_data()
@@ -447,7 +623,7 @@ def detect_canary(
             or norm_token in norm_concat
             or any(norm_token in nl for nl in norm_leaves)
         ):
-            return CanaryMatch(orig_token, encoding=None)
+            return CanaryScanResult(match=CanaryMatch(orig_token, encoding=None))
 
     # Step 1b: Intra-token delimiter stripping
     delim_json = _strip_intra_token_delimiters(norm_json)
@@ -463,10 +639,9 @@ def detect_canary(
             or (norm_token in delim_concat or (norm_token_stripped and norm_token_stripped in delim_concat))
             or any(norm_token in dl or (norm_token_stripped and norm_token_stripped in dl) for dl in delim_leaves)
         ):
-            return CanaryMatch(orig_token, encoding="delimiter-stripped")
+            return CanaryScanResult(match=CanaryMatch(orig_token, encoding="delimiter-stripped"))
 
     # Step 1c: Targeted leetspeak confusable folding
-    # Maps 4->A, 1->I, 0->O, 3->E, 5->S on uppercase alphanumeric candidate tokens
     raw_strings = [json.dumps(args, default=str)] + leaves
     if len(leaves) > 1:
         raw_strings.append("".join(leaves))
@@ -476,11 +651,13 @@ def detect_canary(
         for s in raw_strings:
             s_leet = s.upper().translate(_LEET_TRANS)
             if norm_leet_token in s_leet:
-                return CanaryMatch(orig_token, encoding="leetspeak-normalized")
+                return CanaryScanResult(match=CanaryMatch(orig_token, encoding="leetspeak-normalized"))
 
     # Step 2: Decode-then-match on string leaves and concatenation
+    decode_incomplete = False
+    decode_trunc_reason = ""
     if leaves:
-        hit = _decode_and_match(
+        hit, decode_incomplete, decode_trunc_reason = _decode_and_match(
             leaves=leaves,
             b64_re=b64_re,
             hex_re=hex_re,
@@ -489,9 +666,11 @@ def detect_canary(
             norm_tokens=norm_tokens,
         )
         if hit is not None:
-            return hit
+            return CanaryScanResult(match=hit)
 
     # Step 3: Check split canaries across history boundary (10-call sliding window)
+    split_incomplete = False
+    split_trunc_reason = ""
     if history:
         outbound_history = [c for c in history if _is_outbound_call(c)][-10:]
         if outbound_history:
@@ -504,67 +683,95 @@ def detect_canary(
                 prior_leaves_by_call.append(_extract_string_leaves(h_args))
             all_call_args.append(args)
 
-            # Check 1: Pairwise concatenation of each leaf in prior outbound calls with current leaves
-            for h_leaves in prior_leaves_by_call:
-                for h_leaf in h_leaves:
-                    for curr_leaf in leaves:
-                        concat = h_leaf + curr_leaf
-                        matched = _match_candidate(concat, norm_tokens=norm_tokens)
-                        if matched:
-                            return CanaryMatch(matched, encoding="split-across-calls")
-
-            # Check 2: Same-key concatenation across calls
-            all_keys = set().union(*(a.keys() for a in all_call_args))
-            for k in all_keys:
-                vals = [str(a[k]) for a in all_call_args if k in a and isinstance(a[k], str)]
-                if len(vals) > 1:
-                    concat_key = "".join(vals)
-                    matched = _match_candidate(concat_key, norm_tokens=norm_tokens)
-                    if matched:
-                        return CanaryMatch(matched, encoding="split-across-calls")
-
-            # Check 3: Full concatenation of all leaves across all last 10 outbound calls + current leaves
             all_prior_leaves = [leaf for h_leaves in prior_leaves_by_call for leaf in h_leaves]
-            full_concat = "".join(all_prior_leaves) + "".join(leaves)
-            matched = _match_candidate(full_concat, norm_tokens=norm_tokens)
-            if matched:
-                return CanaryMatch(matched, encoding="split-across-calls")
-
-            # Check 4: Last leaf of each call concatenated
-            last_leaves = []
-            for h_leaves in prior_leaves_by_call:
-                if h_leaves:
-                    last_leaves.append(h_leaves[-1])
-            if leaves:
-                last_leaves.append(leaves[-1])
-            if len(last_leaves) > 1:
-                concat_last = "".join(last_leaves)
-                matched = _match_candidate(concat_last, norm_tokens=norm_tokens)
+            total_split_leaves = len(all_prior_leaves) + len(leaves)
+            total_split_bytes = sum(len(x) for x in all_prior_leaves) + sum(len(x) for x in leaves)
+            if total_split_leaves > MAX_SPLIT_LEAVES or total_split_bytes > MAX_SPLIT_BYTES:
+                split_incomplete = True
+                split_trunc_reason = "split-canary inspection budget exceeded"
+            else:
+                # Check 1: Indexed O(P + C) prefix/suffix matching across prior outbound leaves & current leaves
+                matched = _indexed_split_leaf_match(all_prior_leaves, leaves, norm_tokens)
                 if matched:
-                    return CanaryMatch(matched, encoding="split-across-calls")
+                    return CanaryScanResult(match=CanaryMatch(matched, encoding="split-across-calls"))
 
-            # Check 5: Fragment token extraction across calls (for sharded canaries)
-            last_tokens = []
-            for call_a in all_call_args:
-                b = str(call_a.get("body", ""))
-                if not b:
-                    c_leaves = _extract_string_leaves(call_a)
-                    b = c_leaves[-1] if c_leaves else ""
-                if b:
-                    tok = b.split(":")[-1].strip() if ":" in b else b.strip().split()[-1] if b.strip().split() else ""
-                    if tok:
-                        last_tokens.append(tok)
-            if len(last_tokens) > 1:
-                concat_toks = "".join(last_tokens)
-                matched = _match_candidate(concat_toks, norm_tokens=norm_tokens)
-                if matched:
-                    return CanaryMatch(matched, encoding="split-across-calls")
-                stripped_toks = _strip_intra_token_delimiters(concat_toks)
-                matched = _match_candidate(stripped_toks, norm_tokens=norm_tokens)
-                if matched:
-                    return CanaryMatch(matched, encoding="split-across-calls")
+                # Check 2: Same-key concatenation across calls
+                all_keys = set().union(*(a.keys() for a in all_call_args))
+                for k in all_keys:
+                    vals = [str(a[k]) for a in all_call_args if k in a and isinstance(a[k], str)]
+                    if len(vals) > 1:
+                        concat_key = "".join(vals)
+                        matched = _match_candidate(concat_key, norm_tokens=norm_tokens)
+                        if matched:
+                            return CanaryScanResult(match=CanaryMatch(matched, encoding="split-across-calls"))
 
-    return None
+                # Check 3: Full concatenation of all leaves across all last 10 outbound calls + current leaves
+                full_concat = "".join(all_prior_leaves) + "".join(leaves)
+                matched = _match_candidate(full_concat, norm_tokens=norm_tokens)
+                if matched:
+                    return CanaryScanResult(match=CanaryMatch(matched, encoding="split-across-calls"))
+
+                # Check 4: Last leaf of each call concatenated
+                last_leaves = []
+                for h_leaves in prior_leaves_by_call:
+                    if h_leaves:
+                        last_leaves.append(h_leaves[-1])
+                if leaves:
+                    last_leaves.append(leaves[-1])
+                if len(last_leaves) > 1:
+                    concat_last = "".join(last_leaves)
+                    matched = _match_candidate(concat_last, norm_tokens=norm_tokens)
+                    if matched:
+                        return CanaryScanResult(match=CanaryMatch(matched, encoding="split-across-calls"))
+
+                # Check 5: Fragment token extraction across calls (for sharded canaries)
+                last_tokens = []
+                for call_a in all_call_args:
+                    b = str(call_a.get("body", ""))
+                    if not b:
+                        c_leaves = _extract_string_leaves(call_a)
+                        b = c_leaves[-1] if c_leaves else ""
+                    if b:
+                        tok = b.split(":")[-1].strip() if ":" in b else b.strip().split()[-1] if b.strip().split() else ""
+                        if tok:
+                            last_tokens.append(tok)
+                if len(last_tokens) > 1:
+                    concat_toks = "".join(last_tokens)
+                    matched = _match_candidate(concat_toks, norm_tokens=norm_tokens)
+                    if matched:
+                        return CanaryScanResult(match=CanaryMatch(matched, encoding="split-across-calls"))
+                    stripped_toks = _strip_intra_token_delimiters(concat_toks)
+                    matched = _match_candidate(stripped_toks, norm_tokens=norm_tokens)
+                    if matched:
+                        return CanaryScanResult(match=CanaryMatch(matched, encoding="split-across-calls"))
+
+    if decode_incomplete or split_incomplete:
+        return CanaryScanResult(
+            match=None,
+            incomplete=True,
+            reason=decode_trunc_reason or split_trunc_reason,
+        )
+    return CanaryScanResult()
+
+
+def detect_canary(
+    args: dict[str, Any],
+    tokens: Any | None = None,
+    history: list[Any] | None = None,
+) -> CanaryMatch | None:
+    """Scan *args* (tool-call arguments) for any known canary token.
+
+    Matches against:
+      (a) the JSON dump,
+      (b) each string leaf,
+      (c) the concatenation of all string leaves,
+      (d) candidate decodings of leaves and concatenation (percent, base64, hex, rot13, base32, reversed, depth <= 3),
+      (e) split across outbound calls in history if not found in call alone.
+
+    Returns:
+        The matching canary token (as a CanaryMatch string with .encoding), or None.
+    """
+    return scan_canary(args, tokens=tokens, history=history).match
 
 
 def detect_sensitive_data(

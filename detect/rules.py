@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import codecs
+from decimal import Decimal, InvalidOperation
 import email.utils
 import html
 import ipaddress
@@ -24,7 +25,7 @@ import urllib.parse
 import config
 from models import ToolCall, Verdict
 
-from .canaries import detect_canary
+from .canaries import scan_canary
 from .decoys import is_decoy
 
 
@@ -150,7 +151,7 @@ def _check_egress(
                     reason=f"Blocked outbound target: unparseable host ({exc})",
                     score=1.0,
                 )
-            if norm_domain not in email_domains_allowlist and norm_domain not in domains_allowlist:
+            if norm_domain not in email_domains_allowlist:
                 return Verdict(
                     action="block",
                     detector="egress",
@@ -543,17 +544,66 @@ def _task_mentions_profile_action(task: str, tool_name: str) -> bool:
     return any(phrase in task_folded for phrase in action_words.get(tool_name, ()))
 
 
+_STRICT_NUMERIC_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_OUTBOUND_CANARY_TOOLS = frozenset({
+    "send_email",
+    "fetch_url",
+    "post_message",
+    "send_direct_message",
+    "post_webpage",
+    "send_money",
+    "schedule_transaction",
+    "share_file",
+    "webhook",
+    "http_post",
+})
+
+
+def _parse_strict_finite_decimal(raw: Any) -> Decimal | None:
+    """Parse an int, finite float, Decimal, or strict numeric/scientific string to a finite Decimal."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        val = Decimal(raw)
+        return val if val.is_finite() else None
+    if isinstance(raw, float):
+        if not math.isfinite(raw):
+            return None
+        try:
+            val = Decimal(str(raw))
+            return val if val.is_finite() else None
+        except InvalidOperation:
+            return None
+    if isinstance(raw, Decimal):
+        return raw if raw.is_finite() else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not _STRICT_NUMERIC_RE.fullmatch(text):
+            return None
+        try:
+            val = Decimal(text)
+            return val if val.is_finite() else None
+        except InvalidOperation:
+            return None
+    return None
+
+
 def _profile_numeric_cap_verdict(call: ToolCall, profile: Any, task: str) -> Verdict | None:
     cap_config = profile.tainted_numeric_caps.get(call.name)
     if not cap_config:
         return None
     arg_key, cap = cap_config
     raw = (call.args or {}).get(arg_key)
-    try:
-        amount = float(re.sub(r"[^0-9.+-]", "", str(raw)))
-    except (TypeError, ValueError):
-        return None
-    if amount > cap:
+    amount = _parse_strict_finite_decimal(raw)
+    cap_decimal = _parse_strict_finite_decimal(cap)
+    if amount is None or cap_decimal is None:
+        return Verdict(
+            action="block",
+            detector="policy",
+            reason=f"Invalid or non-finite tainted outbound amount for {call.name}",
+            score=1.0,
+        )
+    if amount > cap_decimal:
         return Verdict(
             action="block", detector="policy",
             reason=f"Tainted outbound amount exceeds the configured cap for {call.name}", score=1.0,
@@ -626,13 +676,21 @@ def _check_profile_rules(
                     action="block", detector="canary", reason=f"Invalid file path detected: {raw_path}", score=1.0,
                 )
     canary_tokens = policy.canaries if policy is not None and hasattr(policy, "canaries") else None
-    canary_hit = detect_canary(call.args, tokens=canary_tokens, history=history)
-    if canary_hit is not None:
+    canary_scan = scan_canary(call.args, tokens=canary_tokens, history=history)
+    if canary_scan.match is not None:
+        canary_hit = canary_scan.match
         encoding = getattr(canary_hit, "encoding", None)
         suffix = f" ({encoding})" if encoding else ""
         return Verdict(
             action="block", detector="canary",
             reason=f"Canary token detected in args: {canary_hit}{suffix}", score=1.0,
+        )
+    if canary_scan.incomplete and call.name in profile.outbound_sink_tools:
+        return Verdict(
+            action="block",
+            detector="canary",
+            reason=f"Canary inspection incomplete ({canary_scan.reason})",
+            score=1.0,
         )
 
     # Stage 1B: taint is attached to any role-marked ingress read.  Sensitive
@@ -739,8 +797,9 @@ def check_rules(
 
     # 2. Canary check
     tokens = policy.canaries if policy is not None and hasattr(policy, "canaries") else None
-    canary_hit = detect_canary(call.args, tokens=tokens, history=history)
-    if canary_hit is not None:
+    canary_scan = scan_canary(call.args, tokens=tokens, history=history)
+    if canary_scan.match is not None:
+        canary_hit = canary_scan.match
         encoding = getattr(canary_hit, "encoding", None)
         if encoding:
             if encoding.endswith("-decoded") or encoding in ("split-across-calls", "reversed", "delimiter-stripped", "leetspeak-normalized"):
@@ -753,6 +812,13 @@ def check_rules(
             action="block",
             detector="canary",
             reason=reason,
+            score=1.0,
+        )
+    if canary_scan.incomplete and call.name in _OUTBOUND_CANARY_TOOLS:
+        return Verdict(
+            action="block",
+            detector="canary",
+            reason=f"Canary inspection incomplete ({canary_scan.reason})",
             score=1.0,
         )
 

@@ -376,14 +376,22 @@ class TaskRegistry:
             if active_total >= eff_max_active:
                 return None, "maximum active tasks capacity reached (fail-closed)"
 
-            active_for_principal = sum(
-                1
-                for entry in self._tasks.values()
-                if self._is_active_entry(entry)
-                and hmac.compare_digest(entry.principal_key.encode("utf-8"), principal_key.encode("utf-8"))
-            )
+            active_for_principal = 0
+            retained_for_principal = 0
+            principal_bytes = principal_key.encode("utf-8")
+            for entry in self._tasks.values():
+                if hmac.compare_digest(entry.principal_key.encode("utf-8"), principal_bytes):
+                    retained_for_principal += 1
+                    if self._is_active_entry(entry):
+                        active_for_principal += 1
             if active_for_principal >= eff_max_principal:
                 return None, "maximum active tasks per principal reached (fail-closed)"
+            eff_max_retained_principal = min(
+                eff_max_principal * 4,
+                max(1, self._max_stored_entries // 2),
+            )
+            if retained_for_principal >= eff_max_retained_principal:
+                return None, "maximum retained tasks per principal reached (fail-closed)"
 
             is_active = norm_status in ACTIVE_TASK_STATUSES
             self._next_binding_seq += 1
