@@ -468,3 +468,154 @@ def test_logger_emit_rejects_mismatched_events_path_and_writer(tmp_path: Path) -
     assert not events_a.exists()
     assert not events_b.exists()
 
+
+def test_h7w1_multi_writer_and_cross_process_ledger_locking(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    events = tmp_path / "events.jsonl"
+    writer_a = AuditChainWriter(events)
+    writer_b = AuditChainWriter(events)
+
+    emit({"id": "a-1", "type": "task_start", "session_id": "s1"}, audit_chain=writer_a)
+    emit({"id": "b-1", "type": "task_end", "session_id": "s1"}, audit_chain=writer_b)
+    emit({"id": "a-2", "type": "task_start", "session_id": "s2"}, audit_chain=writer_a)
+
+    script = (
+        "import sys; from pathlib import Path; "
+        "from logger import emit; from tripwire.audit_chain import AuditChainWriter; "
+        "p = Path(sys.argv[1]); wid = sys.argv[2]; "
+        "w = AuditChainWriter(p); "
+        "[emit({'id': f'{wid}-{i}', 'type': 'task_start', 'session_id': wid}, audit_chain=w) for i in range(5)]"
+    )
+    procs = [
+        subprocess.Popen([sys.executable, "-c", script, str(events), f"proc{idx}"])
+        for idx in range(2)
+    ]
+    for proc in procs:
+        assert proc.wait(timeout=20) == 0
+
+    ok, summary = verify_audit_chain(events)
+    assert ok is True
+    assert summary["verified_events"] == 13
+    chain_seqs = [json.loads(line)["seq"] for line in companion_chain_path(events).read_text(encoding="utf-8").splitlines()]
+    assert chain_seqs == list(range(1, 14))
+
+
+def test_h7w1_journaled_crash_recovery_halts_stale_writer_and_rejects_tampering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tripwire.audit_chain as audit_chain_mod
+
+    events = tmp_path / "events.jsonl"
+    writer = AuditChainWriter(events)
+    emit({"id": "ok-1", "type": "task_start", "session_id": "crash"}, audit_chain=writer)
+
+    real_append_fsync = audit_chain_mod._append_fsync
+
+    def fail_on_chain(path: Path, data: bytes) -> None:
+        if path == writer.chain_path:
+            raise OSError("simulated sidecar disk failure")
+        real_append_fsync(path, data)
+
+    monkeypatch.setattr(audit_chain_mod, "_append_fsync", fail_on_chain)
+    with pytest.raises(OSError, match="simulated sidecar disk failure"):
+        emit({"id": "crash-2", "type": "task_end", "session_id": "crash"}, audit_chain=writer)
+
+    assert writer._journal_path.exists()
+    monkeypatch.undo()
+
+    # Live writer is halted and refuses subsequent appends from stale head.
+    with pytest.raises(ValueError, match="halted"):
+        emit({"id": "stale-3", "type": "task_end", "session_id": "crash"}, audit_chain=writer)
+
+    # Restarted writer recovers the exact recorded interrupted pair atomically.
+    recovered = AuditChainWriter(events)
+    assert not recovered._journal_path.exists()
+    ok, summary = verify_audit_chain(events)
+    assert ok is True and summary["verified_events"] == 2
+    emit({"id": "after-3", "type": "task_end", "session_id": "crash"}, audit_chain=recovered)
+    assert verify_audit_chain(events)[1]["verified_events"] == 3
+
+    # Torn partial event write in events.jsonl with journal is rolled back cleanly.
+    events2 = tmp_path / "torn.jsonl"
+    w2 = AuditChainWriter(events2)
+    emit({"id": "t-1", "type": "task_start", "session_id": "torn"}, audit_chain=w2)
+    pre_size = events2.stat().st_size
+    torn_line = b'{"id":"t-2","ts":"2026-12-10T00:00:00Z","session_id":"torn","type":"task_end"}\n'
+    torn_ev = json.loads(torn_line)
+    torn_hash = audit_chain_mod.compute_chain_hash(w2._head_hash, torn_ev)
+    torn_rec = {"seq": 2, "ts": torn_ev["ts"], "prev_hash": w2._head_hash, "event_hash": torn_hash}
+    torn_chain_line = (audit_chain_mod._canonical_json(torn_rec) + "\n").encode("ascii")
+    import base64, hashlib
+
+    audit_chain_mod._write_atomic_journal(
+        w2._journal_path,
+        {
+            "v": 1,
+            "mode": "pair",
+            "seq": 2,
+            "prev_hash": w2._head_hash,
+            "event_hash": torn_hash,
+            "events_offset": pre_size,
+            "chain_offset": w2.chain_path.stat().st_size,
+            "event_line_b64": base64.b64encode(torn_line).decode("ascii"),
+            "chain_line_b64": base64.b64encode(torn_chain_line).decode("ascii"),
+            "event_sha256": hashlib.sha256(torn_line).hexdigest(),
+            "chain_sha256": hashlib.sha256(torn_chain_line).hexdigest(),
+        },
+    )
+    with events2.open("ab") as stream:
+        stream.write(torn_line[:16])
+    w2_restarted = AuditChainWriter(events2)
+    assert events2.stat().st_size == pre_size
+    assert verify_audit_chain(events2)[1]["verified_events"] == 1
+    assert w2_restarted._seq == 1
+
+    # Genuine external tampering (unmatched event without journal) still fails closed.
+    with events2.open("a", encoding="utf-8") as stream:
+        stream.write('{"id":"tamper","ts":"2026-12-10T00:00:01Z","session_id":"t","type":"task_end"}\n')
+    with pytest.raises(ValueError, match="missing"):
+        AuditChainWriter(events2)
+
+
+def test_h7w1_writer_rejects_over_64_nesting_before_touching_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events = tmp_path / "deep.jsonl"
+    monkeypatch.setattr(config, "EVENTS_LOG_PATH", events)
+    writer = AuditChainWriter(events)
+
+    nested: Any = 1
+    for _ in range(MAX_JSON_NESTING_DEPTH):
+        nested = [nested]
+    deep_event = {"type": "tool_call", "session_id": "deep", "tool": "x", "args": {"nested": nested}}
+
+    with pytest.raises(ValueError, match="nesting"):
+        emit(deep_event, audit_chain=writer)
+    with pytest.raises(ValueError, match="nesting"):
+        writer.append(deep_event)
+    assert not events.exists()
+    assert not writer.chain_path.exists()
+    assert not writer._journal_path.exists()
+
+
+def test_h7w1_read_events_bounded_deque_and_strict_jsonl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from logger import read_events
+
+    events = tmp_path / "read_events.jsonl"
+    monkeypatch.setattr(config, "EVENTS_LOG_PATH", events)
+    for idx in range(5):
+        emit({"id": f"ev-{idx}", "type": "task_start", "session_id": "read"})
+
+    tail = read_events(limit=2)
+    assert [ev["id"] for ev in tail] == ["ev-3", "ev-4"]
+    assert read_events(limit=0) == []
+
+    with events.open("a", encoding="utf-8") as stream:
+        stream.write("{malformed json\n")
+    with pytest.raises(ValueError):
+        read_events(limit=2)
+

@@ -20,10 +20,11 @@ import ipaddress
 import json
 import math
 import os
+from os import name as _OS_NAME
 from pathlib import Path
 import re
 import secrets
-from tempfile import NamedTemporaryFile
+import stat
 import threading
 import time
 from typing import Any
@@ -40,8 +41,13 @@ from tripwire.audit_chain import (
     _finite_json_float,
     _reject_json_constant,
     _unique_json_object,
+    interprocess_file_lock,
 )
-from tripwire.downstream_env import register_checkpoint_pem
+from tripwire.downstream_env import (
+    is_windows_private_key_fd_secure,
+    register_checkpoint_pem,
+    write_key_file,
+)
 
 MAX_DELEGATION_DEPTH = 5
 MAX_CHAIN_BYTES = 64 * 1024
@@ -188,19 +194,25 @@ def _validate_int_epoch(value: Any, field: str) -> int:
 def _validate_now_epoch(value: Any, field: str = "now") -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise DelegationError(f"{field} must be a finite epoch number")
-    val = float(value)
-    if not math.isfinite(val) or val < MIN_EPOCH_S or val > MAX_EPOCH_S:
+    if isinstance(value, int):
+        if value < MIN_EPOCH_S or value > MAX_EPOCH_S:
+            raise DelegationError(f"{field} epoch timestamp out of allowed bounds")
+        return float(value)
+    if not math.isfinite(value) or value < MIN_EPOCH_S or value > MAX_EPOCH_S:
         raise DelegationError(f"{field} epoch timestamp out of allowed bounds")
-    return val
+    return float(value)
 
 
 def _validate_ttl(value: Any, field: str = "ttl_s") -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise DelegationError(f"{field} must be a positive finite integer")
-    val = float(value)
-    if not math.isfinite(val) or val <= 0 or val > MAX_EPOCH_S:
+    if isinstance(value, int):
+        if value <= 0 or value > MAX_EPOCH_S:
+            raise DelegationError(f"{field} out of allowed bounds")
+        return value
+    if not math.isfinite(value) or value <= 0 or value > MAX_EPOCH_S:
         raise DelegationError(f"{field} out of allowed bounds")
-    return int(math.ceil(val)) if isinstance(value, float) else value
+    return int(math.ceil(value))
 
 
 def _normalize_host(host: str) -> str:
@@ -464,27 +476,7 @@ def _coerce_holder_cnf(holder_public_key: Ed25519PublicKey | Mapping[str, Any]) 
 
 
 def _write_key(path: Path, pem: bytes, mode: int, *, overwrite: bool) -> None:
-    if not overwrite:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), mode)
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(pem)
-        except OSError:
-            path.unlink(missing_ok=True)
-            raise
-        return
-
-    temporary: Path | None = None
-    try:
-        with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-            temporary = Path(stream.name)
-            stream.write(pem)
-        if os.name == "posix":
-            temporary.chmod(mode)
-        os.replace(temporary, path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    write_key_file(path, pem, mode, overwrite=overwrite, private=(mode == 0o600))
 
 
 def generate_ed25519_keypair(
@@ -535,14 +527,25 @@ def generate_ed25519_keypair(
 
 
 def load_private_key(path: Path | str) -> Ed25519PrivateKey:
-    """Load an unencrypted Ed25519 PEM private key with POSIX permission hygiene."""
+    """Load an unencrypted Ed25519 PEM private key with POSIX and Windows permission hygiene."""
     try:
-        with Path(path).open("rb") as stream:
-            if os.name == "posix":
+        key_path = Path(path)
+        if _OS_NAME == "posix":
+            fd = os.open(key_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            opener = os.fdopen(fd, "rb")
+        else:
+            opener = key_path.open("rb")
+        with opener as stream:
+            if _OS_NAME == "posix":
                 attrs = os.fstat(stream.fileno())
-                if attrs.st_mode & 0o077 or attrs.st_uid != os.geteuid():
+                if not stat.S_ISREG(attrs.st_mode) or attrs.st_mode & 0o077 or attrs.st_uid != os.geteuid():
                     raise DelegationError(
                         "delegation private key must be owned by current user with 0o600 permissions"
+                    )
+            elif _OS_NAME == "nt":
+                if not is_windows_private_key_fd_secure(stream.fileno()):
+                    raise DelegationError(
+                        "delegation private key must be owned by current user and inaccessible to other local users"
                     )
             pem = stream.read(65536)
         key = serialization.load_pem_private_key(pem, password=None)
@@ -619,7 +622,12 @@ class VerifiedDelegation:
         now: float | None = None,
     ) -> None:
         """Re-check expiry and cascading revocation immediately before upstream dispatch."""
-        current_now = time.time() if now is None else _validate_now_epoch(now, "now")
+        if now is None:
+            current_now, allowed = _SHARED_WALL_CLOCK.observe(time.time())
+            if not allowed:
+                raise DelegationExpiredError("system clock regression detected after state pruning; failing closed")
+        else:
+            current_now = _validate_now_epoch(now, "now")
         if current_now >= self.expires_at:
             raise DelegationExpiredError("delegation token is expired")
         if revocation_store is not None:
@@ -1072,6 +1080,7 @@ class RevocationStore:
     """Thread-safe bounded revocation registry with fail-closed snapshot reload and no live eviction."""
 
     _MAX_FILE_BYTES = 16 * 1024 * 1024
+    _MAX_RECORD_BYTES = 4096
 
     def __init__(
         self,
@@ -1083,6 +1092,7 @@ class RevocationStore:
         if type(max_entries) is not int or max_entries < 1:
             raise ValueError("max_entries must be a positive integer")
         self.path: Path | None = Path(path) if path is not None else None
+        self._lock_path: Path | None = Path(f"{self.path}.lock") if self.path is not None else None
         self._max_entries = max_entries
         self._lock = threading.RLock()
         self._revoked: dict[str, dict[str, Any]] = {}
@@ -1099,6 +1109,12 @@ class RevocationStore:
     def register_callback(self, callback: Callable[[str], None]) -> None:
         with self._lock:
             self._callbacks.append(callback)
+
+    @staticmethod
+    def _dispatch_callbacks(jtis: list[str], callbacks: list[Callable[[str], None]]) -> None:
+        for jti in jtis:
+            for cb in callbacks:
+                cb(jti)
 
     def _reload_if_changed_locked(self) -> list[str]:
         if self.path is None:
@@ -1146,12 +1162,14 @@ class RevocationStore:
 
     def _load_file_locked(self) -> list[str]:
         assert self.path is not None
-        raw, fd_sig = self._read_snapshot_bytes_locked()
+        assert self._lock_path is not None
+        with interprocess_file_lock(self._lock_path):
+            raw, fd_sig = self._read_snapshot_bytes_locked()
         parsed_file: dict[str, dict[str, Any]] = {}
         for line_no, line in enumerate(raw.splitlines(keepends=True), 1):
             if not line.strip():
                 continue
-            obj = _strict_json_loads(line, max_bytes=4096)
+            obj = _strict_json_loads(line, max_bytes=self._MAX_RECORD_BYTES)
             if isinstance(obj, str):
                 jti = _validate_jti(obj, "revocation.jti")
                 rec = {"jti": jti}
@@ -1175,22 +1193,26 @@ class RevocationStore:
         self._had_file = True
         return newly_revoked
 
-    def reload(self) -> list[str]:
-        """Reload revocations from the backing JSONL file if configured."""
-        callbacks: list[Callable[[str], None]]
-        newly_revoked: list[str]
-        with self._lock:
-            if self.path is None:
-                return []
+    def _reload_and_snapshot_locked(self, *, force: bool = False) -> tuple[list[str], list[Callable[[str], None]]]:
+        if self._saturated:
+            raise DelegationRevokedError("revocation store saturated; failing closed")
+        if force and self.path is not None:
             if not self.path.exists():
                 if self._had_file:
                     raise DelegationError("revocation store file is missing; failing closed")
-                return []
+                return [], list(self._callbacks)
             newly_revoked = self._load_file_locked()
-            callbacks = list(self._callbacks)
-        for jti in newly_revoked:
-            for cb in callbacks:
-                cb(jti)
+        else:
+            newly_revoked = self._reload_if_changed_locked()
+        return newly_revoked, list(self._callbacks)
+
+    def reload(self) -> list[str]:
+        """Reload revocations from the backing JSONL file if configured."""
+        with self._lock:
+            if self.path is None:
+                return []
+            newly_revoked, callbacks = self._reload_and_snapshot_locked(force=True)
+        self._dispatch_callbacks(newly_revoked, callbacks)
         return newly_revoked
 
     def revoke(
@@ -1204,30 +1226,43 @@ class RevocationStore:
         clean_jti = _validate_jti(jti, "jti")
         ts = int(time.time()) if revoked_at is None else _validate_int_epoch(revoked_at, "revoked_at")
         record = {"jti": clean_jti, "revoked_at": ts, "reason": str(reason)}
+        line = _canonical_json(record) + b"\n"
+        if len(line) > self._MAX_RECORD_BYTES:
+            raise DelegationError(f"revocation record exceeds {self._MAX_RECORD_BYTES} byte limit")
         callbacks: list[Callable[[str], None]]
+        extra_revoked: list[str]
         with self._lock:
-            if clean_jti not in self._revoked and len(self._revoked) >= self._max_entries:
-                self._saturated = True
-                raise DelegationRevokedError("revocation store capacity exceeded; failing closed")
+            if self._saturated:
+                raise DelegationRevokedError("revocation store saturated; failing closed")
             if self.path is not None:
+                assert self._lock_path is not None
                 self.path.parent.mkdir(parents=True, exist_ok=True)
-                line = _canonical_json(record) + b"\n"
-                with self.path.open("ab") as stream:
-                    stream.write(line)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                self._last_stat = None
-                extra_revoked = self._load_file_locked()
+                with interprocess_file_lock(self._lock_path):
+                    pre_revoked = self._reload_if_changed_locked()
+                    if clean_jti not in self._revoked and len(self._revoked) >= self._max_entries:
+                        self._saturated = True
+                        raise DelegationRevokedError("revocation store capacity exceeded; failing closed")
+                    current_size = self.path.stat().st_size if self.path.exists() else 0
+                    if current_size + len(line) > self._MAX_FILE_BYTES:
+                        raise DelegationError("revocation store exceeds maximum allowed file size")
+                    with self.path.open("ab") as stream:
+                        stream.write(line)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    self._last_stat = None
+                    post_revoked = self._load_file_locked()
+                extra_revoked = list(dict.fromkeys([*pre_revoked, *post_revoked]))
             else:
+                if clean_jti not in self._revoked and len(self._revoked) >= self._max_entries:
+                    self._saturated = True
+                    raise DelegationRevokedError("revocation store capacity exceeded; failing closed")
                 self._memory_only[clean_jti] = record
                 extra_revoked = [clean_jti] if clean_jti not in self._revoked else []
             self._revoked[clean_jti] = record
             if clean_jti not in extra_revoked:
                 extra_revoked.append(clean_jti)
             callbacks = list(self._callbacks)
-        for jti_cb in extra_revoked:
-            for cb in callbacks:
-                cb(jti_cb)
+        self._dispatch_callbacks(extra_revoked, callbacks)
         return record
 
     def is_revoked(self, jti: str) -> bool:
@@ -1237,29 +1272,82 @@ class RevocationStore:
     def first_revoked_jti(self, jtis: Iterable[str]) -> str | None:
         """Return the first revoked jti from jtis (cascading parent -> descendant check)."""
         jti_list = list(jtis)
-        callbacks: list[Callable[[str], None]] = []
-        newly_revoked: list[str] = []
         found: str | None = None
         with self._lock:
-            if self._saturated:
-                raise DelegationRevokedError("revocation store saturated; failing closed")
-            newly_revoked = self._reload_if_changed_locked()
-            callbacks = list(self._callbacks)
+            newly_revoked, callbacks = self._reload_and_snapshot_locked()
             for jti in jti_list:
                 if jti in self._revoked:
                     found = jti
                     break
-        for jti in newly_revoked:
-            for cb in callbacks:
-                cb(jti)
+        self._dispatch_callbacks(newly_revoked, callbacks)
         return found
 
     def revoked_jtis(self) -> frozenset[str]:
         with self._lock:
-            if self._saturated:
-                raise DelegationRevokedError("revocation store saturated; failing closed")
-            self._reload_if_changed_locked()
-            return frozenset(self._revoked.keys())
+            newly_revoked, callbacks = self._reload_and_snapshot_locked()
+            result = frozenset(self._revoked.keys())
+        self._dispatch_callbacks(newly_revoked, callbacks)
+        return result
+
+
+class MonotonicEpochClock:
+    """Thread-safe nondecreasing effective epoch tracker with regression suspension."""
+
+    def __init__(self, *, max_regression_s: float = 5.0) -> None:
+        self._lock = threading.Lock()
+        self._high_water: float | None = None
+        self._pruned_high_water: float | None = None
+        self._suspended: bool = False
+        self._max_regression_s = float(max_regression_s)
+
+    def observe(self, observed_now: float) -> tuple[float, bool]:
+        """Advance high-water mark and return (effective_now, admission_allowed)."""
+        with self._lock:
+            if self._high_water is None or observed_now > self._high_water:
+                self._high_water = observed_now
+            elif (
+                self._pruned_high_water is not None
+                and (self._high_water - observed_now) > self._max_regression_s
+            ):
+                self._suspended = True
+            return self._high_water, not self._suspended
+
+    def mark_pruned(self, effective_now: float) -> None:
+        with self._lock:
+            if self._pruned_high_water is None or effective_now > self._pruned_high_water:
+                self._pruned_high_water = effective_now
+
+    def is_suspended(self) -> bool:
+        with self._lock:
+            return self._suspended
+
+    def reset(self) -> None:
+        with self._lock:
+            self._high_water = None
+            self._pruned_high_water = None
+            self._suspended = False
+
+
+_SHARED_WALL_CLOCK = MonotonicEpochClock()
+
+
+def _resolve_epoch(
+    raw_now: float | None,
+    *,
+    instance_clock: MonotonicEpochClock,
+    shared_clock: MonotonicEpochClock | None = None,
+) -> tuple[float, bool, MonotonicEpochClock]:
+    if shared_clock is not None:
+        clock = shared_clock
+        observed = time.time() if raw_now is None else _validate_now_epoch(raw_now, "now")
+    elif raw_now is None:
+        clock = _SHARED_WALL_CLOCK
+        observed = time.time()
+    else:
+        clock = instance_clock
+        observed = _validate_now_epoch(raw_now, "now")
+    effective_now, allowed = clock.observe(observed)
+    return effective_now, allowed, clock
 
 
 class ProofReplayCache:
@@ -1270,6 +1358,7 @@ class ProofReplayCache:
         *,
         max_entries: int = 65_536,
         max_entries_per_holder: int | None = None,
+        epoch_clock: MonotonicEpochClock | None = None,
     ) -> None:
         if type(max_entries) is not int or max_entries < 1:
             raise ValueError("max_entries must be a positive integer")
@@ -1288,29 +1377,52 @@ class ProofReplayCache:
         self._buckets: dict[str, set[str]] = {}
         self._heap: list[tuple[float, str, str]] = []
         self._total: int = 0
+        self._epoch_clock = epoch_clock
+        self._instance_clock = MonotonicEpochClock()
 
-    def _prune_expired_locked(self, now: float) -> None:
+    def _prune_expired_locked(self, now: float) -> bool:
+        pruned = False
         while self._heap and self._heap[0][0] <= now:
             _, holder_key, nonce_key = heapq.heappop(self._heap)
             bucket = self._buckets.get(holder_key)
             if bucket is not None and nonce_key in bucket:
                 bucket.remove(nonce_key)
                 self._total -= 1
+                pruned = True
                 if not bucket:
                     del self._buckets[holder_key]
+        return pruned
 
     def check_and_record(
         self,
         key: str,
         expires_at: float,
         *,
-        now: float,
+        now: float | None = None,
         holder_key: str | None = None,
     ) -> bool:
-        """Return True if key is fresh and recorded; False if replayed or capacity saturated."""
+        """Return True if key is fresh and recorded; False if replayed, suspended, or saturated."""
+        if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+            raise DelegationError("expires_at must be a finite epoch number")
+        if isinstance(expires_at, int):
+            if expires_at < MIN_EPOCH_S or expires_at > MAX_EPOCH_S * 2:
+                raise DelegationError("expires_at epoch timestamp out of allowed bounds")
+            exp_val = float(expires_at)
+        else:
+            if not math.isfinite(expires_at) or expires_at < MIN_EPOCH_S or expires_at > MAX_EPOCH_S * 2:
+                raise DelegationError("expires_at epoch timestamp out of allowed bounds")
+            exp_val = float(expires_at)
+
+        eff_now, allowed, clock = _resolve_epoch(
+            now, instance_clock=self._instance_clock, shared_clock=self._epoch_clock
+        )
         eff_holder = holder_key if holder_key is not None else (key.split(":", 1)[0] if ":" in key else "_default")
         with self._lock:
-            self._prune_expired_locked(now)
+            if self._prune_expired_locked(eff_now):
+                clock.mark_pruned(eff_now)
+                _, allowed = clock.observe(eff_now)
+            if not allowed:
+                return False
             bucket = self._buckets.get(eff_holder)
             if bucket is not None and key in bucket:
                 return False
@@ -1322,7 +1434,7 @@ class ProofReplayCache:
                 bucket = set()
                 self._buckets[eff_holder] = bucket
             bucket.add(key)
-            heapq.heappush(self._heap, (float(expires_at), eff_holder, key))
+            heapq.heappush(self._heap, (exp_val, eff_holder, key))
             self._total += 1
             return True
 
@@ -1345,7 +1457,12 @@ def verify_delegation_chain(
     expected_aud = canonicalize_audience(audience)
     if type(max_depth) is not int or max_depth < 1 or max_depth > MAX_DELEGATION_DEPTH:
         raise DelegationScopeError(f"max_depth must be between 1 and {MAX_DELEGATION_DEPTH}")
-    current_now = time.time() if now is None else _validate_now_epoch(now, "now")
+    if now is None:
+        current_now, allowed = _SHARED_WALL_CLOCK.observe(time.time())
+        if not allowed:
+            raise DelegationExpiredError("system clock regression detected after state pruning; failing closed")
+    else:
+        current_now = _validate_now_epoch(now, "now")
 
     if isinstance(chain_or_header, str):
         chain = decode_chain(chain_or_header)
@@ -1561,10 +1678,23 @@ def verify_holder_proof(
     else:
         pub_key = cnf_to_public_key(leaf_cnf, validate_point=False)
 
-    if isinstance(max_skew_s, bool) or not isinstance(max_skew_s, (int, float)) or not math.isfinite(max_skew_s) or max_skew_s < 0:
+    if isinstance(max_skew_s, bool) or not isinstance(max_skew_s, (int, float)):
         raise DelegationProofError("max_skew_s must be finite and non-negative")
+    if isinstance(max_skew_s, int):
+        if max_skew_s < 0 or max_skew_s > MAX_EPOCH_S:
+            raise DelegationProofError("max_skew_s must be finite and non-negative")
+        skew_val = float(max_skew_s)
+    else:
+        if not math.isfinite(max_skew_s) or max_skew_s < 0 or max_skew_s > MAX_EPOCH_S:
+            raise DelegationProofError("max_skew_s must be finite and non-negative")
+        skew_val = float(max_skew_s)
 
-    current_now = time.time() if now is None else _validate_now_epoch(now, "now")
+    if now is None:
+        current_now, allowed = _SHARED_WALL_CLOCK.observe(time.time())
+        if not allowed:
+            raise DelegationExpiredError("system clock regression detected after state pruning; failing closed")
+    else:
+        current_now = _validate_now_epoch(now, "now")
     expected_htm = _validate_nonempty_id(method, "method", max_len=32).upper()
     expected_aud = canonicalize_audience(aud)
     expected_dt_jti = _validate_jti(leaf_jti, "leaf_jti")
@@ -1606,7 +1736,7 @@ def verify_holder_proof(
         raise DelegationProofError("holder proof dt_hash mismatch")
     if not hmac.compare_digest(digest.encode("utf-8"), expected_digest.encode("utf-8")):
         raise DelegationProofError("holder proof body_sha256 mismatch")
-    if abs(current_now - iat_val) > max_skew_s:
+    if abs(current_now - iat_val) > skew_val:
         raise DelegationExpiredError("holder proof iat outside allowed clock skew")
 
     claims = {k: v for k, v in parsed.items() if k != "sig"}
@@ -1623,8 +1753,8 @@ def verify_holder_proof(
         cache_key = f"{expected_dt_hash}:{proof_jti}"
         if not replay_cache.check_and_record(
             cache_key,
-            iat_val + max_skew_s + 1.0,
-            now=current_now,
+            iat_val + skew_val + 1.0,
+            now=None if now is None else current_now,
             holder_key=holder_key,
         ):
             raise DelegationProofError("holder proof replay detected")
@@ -1644,25 +1774,40 @@ class _RootTaintEntry:
 class RootChainTaintLedger:
     """Thread-safe bounded taint latch keyed by root_jti that prunes only expired roots."""
 
-    def __init__(self, *, max_roots: int = 10_000, max_fingerprints_per_root: int = 4096) -> None:
+    def __init__(
+        self,
+        *,
+        max_roots: int = 10_000,
+        max_fingerprints_per_root: int = 4096,
+        epoch_clock: MonotonicEpochClock | None = None,
+    ) -> None:
         self._max_roots = max(1, int(max_roots))
         self._max_fps = max(1, int(max_fingerprints_per_root))
         self._lock = threading.Lock()
         self._entries: dict[str, _RootTaintEntry] = {}
+        self._epoch_clock = epoch_clock
+        self._instance_clock = MonotonicEpochClock()
 
-    def _prune_expired_locked(self, now: float) -> None:
+    def _prune_expired_locked(self, now: float) -> bool:
         expired = [rj for rj, entry in self._entries.items() if entry.root_exp <= now]
         for rj in expired:
             del self._entries[rj]
+        return bool(expired)
 
     def reserve_root(self, root_jti: str, root_exp: int, *, now: float | None = None) -> bool:
         """Atomically reserve a root slot after pruning expired entries; fail closed if full."""
         if not root_jti:
             return False
-        current_now = time.time() if now is None else now
+        eff_now, allowed, clock = _resolve_epoch(
+            now, instance_clock=self._instance_clock, shared_clock=self._epoch_clock
+        )
         eff_exp = int(root_exp)
         with self._lock:
-            self._prune_expired_locked(current_now)
+            if self._prune_expired_locked(eff_now):
+                clock.mark_pruned(eff_now)
+                _, allowed = clock.observe(eff_now)
+            if not allowed:
+                return False
             entry = self._entries.get(root_jti)
             if entry is not None:
                 if eff_exp > entry.root_exp:
@@ -1677,9 +1822,15 @@ class RootChainTaintLedger:
         """Return True if root_jti is already tracked or ledger has room after pruning expired roots."""
         if not root_jti:
             return False
-        current_now = time.time() if now is None else now
+        eff_now, allowed, clock = _resolve_epoch(
+            now, instance_clock=self._instance_clock, shared_clock=self._epoch_clock
+        )
         with self._lock:
-            self._prune_expired_locked(current_now)
+            if self._prune_expired_locked(eff_now):
+                clock.mark_pruned(eff_now)
+                _, allowed = clock.observe(eff_now)
+            if not allowed:
+                return False
             if root_jti in self._entries:
                 return True
             return len(self._entries) < self._max_roots
@@ -1698,10 +1849,16 @@ class RootChainTaintLedger:
         """Record taint for root_jti; never evicts live entries and returns False at capacity."""
         if not root_jti:
             return False
-        current_now = time.time() if now is None else now
-        eff_exp = int(root_exp) if root_exp is not None else int(current_now) + 3600
+        eff_now, allowed, clock = _resolve_epoch(
+            now, instance_clock=self._instance_clock, shared_clock=self._epoch_clock
+        )
+        eff_exp = int(root_exp) if root_exp is not None else int(eff_now) + 3600
         with self._lock:
-            self._prune_expired_locked(current_now)
+            if self._prune_expired_locked(eff_now):
+                clock.mark_pruned(eff_now)
+                _, allowed = clock.observe(eff_now)
+            if not allowed:
+                return False
             entry = self._entries.get(root_jti)
             if entry is None:
                 if len(self._entries) >= self._max_roots:
@@ -1727,9 +1884,12 @@ class RootChainTaintLedger:
     def snapshot(self, root_jti: str, *, now: float | None = None) -> tuple[bool, bool, str | None, frozenset[str]]:
         if not root_jti:
             return False, False, None, frozenset()
-        current_now = time.time() if now is None else now
+        eff_now, _, clock = _resolve_epoch(
+            now, instance_clock=self._instance_clock, shared_clock=self._epoch_clock
+        )
         with self._lock:
-            self._prune_expired_locked(current_now)
+            if self._prune_expired_locked(eff_now):
+                clock.mark_pruned(eff_now)
             entry = self._entries.get(root_jti)
             if entry is None:
                 return False, False, None, frozenset()
@@ -1744,17 +1904,25 @@ class RootChainTaintLedger:
 class DelegationBudgetTracker:
     """Thread-safe atomic chain call counter pruning only expired tokens and failing closed at capacity."""
 
-    def __init__(self, *, max_tokens: int = 20_000) -> None:
+    def __init__(
+        self,
+        *,
+        max_tokens: int = 20_000,
+        epoch_clock: MonotonicEpochClock | None = None,
+    ) -> None:
         if type(max_tokens) is not int or max_tokens < 1:
             raise ValueError("max_tokens must be a positive integer")
         self._max_tokens = max_tokens
         self._lock = threading.Lock()
         self._counts: dict[str, tuple[int, int]] = {}
+        self._epoch_clock = epoch_clock
+        self._instance_clock = MonotonicEpochClock()
 
-    def _prune_expired_locked(self, now: float) -> None:
+    def _prune_expired_locked(self, now: float) -> bool:
         expired = [jti for jti, (_, exp) in self._counts.items() if exp <= now]
         for jti in expired:
             del self._counts[jti]
+        return bool(expired)
 
     def check_and_consume_chain(
         self,
@@ -1766,12 +1934,18 @@ class DelegationBudgetTracker:
         capped = [(jti, mc, exp) for jti, mc, exp in hop_limits if mc is not None]
         if not capped:
             return True
-        current_now = time.time() if now is None else now
+        eff_now, allowed, clock = _resolve_epoch(
+            now, instance_clock=self._instance_clock, shared_clock=self._epoch_clock
+        )
         with self._lock:
-            self._prune_expired_locked(current_now)
+            if self._prune_expired_locked(eff_now):
+                clock.mark_pruned(eff_now)
+                _, allowed = clock.observe(eff_now)
+            if not allowed:
+                return False
             new_needed = 0
             for jti, max_calls, exp in capped:
-                if exp <= current_now:
+                if exp <= eff_now:
                     return False
                 entry = self._counts.get(jti)
                 used = entry[0] if entry is not None else 0
@@ -1798,9 +1972,18 @@ class DelegationBudgetTracker:
         """Single-token helper delegating to check_and_consume_chain."""
         if max_calls is None:
             return True
-        current_now = time.time() if now is None else now
-        eff_exp = exp if exp is not None else int(current_now) + 3600
-        return self.check_and_consume_chain([(leaf_jti, max_calls, eff_exp)], now=current_now)
+        eff_now, _, _ = _resolve_epoch(
+            now, instance_clock=self._instance_clock, shared_clock=self._epoch_clock
+        )
+        eff_exp = exp if exp is not None else int(eff_now) + 3600
+        return self.check_and_consume_chain([(leaf_jti, max_calls, eff_exp)], now=now)
+
+
+@dataclass
+class _BarrierWaiterEntry:
+    loop: asyncio.AbstractEventLoop
+    cond: asyncio.Condition
+    waiters: int = 0
 
 
 class RootIngressBarrier:
@@ -1809,18 +1992,7 @@ class RootIngressBarrier:
     def __init__(self) -> None:
         self._guard = threading.Lock()
         self._in_flight: dict[str, int] = {}
-        self._waiters: dict[tuple[int, str], tuple[asyncio.AbstractEventLoop, asyncio.Condition]] = {}
-
-    def _get_condition(self, root_jti: str) -> asyncio.Condition:
-        loop = asyncio.get_running_loop()
-        key = (id(loop), root_jti)
-        with self._guard:
-            pair = self._waiters.get(key)
-            if pair is None:
-                cond = asyncio.Condition()
-                self._waiters[key] = (loop, cond)
-                return cond
-            return pair[1]
+        self._waiters: dict[tuple[int, str], _BarrierWaiterEntry] = {}
 
     def begin_ingress(self, root_jti: str) -> None:
         if not root_jti:
@@ -1828,25 +2000,45 @@ class RootIngressBarrier:
         with self._guard:
             self._in_flight[root_jti] = self._in_flight.get(root_jti, 0) + 1
 
+    @staticmethod
+    def _schedule_notify(loop: asyncio.AbstractEventLoop, cond: asyncio.Condition) -> None:
+        def _create_wake_task() -> None:
+            async def _wake() -> None:
+                async with cond:
+                    cond.notify_all()
+
+            if not loop.is_closed():
+                loop.create_task(_wake())
+
+        try:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(_create_wake_task)
+        except RuntimeError:
+            pass
+
     async def end_ingress(self, root_jti: str) -> None:
         if not root_jti:
             return
-        matching_conds: list[asyncio.Condition] = []
+        current_loop = asyncio.get_running_loop()
+        to_notify: list[tuple[asyncio.AbstractEventLoop, asyncio.Condition]] = []
         with self._guard:
             cur = self._in_flight.get(root_jti, 0)
             if cur <= 1:
                 self._in_flight.pop(root_jti, None)
             else:
                 self._in_flight[root_jti] = cur - 1
-            for (_, rj), (_, cond) in list(self._waiters.items()):
+            for (_, rj), entry in list(self._waiters.items()):
                 if rj == root_jti:
-                    matching_conds.append(cond)
-        for cond in matching_conds:
-            try:
-                async with cond:
-                    cond.notify_all()
-            except RuntimeError:
-                pass
+                    to_notify.append((entry.loop, entry.cond))
+        for loop, cond in to_notify:
+            if loop is current_loop:
+                try:
+                    async with cond:
+                        cond.notify_all()
+                except RuntimeError:
+                    pass
+            else:
+                self._schedule_notify(loop, cond)
 
     def end_ingress_sync(self, root_jti: str) -> None:
         """Synchronously release an in-flight ingress count and wake any async waiters."""
@@ -1859,30 +2051,31 @@ class RootIngressBarrier:
                 self._in_flight.pop(root_jti, None)
             else:
                 self._in_flight[root_jti] = cur - 1
-            for (_, rj), pair in list(self._waiters.items()):
+            for (_, rj), entry in list(self._waiters.items()):
                 if rj == root_jti:
-                    to_notify.append(pair)
+                    to_notify.append((entry.loop, entry.cond))
         for loop, cond in to_notify:
-            async def _wake(c: asyncio.Condition = cond) -> None:
-                async with c:
-                    c.notify_all()
-
-            try:
-                if not loop.is_closed():
-                    loop.call_soon_threadsafe(lambda c=cond, lp=loop: lp.create_task(_wake(c)))
-            except RuntimeError:
-                pass
+            self._schedule_notify(loop, cond)
 
     def active_count(self, root_jti: str) -> int:
         with self._guard:
             return self._in_flight.get(root_jti, 0)
 
     async def wait_for_ingress(self, root_jti: str, *, timeout: float | None = None) -> None:
-        if not root_jti or self.active_count(root_jti) == 0:
+        if not root_jti:
             return
-        cond = self._get_condition(root_jti)
         loop = asyncio.get_running_loop()
         key = (id(loop), root_jti)
+        with self._guard:
+            if self._in_flight.get(root_jti, 0) == 0:
+                return
+            entry = self._waiters.get(key)
+            if entry is None or entry.loop is not loop:
+                entry = _BarrierWaiterEntry(loop=loop, cond=asyncio.Condition(), waiters=0)
+                self._waiters[key] = entry
+            entry.waiters += 1
+            cond = entry.cond
+
         deadline = None if timeout is None else (time.monotonic() + max(0.0, timeout))
         try:
             async with cond:
@@ -1895,9 +2088,12 @@ class RootIngressBarrier:
                             raise TimeoutError("Timed out waiting for in-flight root ingress classification")
                         await asyncio.wait_for(cond.wait(), timeout=rem)
         finally:
-            if self.active_count(root_jti) == 0:
-                with self._guard:
-                    self._waiters.pop(key, None)
+            with self._guard:
+                cur_entry = self._waiters.get(key)
+                if cur_entry is entry:
+                    entry.waiters -= 1
+                    if entry.waiters <= 0:
+                        self._waiters.pop(key, None)
 
 
 def canonicalize_stdio_proof_payload(

@@ -2,19 +2,101 @@
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import secrets
 import threading
+import time
 from typing import Any, BinaryIO
+from weakref import WeakValueDictionary
 
 
 GENESIS_HASH = "0" * 64
 MAX_JSON_NESTING_DEPTH = 64
 _MAX_JSONL_RECORD_BYTES = 8 * 1024 * 1024
+_MAX_JOURNAL_BYTES = _MAX_JSONL_RECORD_BYTES * 2 + 65536
+_HEX64_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+class _PathLock:
+    """Re-entrant per-path process lock wrapper supporting weak references."""
+
+    def __init__(self) -> None:
+        self.rlock = threading.RLock()
+        self.depth = 0
+
+
+_PROCESS_LOCKS_GUARD = threading.Lock()
+_PROCESS_LOCKS: WeakValueDictionary[str, _PathLock] = WeakValueDictionary()
+
+
+def _get_process_lock(lock_path: Path) -> _PathLock:
+    key = os.path.abspath(str(lock_path))
+    with _PROCESS_LOCKS_GUARD:
+        lock = _PROCESS_LOCKS.get(key)
+        if lock is None:
+            lock = _PathLock()
+            _PROCESS_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def interprocess_file_lock(lock_path: Path, *, timeout: float = 10.0) -> Iterator[None]:
+    """Serialize access across threads and OS processes using a dedicated lockfile."""
+    path = Path(lock_path)
+    path_lock = _get_process_lock(path)
+    with path_lock.rlock:
+        if path_lock.depth > 0:
+            path_lock.depth += 1
+            try:
+                yield
+            finally:
+                path_lock.depth -= 1
+            return
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a+b") as stream:
+            fd = stream.fileno()
+            if os.name == "nt":
+                import msvcrt
+
+                deadline = time.monotonic() + max(0.0, timeout)
+                while True:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    try:
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK, 13, 36):
+                            raise
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError(f"timed out acquiring file lock {path}") from None
+                        time.sleep(min(0.01, max(0.001, remaining)))
+                try:
+                    path_lock.depth = 1
+                    yield
+                finally:
+                    path_lock.depth = 0
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    path_lock.depth = 1
+                    yield
+                finally:
+                    path_lock.depth = 0
+                    fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 class AuditReadLimitError(ValueError):
@@ -228,6 +310,81 @@ def _verify_audit_chain(
     return True, result
 
 
+def _is_hex64(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in _HEX64_CHARS for ch in value)
+
+
+def _read_slice(path: Path, offset: int, length: int | None = None) -> bytes:
+    if not path.exists():
+        return b""
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        return stream.read(-1 if length is None else length)
+
+
+def _truncate_fsync(path: Path, size: int) -> None:
+    with path.open("r+b") as stream:
+        stream.truncate(size)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _truncate_and_append_fsync(path: Path, offset: int, data: bytes) -> None:
+    mode = "r+b" if path.exists() else "wb"
+    with path.open(mode) as stream:
+        stream.truncate(offset)
+        stream.seek(offset)
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _append_fsync(path: Path, data: bytes) -> None:
+    with path.open("ab") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _write_atomic_journal(journal_path: Path, payload: dict[str, Any]) -> None:
+    raw = (_canonical_json(payload) + "\n").encode("ascii")
+    tmp = journal_path.parent / f".{journal_path.name}.{secrets.token_hex(8)}.tmp"
+    try:
+        with tmp.open("wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, journal_path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _read_jsonl_from_offset(path: Path, offset: int) -> tuple[list[tuple[int, bytes, Any]], tuple[int, str] | None]:
+    """Read nonblank strict JSONL records starting at byte offset, returning (start_offset, raw_line, obj)."""
+    items: list[tuple[int, bytes, Any]] = []
+    try:
+        if not path.is_file():
+            return items, (1, f"audit file missing or not a regular file: {path}")
+        with path.open("rb") as stream:
+            stream.seek(offset)
+            line_no = 0
+            while True:
+                line_start = stream.tell()
+                line = stream.readline(_MAX_JSONL_RECORD_BYTES + 1)
+                if not line:
+                    break
+                line_no += 1
+                if len(line) > _MAX_JSONL_RECORD_BYTES or line.strip():
+                    try:
+                        obj = _strict_json_loads(line)
+                    except ValueError as exc:
+                        return items, (len(items) + 1, f"invalid JSON on line {line_no} of {path}: {exc}")
+                    items.append((line_start, line, obj))
+    except OSError as exc:
+        return items, (len(items) + 1, f"cannot read {path}: {exc}")
+    return items, None
+
+
 class AuditChainWriter:
     """Append a chain record for each already-logged audit event.
 
@@ -250,16 +407,158 @@ class AuditChainWriter:
             raise ValueError("checkpoint interval must be a positive integer")
         self.audit_path = Path(audit_path)
         self.chain_path = companion_chain_path(self.audit_path)
+        self._lock_path = Path(f"{self.audit_path}.lock")
+        self._journal_path = Path(f"{self.audit_path}.journal")
         self._lock = threading.RLock()
         self._seq = 0
         self._head_hash = GENESIS_HASH
+        self._halted_reason: str | None = None
+        self._events_size: int | None = None
+        self._chain_size: int | None = None
+        self._events_ino: int | None = None
+        self._chain_ino: int | None = None
         self._checkpoint_callback = checkpoint_callback
         self._checkpoint_close = checkpoint_close
         self._checkpoint_interval = checkpoint_interval_events
         self._last_checkpoint_seq = 0
         self.chain_path.parent.mkdir(parents=True, exist_ok=True)
-        self._initialize_from_existing(allow_backfill)
+        with self._ledger_lock():
+            self._recover_journal_locked()
+            self._initialize_from_existing(allow_backfill)
         self._checkpoint_interval_start = self._seq
+
+    @contextmanager
+    def _ledger_lock(self) -> Iterator[None]:
+        with self._lock, interprocess_file_lock(self._lock_path):
+            yield
+
+    def _sync_file_stats_locked(self) -> None:
+        if self.audit_path.exists():
+            est = self.audit_path.stat()
+            self._events_size = est.st_size
+            self._events_ino = est.st_ino
+        else:
+            self._events_size = 0
+            self._events_ino = None
+        if self.chain_path.exists():
+            cst = self.chain_path.stat()
+            self._chain_size = cst.st_size
+            self._chain_ino = cst.st_ino
+        else:
+            self._chain_size = 0
+            self._chain_ino = None
+
+    def _recover_journal_locked(self) -> bool:
+        if not self._journal_path.exists():
+            return False
+        try:
+            raw = self._journal_path.read_bytes()
+        except OSError as exc:
+            raise ValueError(f"cannot read audit journal: {exc}") from None
+        if len(raw) > _MAX_JOURNAL_BYTES:
+            raise ValueError("audit journal exceeds maximum size; failing closed")
+        try:
+            journal = _strict_json_loads(raw)
+        except ValueError as exc:
+            raise ValueError(f"corrupt audit journal; failing closed: {exc}") from None
+
+        if not isinstance(journal, dict):
+            raise ValueError("corrupt audit journal; failing closed")
+        mode = journal.get("mode")
+        seq = journal.get("seq")
+        prev_hash = journal.get("prev_hash")
+        event_hash = journal.get("event_hash")
+        e_off = journal.get("events_offset")
+        c_off = journal.get("chain_offset")
+        event_b64 = journal.get("event_line_b64")
+        chain_b64 = journal.get("chain_line_b64")
+        event_sha = journal.get("event_sha256")
+        chain_sha = journal.get("chain_sha256")
+        if (
+            journal.get("v") != 1
+            or mode not in ("pair", "chain")
+            or type(seq) is not int or seq < 1
+            or not _is_hex64(prev_hash) or not _is_hex64(event_hash)
+            or type(e_off) is not int or e_off < 0
+            or type(c_off) is not int or c_off < 0
+            or not isinstance(event_b64, str) or not isinstance(chain_b64, str)
+            or not _is_hex64(event_sha) or not _is_hex64(chain_sha)
+        ):
+            raise ValueError("corrupt audit journal metadata; failing closed")
+
+        try:
+            event_line = base64.b64decode(event_b64.encode("ascii"), validate=True)
+            chain_line = base64.b64decode(chain_b64.encode("ascii"), validate=True)
+        except (ValueError, UnicodeEncodeError):
+            raise ValueError("corrupt audit journal payload; failing closed") from None
+
+        if (
+            hashlib.sha256(event_line).hexdigest() != event_sha
+            or hashlib.sha256(chain_line).hexdigest() != chain_sha
+        ):
+            raise ValueError("audit journal digest mismatch; failing closed")
+
+        try:
+            parsed_record = _strict_json_loads(chain_line)
+            if event_line:
+                parsed_event = _strict_json_loads(event_line)
+            else:
+                parsed_event = None
+        except ValueError as exc:
+            raise ValueError(f"corrupt audit journal record; failing closed: {exc}") from None
+
+        if not isinstance(parsed_record, dict) or parsed_record.get("seq") != seq:
+            raise ValueError("corrupt audit journal chain record; failing closed")
+        if parsed_record.get("prev_hash") != prev_hash or parsed_record.get("event_hash") != event_hash:
+            raise ValueError("corrupt audit journal chain link; failing closed")
+        if parsed_event is not None:
+            if not isinstance(parsed_event, dict) or compute_chain_hash(prev_hash, parsed_event) != event_hash:
+                raise ValueError("corrupt audit journal event hash; failing closed")
+            if parsed_record.get("ts") != parsed_event.get("ts"):
+                raise ValueError("corrupt audit journal timestamp; failing closed")
+
+        cur_events_size = self.audit_path.stat().st_size if self.audit_path.exists() else 0
+        cur_chain_size = self.chain_path.stat().st_size if self.chain_path.exists() else 0
+
+        if mode == "pair":
+            if not (e_off <= cur_events_size <= e_off + len(event_line)):
+                raise ValueError("audit events modified outside recorded pending journal; failing closed")
+            if not (c_off <= cur_chain_size <= c_off + len(chain_line)):
+                raise ValueError("audit chain modified outside recorded pending journal; failing closed")
+            tail_event = _read_slice(self.audit_path, e_off)
+            tail_chain = _read_slice(self.chain_path, c_off)
+            if not event_line.startswith(tail_event) or not chain_line.startswith(tail_chain):
+                raise ValueError("audit files diverged from recorded pending journal; failing closed")
+            if tail_event == event_line and tail_chain == chain_line:
+                pass
+            elif tail_event == event_line and len(tail_chain) < len(chain_line):
+                _truncate_and_append_fsync(self.chain_path, c_off, chain_line)
+            elif len(tail_event) < len(event_line) and len(tail_chain) == 0:
+                if e_off == 0 and cur_events_size > 0:
+                    self.audit_path.unlink(missing_ok=True)
+                elif cur_events_size > e_off:
+                    _truncate_fsync(self.audit_path, e_off)
+            else:
+                raise ValueError("audit chain ahead of events in pending journal; failing closed")
+        else:
+            # mode == "chain": caller wrote event_line before calling append()
+            if event_line:
+                if cur_events_size != e_off + len(event_line):
+                    raise ValueError("audit events modified outside recorded pending journal; failing closed")
+                if _read_slice(self.audit_path, e_off, len(event_line)) != event_line:
+                    raise ValueError("audit events diverged from recorded pending journal; failing closed")
+            if not (c_off <= cur_chain_size <= c_off + len(chain_line)):
+                raise ValueError("audit chain modified outside recorded pending journal; failing closed")
+            tail_chain = _read_slice(self.chain_path, c_off)
+            if not chain_line.startswith(tail_chain):
+                raise ValueError("audit chain diverged from recorded pending journal; failing closed")
+            if tail_chain != chain_line:
+                _truncate_and_append_fsync(self.chain_path, c_off, chain_line)
+
+        self._journal_path.unlink(missing_ok=True)
+        self._events_size = None
+        self._chain_size = None
+        return True
 
     def _initialize_from_existing(self, allow_backfill: bool) -> None:
         if self.chain_path.exists():
@@ -268,9 +567,11 @@ class AuditChainWriter:
                 raise ValueError(f"cannot append to invalid audit chain: {info['reason']}")
             self._seq = int(info["verified_events"])
             self._head_hash = str(info["head_hash"])
+            self._sync_file_stats_locked()
             return
 
         if not self.audit_path.exists():
+            self._sync_file_stats_locked()
             return
         events, error = _read_jsonl(self.audit_path)
         if error:
@@ -300,26 +601,242 @@ class AuditChainWriter:
                 os.fsync(stream.fileno())
         self._seq = len(lines)
         self._head_hash = previous
+        self._sync_file_stats_locked()
 
-    def append(self, event: dict[str, Any]) -> dict[str, Any]:
-        """Append and return one chain record for an emitted event."""
-        with self._lock:
-            next_seq = self._seq + 1
-            event_hash = compute_chain_hash(self._head_hash, event)
-            record = {
+    def _verify_incremental_tail_locked(
+        self,
+        events_offset: int,
+        chain_offset: int,
+        start_seq: int,
+        start_hash: str,
+        *,
+        allow_trailing_event: dict[str, Any] | None = None,
+    ) -> tuple[int, str, tuple[int, bytes] | None]:
+        new_events, e_err = _read_jsonl_from_offset(self.audit_path, events_offset)
+        if e_err:
+            raise ValueError(f"cannot append to invalid audit chain: {e_err[1]}")
+        if self.chain_path.exists():
+            new_records, c_err = _read_jsonl_from_offset(self.chain_path, chain_offset)
+            if c_err:
+                raise ValueError(f"cannot append to invalid audit chain: {c_err[1]}")
+        else:
+            new_records = []
+
+        trailing: tuple[int, bytes] | None = None
+        if allow_trailing_event is None:
+            if len(new_events) != len(new_records):
+                raise ValueError("audit events and companion chain out of sync; failing closed")
+        else:
+            if len(new_events) == len(new_records) + 1:
+                t_off, t_line, t_obj = new_events[-1]
+                if not isinstance(t_obj, dict) or _canonical_json(t_obj) != _canonical_json(allow_trailing_event):
+                    raise ValueError("trailing audit event does not match appended record; failing closed")
+                trailing = (t_off, t_line)
+                new_events = new_events[:-1]
+            elif len(new_events) != len(new_records):
+                raise ValueError("audit events and companion chain out of sync; failing closed")
+
+        seq = start_seq
+        previous = start_hash
+        for (_, _, event), (_, _, record) in zip(new_events, new_records, strict=True):
+            seq += 1
+            if not isinstance(event, dict):
+                raise ValueError(f"cannot append to invalid audit chain: event at sequence {seq} is not an object")
+            if not isinstance(record, dict):
+                raise ValueError(f"cannot append to invalid audit chain: chain record at sequence {seq} is not an object")
+            if type(record.get("seq")) is not int or record["seq"] != seq:
+                raise ValueError(f"cannot append to invalid audit chain: sequence mismatch at sequence {seq}")
+            expected_hash = compute_chain_hash(previous, event)
+            if record.get("prev_hash") != previous:
+                raise ValueError(f"cannot append to invalid audit chain: previous hash mismatch at sequence {seq}")
+            if record.get("ts") != event.get("ts"):
+                raise ValueError(f"cannot append to invalid audit chain: timestamp mismatch at sequence {seq}")
+            if record.get("event_hash") != expected_hash:
+                raise ValueError(f"cannot append to invalid audit chain: event hash mismatch at sequence {seq}")
+            previous = expected_hash
+        return seq, previous, trailing
+
+    def _refresh_head_locked(
+        self, *, allow_trailing_event: dict[str, Any] | None = None
+    ) -> tuple[int, bytes] | None:
+        events_exists = self.audit_path.exists()
+        chain_exists = self.chain_path.exists()
+
+        if not events_exists and not chain_exists:
+            if self._seq != 0:
+                raise ValueError("audit ledger files missing; failing closed")
+            self._sync_file_stats_locked()
+            return None
+
+        if events_exists and not chain_exists:
+            if allow_trailing_event is not None and self._seq == 0:
+                seq, previous, trailing = self._verify_incremental_tail_locked(
+                    0, 0, 0, GENESIS_HASH, allow_trailing_event=allow_trailing_event
+                )
+                self._seq = seq
+                self._head_hash = previous
+                self._sync_file_stats_locked()
+                return trailing
+            if self._seq == 0 and self.audit_path.stat().st_size == 0:
+                self._sync_file_stats_locked()
+                return None
+            raise ValueError("audit chain missing while events log exists; failing closed")
+
+        if not events_exists and chain_exists:
+            raise ValueError("audit events log missing while chain exists; failing closed")
+
+        e_stat = self.audit_path.stat()
+        c_stat = self.chain_path.stat()
+
+        if (
+            allow_trailing_event is None
+            and self._events_size is not None
+            and self._chain_size is not None
+            and e_stat.st_size == self._events_size
+            and c_stat.st_size == self._chain_size
+            and e_stat.st_ino == self._events_ino
+            and c_stat.st_ino == self._chain_ino
+        ):
+            return None
+
+        if (
+            self._events_size is not None
+            and self._chain_size is not None
+            and (e_stat.st_size < self._events_size or c_stat.st_size < self._chain_size)
+        ):
+            raise ValueError("audit ledger shrank unexpectedly; failing closed")
+
+        can_incremental = (
+            self._events_size is not None
+            and self._chain_size is not None
+            and (self._events_ino is None or e_stat.st_ino == self._events_ino)
+            and (self._chain_ino is None or c_stat.st_ino == self._chain_ino)
+        )
+        if can_incremental:
+            assert self._events_size is not None and self._chain_size is not None
+            seq, previous, trailing = self._verify_incremental_tail_locked(
+                self._events_size,
+                self._chain_size,
+                self._seq,
+                self._head_hash,
+                allow_trailing_event=allow_trailing_event,
+            )
+        else:
+            seq, previous, trailing = self._verify_incremental_tail_locked(
+                0, 0, 0, GENESIS_HASH, allow_trailing_event=allow_trailing_event
+            )
+        self._seq = seq
+        self._head_hash = previous
+        self._events_size = e_stat.st_size
+        self._chain_size = c_stat.st_size
+        self._events_ino = e_stat.st_ino
+        self._chain_ino = c_stat.st_ino
+        return trailing
+
+    def _validate_pre_write(self, event: dict[str, Any], event_line: bytes | None = None) -> None:
+        if self._halted_reason is not None:
+            raise ValueError(self._halted_reason)
+        if not isinstance(event, dict):
+            raise ValueError("audit event must be a JSON object")
+        canonical = _canonical_json(event)
+        _check_json_nesting_depth(canonical, MAX_JSON_NESTING_DEPTH)
+        _check_jsonl_size((canonical + "\n").encode("utf-8"))
+        if event_line is not None:
+            _check_jsonl_size(event_line)
+            _check_json_nesting_depth(event_line.decode("utf-8"), MAX_JSON_NESTING_DEPTH)
+
+    def _build_chain_record_and_line(self, event: dict[str, Any]) -> tuple[int, str, dict[str, Any], bytes]:
+        next_seq = self._seq + 1
+        event_hash = compute_chain_hash(self._head_hash, event)
+        record = {
+            "seq": next_seq,
+            "ts": event.get("ts"),
+            "prev_hash": self._head_hash,
+            "event_hash": event_hash,
+        }
+        line = (_canonical_json(record) + "\n").encode("ascii")
+        _check_jsonl_size(line)
+        return next_seq, event_hash, record, line
+
+    def emit_event(self, event: dict[str, Any], event_line: bytes) -> dict[str, Any]:
+        """Atomically journal and append both the event JSONL line and its companion chain record."""
+        self._validate_pre_write(event, event_line)
+        with self._ledger_lock():
+            if self._halted_reason is not None:
+                raise ValueError(self._halted_reason)
+            self._recover_journal_locked()
+            self._refresh_head_locked()
+            next_seq, event_hash, record, chain_line = self._build_chain_record_and_line(event)
+            events_offset = self.audit_path.stat().st_size if self.audit_path.exists() else 0
+            chain_offset = self.chain_path.stat().st_size if self.chain_path.exists() else 0
+            journal_payload = {
+                "v": 1,
+                "mode": "pair",
                 "seq": next_seq,
-                "ts": event.get("ts"),
                 "prev_hash": self._head_hash,
                 "event_hash": event_hash,
+                "events_offset": events_offset,
+                "chain_offset": chain_offset,
+                "event_line_b64": base64.b64encode(event_line).decode("ascii"),
+                "chain_line_b64": base64.b64encode(chain_line).decode("ascii"),
+                "event_sha256": hashlib.sha256(event_line).hexdigest(),
+                "chain_sha256": hashlib.sha256(chain_line).hexdigest(),
             }
-            line = (_canonical_json(record) + "\n").encode("ascii")
-            _check_jsonl_size(line)
-            with self.chain_path.open("ab") as stream:
-                stream.write(line)
-                stream.flush()
-                os.fsync(stream.fileno())
+            _write_atomic_journal(self._journal_path, journal_payload)
+            try:
+                _append_fsync(self.audit_path, event_line)
+                _append_fsync(self.chain_path, chain_line)
+            except BaseException as exc:
+                self._halted_reason = f"audit chain writer halted after failed append: {exc}"
+                raise
+            self._journal_path.unlink(missing_ok=True)
             self._seq = next_seq
             self._head_hash = event_hash
+            self._sync_file_stats_locked()
+            if self._checkpoint_callback is not None and (
+                self._seq - self._checkpoint_interval_start >= self._checkpoint_interval
+            ):
+                self.flush()
+            return record
+
+    def append(self, event: dict[str, Any]) -> dict[str, Any]:
+        """Append and return one chain record for an already-logged audit event."""
+        self._validate_pre_write(event)
+        with self._ledger_lock():
+            if self._halted_reason is not None:
+                raise ValueError(self._halted_reason)
+            self._recover_journal_locked()
+            trailing = self._refresh_head_locked(allow_trailing_event=event)
+            next_seq, event_hash, record, chain_line = self._build_chain_record_and_line(event)
+            if trailing is not None:
+                events_offset, event_line = trailing
+            else:
+                events_offset = self.audit_path.stat().st_size if self.audit_path.exists() else 0
+                event_line = b""
+            chain_offset = self.chain_path.stat().st_size if self.chain_path.exists() else 0
+            journal_payload = {
+                "v": 1,
+                "mode": "chain",
+                "seq": next_seq,
+                "prev_hash": self._head_hash,
+                "event_hash": event_hash,
+                "events_offset": events_offset,
+                "chain_offset": chain_offset,
+                "event_line_b64": base64.b64encode(event_line).decode("ascii"),
+                "chain_line_b64": base64.b64encode(chain_line).decode("ascii"),
+                "event_sha256": hashlib.sha256(event_line).hexdigest(),
+                "chain_sha256": hashlib.sha256(chain_line).hexdigest(),
+            }
+            _write_atomic_journal(self._journal_path, journal_payload)
+            try:
+                _append_fsync(self.chain_path, chain_line)
+            except BaseException as exc:
+                self._halted_reason = f"audit chain writer halted after failed sidecar append: {exc}"
+                raise
+            self._journal_path.unlink(missing_ok=True)
+            self._seq = next_seq
+            self._head_hash = event_hash
+            self._sync_file_stats_locked()
             if self._checkpoint_callback is not None and (
                 self._seq - self._checkpoint_interval_start >= self._checkpoint_interval
             ):
@@ -328,7 +845,9 @@ class AuditChainWriter:
 
     def flush(self) -> None:
         """Checkpoint the current head once, retrying if local publication failed."""
-        with self._lock:
+        with self._ledger_lock():
+            if self._halted_reason is not None:
+                raise ValueError(self._halted_reason)
             if self._checkpoint_callback is None or self._seq <= self._last_checkpoint_seq:
                 return
             for path in (self.audit_path, self.chain_path):

@@ -48,7 +48,7 @@ from tripwire.checkpoints import (
     verify_checkpoint,
 )
 from tripwire.cli import main, mask_secrets
-from tripwire.downstream_env import passthrough_credentials
+from tripwire.downstream_env import passthrough_credentials, restrict_private_key_permissions
 
 
 @pytest.fixture
@@ -127,8 +127,7 @@ def test_reject_non_ed25519_keyfiles(tmp_path: Path, kind: str) -> None:
     private_path.write_bytes(private.private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
     ))
-    if os.name == "posix":
-        private_path.chmod(0o600)
+    restrict_private_key_permissions(private_path)
     public_path.write_bytes(private.public_key().public_bytes(
         serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
     ))
@@ -429,8 +428,14 @@ def test_webhook_can_disable_ambient_proxies(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setenv("https_proxy", "http://proxy.example.invalid:8080")
     default = WebhookCheckpointSink("https://receiver.example.invalid")
     direct = WebhookCheckpointSink("https://receiver.example.invalid", trust_env_proxies=False)
-    assert any(getattr(handler, "proxies", {}).get("https") for handler in default._opener.handlers)
-    assert not any(getattr(handler, "proxies", {}) for handler in direct._opener.handlers)
+    default_client = default._create_client(1.0)
+    direct_client = direct._create_client(1.0)
+    try:
+        assert default._trust_env_proxies is True and default_client.trust_env is True
+        assert direct._trust_env_proxies is False and direct_client.trust_env is False
+    finally:
+        default_client.close()
+        direct_client.close()
 
 
 def test_webhook_total_deadline_includes_uninterruptible_transport(
@@ -440,23 +445,27 @@ def test_webhook_total_deadline_includes_uninterruptible_transport(
     record = sign_checkpoint(_body(ed25519_key_id(private.public_key())), private)
     sink = WebhookCheckpointSink("https://receiver.example.invalid", timeout=0.1)
     release, started, finished = Event(), Event(), Event()
+    closed = Event()
 
-    def stalled_open(*args: Any, **kwargs: Any) -> Any:
-        started.set()
-        release.wait(3)
-        finished.set()
-        raise OSError("synthetic transport failed")
+    class StalledClient:
+        def post(self, *args: Any, **kwargs: Any) -> Any:
+            started.set()
+            release.wait(3)
+            finished.set()
+            raise OSError("synthetic transport failed")
 
-    monkeypatch.setattr(sink._opener, "open", stalled_open)
+        def close(self) -> None:
+            closed.set()
+            release.set()
+
+    monkeypatch.setattr(sink, "_create_client", lambda _timeout: StalledClient())
     try:
         start = monotonic()
         with pytest.raises(CheckpointDeliveryError, match="deadline exceeded"):
             sink.append(record)
-        assert started.is_set() and not finished.is_set()
+        assert started.is_set() and closed.is_set()
         assert monotonic() - start < 0.75
-        with pytest.raises(CheckpointDeliveryError, match="previous .* request is still active"):
-            sink.append(record)
-        assert sink.delivery_status["failed"] == 2
+        assert sink.delivery_status["failed"] == 1
     finally:
         release.set()
         assert finished.wait(1)
@@ -750,3 +759,116 @@ async def test_gateway_stdio_publishes_periodic_and_final_checkpoints(
 
     assert [record["seq"] for record in FileCheckpointStore(store).load_all()] == [2, 3]
     assert _verify(events, store, keys[1], require_zero_unanchored=True)[0]
+
+
+def test_h7w1_custom_checkpoint_env_var_reserved_and_pem_redacted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, keys: tuple[Path, Path],
+) -> None:
+    pem = keys[0].read_text(encoding="ascii")
+    pem_body_line = pem.splitlines()[1]
+    custom_var = "CUSTOM_H7_CHECKPOINT_SIGNING_KEY"
+    monkeypatch.setenv(custom_var, pem)
+    monkeypatch.setenv(config.PASSTHROUGH_ENV_VAR, custom_var)
+
+    loaded = load_private_key(env_var=custom_var)
+    assert loaded.public_key().public_bytes_raw() == load_public_key(keys[1]).public_bytes_raw()
+
+    child_env = proxy.get_downstream_env({})
+    assert custom_var not in child_env
+
+    events = tmp_path / "custom-env-events.jsonl"
+    monkeypatch.setattr(config, "EVENTS_LOG_PATH", events)
+    bus = get_event_bus()
+    sub = bus.subscribe()
+    try:
+        emit({"type": "tool_call", "session_id": "h7w1", "tool": "echo", "args": {"pem": pem, "line": pem_body_line}})
+        broadcast = sub.get_nowait()
+    finally:
+        bus.unsubscribe(sub)
+    on_disk = events.read_text(encoding="utf-8")
+    assert pem_body_line not in on_disk
+    assert pem_body_line not in json.dumps(broadcast)
+
+
+def test_h7w1_stalled_webhook_cancels_on_deadline_and_close_without_wedging(
+    keys: tuple[Path, Path],
+) -> None:
+    allow_fast = Event()
+    release_stall = Event()
+    stall_entered = Event()
+
+    class SlowThenFastHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            if not allow_fast.is_set():
+                stall_entered.set()
+                release_stall.wait(3)
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    private = load_private_key(keys[0])
+    record = sign_checkpoint(_body(ed25519_key_id(private.public_key())), private)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), SlowThenFastHandler) as server:
+        srv_thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        srv_thread.start()
+        try:
+            sink = WebhookCheckpointSink(
+                f"http://127.0.0.1:{server.server_port}",
+                timeout=0.15,
+                allow_insecure_localhost=True,
+                drain_timeout=0.05,
+            )
+            start = monotonic()
+            with pytest.raises(CheckpointDeliveryError, match="deadline exceeded"):
+                sink.append(record)
+            assert stall_entered.is_set()
+            assert monotonic() - start < 1.0
+
+            # Subsequent delivery on the SAME sink must NOT be wedged!
+            allow_fast.set()
+            release_stall.set()
+            sink.append(record)
+            assert sink.delivery_status["delivered"] == 1
+            assert sink.delivery_status["failed"] == 1
+
+            # Queued stalled delivery cancels cleanly on close() without hanging.
+            allow_fast.clear()
+            stall_entered.clear()
+            release_stall.clear()
+            sink2 = WebhookCheckpointSink(
+                f"http://127.0.0.1:{server.server_port}",
+                timeout=5.0,
+                allow_insecure_localhost=True,
+                drain_timeout=0.05,
+            )
+            sink2.enqueue(record)
+            assert stall_entered.wait(2)
+            close_start = monotonic()
+            sink2.close()
+            assert monotonic() - close_start < 0.75
+        finally:
+            release_stall.set()
+            server.shutdown()
+            srv_thread.join()
+
+
+def test_h7w1_rejects_broadly_readable_private_key_on_current_platform(
+    tmp_path: Path, keys: tuple[Path, Path],
+) -> None:
+    broad_key = tmp_path / "broad_private.pem"
+    broad_key.write_bytes(keys[0].read_bytes())
+    if os.name == "posix":
+        broad_key.chmod(0o644)
+    with pytest.raises(CheckpointError, match="owned by the signer and inaccessible"):
+        load_private_key(broad_key)
+
+
+def test_h7w1_webhook_rejects_oversized_integer_timeouts_without_overflow() -> None:
+    with pytest.raises(CheckpointDeliveryError):
+        WebhookCheckpointSink("https://receiver.example.invalid", timeout=10**400)
+    with pytest.raises(CheckpointDeliveryError):
+        WebhookCheckpointSink("https://receiver.example.invalid", drain_timeout=10**400)

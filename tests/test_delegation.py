@@ -1611,6 +1611,7 @@ def test_h5a2_budget_tracker_keyed_by_signed_digest_immutable_exp() -> None:
     assert tracker.check_and_consume_chain(v_long.hop_limits, now=now + 25) is False
 
     # Same digest key with earlier exp cannot overwrite original exp
+    tracker = DelegationBudgetTracker()
     assert tracker.check_and_consume_chain([("fixed-key", 2, now + 100)], now=now) is True
     assert tracker.check_and_consume_chain([("fixed-key", 2, now + 5)], now=now) is True
     # At now+10, original exp (now+100) was preserved so limit 2 stays exhausted (cannot reset!)
@@ -2083,3 +2084,196 @@ async def test_h6a2_stdio_holder_pop_rejects_cross_method_replay(
     assert isinstance(res_cancel, types.ErrorData) and res_cancel.code == -32003
     assert "proof denied" in res_cancel.message.lower()
     assert mock_client.send_request.await_count == 0
+
+
+def test_h7w1_monotonic_epoch_prevents_backward_clock_resurrection(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tripwire.delegation as del_mod
+
+    # 1. Per-instance monotonic epoch across ProofReplayCache, DelegationBudgetTracker, RootChainTaintLedger
+    cache = ProofReplayCache()
+    assert cache.check_and_record("h1:p1", 100.0, now=50.0) is True
+    assert cache.check_and_record("h1:p2", 200.0, now=150.0) is True  # prunes p1
+    assert cache.check_and_record("h1:p1", 100.0, now=50.0) is False  # clock jump back cannot resurrect!
+
+    tracker = DelegationBudgetTracker()
+    assert tracker.check_and_consume_chain([("tok-1", 1, 100)], now=50.0) is True
+    assert tracker.check_and_consume_chain([("tok-1", 1, 100)], now=50.0) is False
+    assert tracker.check_and_consume_chain([("tok-2", 1, 200)], now=150.0) is True  # prunes tok-1
+    assert tracker.check_and_consume_chain([("tok-1", 1, 100)], now=50.0) is False
+
+    ledger = RootChainTaintLedger()
+    assert ledger.record_taint("root-1", root_exp=100, tainted=True, now=50.0) is True
+    assert ledger.can_admit("root-2", 200, now=150.0) is True  # prunes root-1
+    assert ledger.can_admit("root-1", 100, now=50.0) is False
+    assert ledger.reserve_root("root-1", 100, now=50.0) is False
+    assert ledger.record_taint("root-1", root_exp=100, tainted=True, now=50.0) is False
+
+    # 2. Shared wall-clock regression across components (now=None)
+    del_mod._SHARED_WALL_CLOCK.reset()
+    base_wall = 1_800_000_000.0
+    fake_wall = base_wall
+    monkeypatch.setattr(del_mod.time, "time", lambda: fake_wall)
+    try:
+        wall_budget = DelegationBudgetTracker()
+        wall_ledger = RootChainTaintLedger()
+        wall_cache = ProofReplayCache()
+        assert wall_budget.check_and_consume_chain([("w-1", 1, int(base_wall) + 60)]) is True
+        fake_wall = base_wall + 120.0
+        assert wall_budget.check_and_consume_chain([("w-2", 1, int(base_wall) + 300)]) is True  # prunes w-1
+        fake_wall = base_wall  # backward NTP jump!
+        assert wall_budget.check_and_consume_chain([("w-1", 1, int(base_wall) + 60)]) is False
+        assert wall_ledger.can_admit("r-new", int(base_wall) + 300) is False
+        assert wall_cache.check_and_record("h:p", base_wall + 60.0) is False
+    finally:
+        del_mod._SHARED_WALL_CLOCK.reset()
+
+
+def test_h7w1_revocation_store_bounds_and_revoked_jtis_callback_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rev_file = tmp_path / "rev.jsonl"
+    store = RevocationStore(rev_file)
+    store.revoke("jti-ok")
+
+    # Oversized reason (> 4 KiB) rejected BEFORE writing; subsequent reloads stay healthy.
+    with pytest.raises(DelegationError, match="4096 byte limit"):
+        store.revoke("jti-giant", reason="x" * 5000)
+    assert RevocationStore(rev_file).revoked_jtis() == frozenset({"jti-ok"})
+
+    # Projected file size overflow rejected BEFORE writing.
+    monkeypatch.setattr(store, "_MAX_FILE_BYTES", rev_file.stat().st_size + 10)
+    with pytest.raises(DelegationError, match="maximum allowed file size"):
+        store.revoke("jti-overflow", reason="too-big-for-cap")
+    assert store.is_revoked("jti-ok") is True
+
+    # Calling revoked_jtis() first on a newly updated file dispatches callbacks.
+    rev_file2 = tmp_path / "rev_cb.jsonl"
+    seen: list[str] = []
+    observer = RevocationStore(rev_file2, on_revoke=seen.append)
+    writer = RevocationStore(rev_file2)
+    writer.revoke("jti-first-cb")
+    jtis = observer.revoked_jtis()
+    assert jtis == frozenset({"jti-first-cb"})
+    assert seen == ["jti-first-cb"]
+
+
+@pytest.mark.asyncio
+async def test_h7w1_root_ingress_barrier_cross_loop_and_cleanup() -> None:
+    import asyncio
+    import threading
+    from tripwire.delegation import RootIngressBarrier
+
+    barrier = RootIngressBarrier()
+    barrier.begin_ingress("r-cross")
+
+    loop_ready = threading.Event()
+    waiter_done = threading.Event()
+    waiter_errors: list[BaseException] = []
+    waiter_loop_holder: list[asyncio.AbstractEventLoop] = []
+
+    def run_foreign_loop() -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        waiter_loop_holder.append(loop)
+
+        async def do_wait() -> None:
+            loop_ready.set()
+            await barrier.wait_for_ingress("r-cross", timeout=2.0)
+
+        try:
+            loop.run_until_complete(do_wait())
+        except BaseException as exc:
+            waiter_errors.append(exc)
+        finally:
+            loop.close()
+            waiter_done.set()
+
+    thread = threading.Thread(target=run_foreign_loop, daemon=True)
+    thread.start()
+    assert loop_ready.wait(timeout=2.0)
+    await asyncio.sleep(0.05)
+    await barrier.end_ingress("r-cross")
+    assert waiter_done.wait(timeout=2.0)
+    thread.join(timeout=2.0)
+    assert waiter_errors == []
+    assert barrier._waiters == {}
+
+    # Timeout removes waiter registration even while ingress remains active.
+    barrier.begin_ingress("r-timeout")
+    with pytest.raises(TimeoutError):
+        await barrier.wait_for_ingress("r-timeout", timeout=0.05)
+    assert barrier._waiters == {}
+    await barrier.end_ingress("r-timeout")
+
+    # Cancellation removes waiter registration even while ingress remains active.
+    barrier.begin_ingress("r-cancel")
+    task = asyncio.create_task(barrier.wait_for_ingress("r-cancel", timeout=5.0))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert barrier._waiters == {}
+    await barrier.end_ingress("r-cancel")
+
+
+def test_h7w1_delegation_rejects_broad_private_key_and_huge_int_time(tmp_path: Path) -> None:
+    import os
+    from tripwire.delegation import load_private_key as load_del_private_key
+
+    priv_path = tmp_path / "del_priv.pem"
+    pub_path = tmp_path / "del_pub.pem"
+    priv, pub = generate_ed25519_keypair(priv_path, pub_path)
+    assert load_del_private_key(priv_path).public_key().public_bytes_raw() == pub.public_bytes_raw()
+
+    broad = tmp_path / "broad_del.pem"
+    broad.write_bytes(priv_path.read_bytes())
+    if os.name == "posix":
+        broad.chmod(0o644)
+    with pytest.raises(DelegationError, match="private key"):
+        load_del_private_key(broad)
+
+    with pytest.raises(DelegationError):
+        mint_root_token(
+            signing_key=priv,
+            sub="alice",
+            iss="root",
+            client_id="c",
+            aud=AUDIENCE,
+            holder_public_key=pub,
+            allowed_tools=["read_file"],
+            now=10**400,
+        )
+    with pytest.raises(DelegationError):
+        mint_root_token(
+            signing_key=priv,
+            sub="alice",
+            iss="root",
+            client_id="c",
+            aud=AUDIENCE,
+            holder_public_key=pub,
+            allowed_tools=["read_file"],
+            ttl_s=10**400,
+        )
+    dt0 = mint_root_token(
+        signing_key=priv,
+        sub="alice",
+        iss="root",
+        client_id="c",
+        aud=AUDIENCE,
+        holder_public_key=pub,
+        allowed_tools=["read_file"],
+        ttl_s=300,
+    )
+    with pytest.raises(DelegationError):
+        verify_delegation_chain([dt0], root_public_key=pub, audience=AUDIENCE, now=10**400)
+    with pytest.raises(DelegationError):
+        verify_holder_proof(
+            "dummy",
+            pub,
+            method="POST",
+            aud=AUDIENCE,
+            leaf_jti="jti",
+            leaf_digest="a" * 64,
+            body_sha256="a" * 64,
+            max_skew_s=10**400,
+        )
