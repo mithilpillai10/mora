@@ -31,6 +31,7 @@ const ROW_HEIGHT = 32;
 const OVERSCAN = 12;
 const HEAD_HEIGHT = 28;
 const MAX_LIVE_EVENTS = 10000;
+const MAX_ROLE_AUDITS = 64;
 
 const STAGE_FILTERS: Array<{ key: StageFilter; label: string }> = [
   { key: "all", label: "All Stages" },
@@ -69,6 +70,7 @@ function inferLocalRibbonAudit(names: string[]): ManifestAuditResponse {
     ingress_tools: ingress,
     sensitive_read_tools: sensitive,
     outbound_sink_tools: sinks,
+    mutation_review_tools: [],
     mcp03_findings: [],
     suggested_profile: { json: {}, toml: "" },
   };
@@ -166,6 +168,7 @@ export function InterceptorWorkspace({
   const refreshAgainRef = useRef(false);
   const renderPendingRef = useRef(false);
   const roleAuditCacheRef = useRef<Map<string, ManifestAuditResponse>>(new Map());
+  const roleAuditSequenceRef = useRef(0);
   const userPinnedOlderRef = useRef(false);
   const prevTopIdRef = useRef<string | undefined>(undefined);
   const prevFilterKeyRef = useRef("");
@@ -392,20 +395,21 @@ export function InterceptorWorkspace({
   const stepCount = inspectedDetail?.step ?? timeline.length;
 
   useEffect(() => {
+    const sequence = ++roleAuditSequenceRef.current;
     const slice = stepCount > 0 ? timeline.slice(0, stepCount) : timeline;
     const names = [...new Set(slice.map((item) => item.tool).filter(Boolean))] as string[];
     if (!names.length) {
       setRibbonAudit({ status: "empty" });
       return;
     }
-    const cacheKey = names.join(",");
-    const cached = roleAuditCacheRef.current.get(cacheKey);
+    const cacheKey = JSON.stringify(names);
+    const cache = roleAuditCacheRef.current;
+    const cached = cache.get(cacheKey);
     if (cached) {
       setRibbonAudit({ status: "ready", data: cached });
       return;
     }
 
-    let cancelled = false;
     setRibbonAudit({ status: "loading" });
 
     apiFetch<ManifestAuditResponse>("/audit/manifest", {
@@ -413,13 +417,16 @@ export function InterceptorWorkspace({
       body: { tools: names.map((name) => ({ name })) },
     })
       .then((audit) => {
-        roleAuditCacheRef.current.set(cacheKey, audit);
-        if (!cancelled) {
-          setRibbonAudit({ status: "ready", data: audit });
+        if (sequence !== roleAuditSequenceRef.current) return;
+        cache.set(cacheKey, audit);
+        if (cache.size > MAX_ROLE_AUDITS) {
+          const oldest = cache.keys().next();
+          if (!oldest.done) cache.delete(oldest.value);
         }
+        setRibbonAudit({ status: "ready", data: audit });
       })
       .catch(() => {
-        if (!cancelled) {
+        if (sequence === roleAuditSequenceRef.current) {
           setRibbonAudit({
             status: "ready",
             data: inferLocalRibbonAudit(names),
@@ -428,7 +435,7 @@ export function InterceptorWorkspace({
       });
 
     return () => {
-      cancelled = true;
+      roleAuditSequenceRef.current++;
     };
   }, [stepCount, timeline]);
 

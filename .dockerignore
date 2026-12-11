@@ -17,6 +17,16 @@ ui/dist/
 **/.env.*
 **/*.env
 !sandbox/files/canary_credentials.env
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.jks
+**/*.[pP][eE][mM]
+**/*.[kK][eE][yY]
+**/*.[pP]12
+**/*.[pP][fF][xX]
+**/*.[jJ][kK][sS]
 eval/field_audit_artifacts/
 **/logs
 **/events.jsonl

@@ -395,6 +395,7 @@ class WebhookCheckpointSink:
             self._headers["Authorization"] = f"Bearer {bearer_token}"
         # Disable proxy routing for the explicitly allowed plaintext loopback endpoint.
         self._trust_env_proxies = bool(trust_env_proxies and not is_local_http)
+        self._uses_tls = not is_local_http
         self._ready = Condition()
         self._pending: deque[bytes] = deque()
         self._queue_capacity = queue_capacity
@@ -408,6 +409,9 @@ class WebhookCheckpointSink:
     def _create_client(self, timeout: float) -> httpx.Client:
         return httpx.Client(
             trust_env=self._trust_env_proxies,
+            # Plaintext loopback never uses a CA bundle. Loading it here can
+            # consume a short delivery deadline before the request starts.
+            verify=self._uses_tls,
             follow_redirects=False,
             headers=self._headers,
             timeout=httpx.Timeout(timeout),
@@ -496,18 +500,21 @@ class WebhookCheckpointSink:
         with self._ready:
             if self._closing:
                 return "checkpoint webhook dispatcher closed"
+            cancel_event = Event()
+            with self._client_lock:
+                self._active_cancels.add(cancel_event)
         deadline = monotonic() + self._timeout
-        cancel_event = Event()
-        client = self._create_client(self._timeout)
-        with self._client_lock:
-            self._active_clients.add(client)
-            self._active_cancels.add(cancel_event)
 
+        client: httpx.Client | None = None
         error: str | None = "checkpoint webhook delivery failed"
 
         def attempt_delivery() -> None:
-            nonlocal error
+            nonlocal client, error
             try:
+                client = self._create_client(self._timeout)
+                with self._client_lock:
+                    if not cancel_event.is_set():
+                        self._active_clients.add(client)
                 self._post_with_retries(client, payload, deadline, cancel_event)
                 error = None
             except CheckpointDeliveryError as exc:
@@ -517,29 +524,31 @@ class WebhookCheckpointSink:
                 error = "checkpoint webhook delivery failed"
             finally:
                 with self._client_lock:
-                    self._active_clients.discard(client)
+                    if client is not None:
+                        self._active_clients.discard(client)
                     self._active_cancels.discard(cancel_event)
-                with suppress(Exception):
-                    client.close()
+                if client is not None:
+                    with suppress(Exception):
+                        client.close()
 
         request = Thread(target=attempt_delivery, name="checkpoint-webhook-http", daemon=True)
         try:
             request.start()
         except (OSError, RuntimeError):
             with self._client_lock:
-                self._active_clients.discard(client)
                 self._active_cancels.discard(cancel_event)
-            with suppress(Exception):
-                client.close()
             return "cannot start checkpoint webhook request"
 
         request.join(max(0.0, deadline - monotonic()))
         if request.is_alive():
-            cancel_event.set()
             with self._client_lock:
-                self._active_clients.discard(client)
-            with suppress(Exception):
-                client.close()
+                cancel_event.set()
+                active_client = client if client in self._active_clients else None
+                if active_client is not None:
+                    self._active_clients.discard(active_client)
+            if active_client is not None:
+                with suppress(Exception):
+                    active_client.close()
             return "checkpoint webhook delivery deadline exceeded"
         return error
 

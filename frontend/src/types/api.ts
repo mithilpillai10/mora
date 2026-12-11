@@ -264,6 +264,7 @@ export interface ManifestAuditResponse {
   ingress_tools: string[];
   sensitive_read_tools: string[];
   outbound_sink_tools: string[];
+  mutation_review_tools: string[];
   mcp03_findings: ManifestMcp03Finding[];
   suggested_profile: {
     json: Record<string, unknown>;

@@ -4,17 +4,28 @@ import { Chip } from "./Primitives";
 const NODE_WIDTH = 86;
 const HOP_GAP = 14;
 const NODE_HEIGHT = 46;
+const MAX_HOPS = 12;
+const MAX_LABEL_LENGTH = 48;
 
 function abbreviate(value: string, limit: number): string {
-  const chars = Array.from(value);
-  return chars.length > limit ? `${chars.slice(0, limit - 1).join("")}…` : value;
+  let result = "";
+  let length = 0;
+  for (const char of value) {
+    if (++length === limit) {
+      return result.length + char.length < value.length ? `${result}…` : value;
+    }
+    result += char;
+  }
+  return result;
 }
 
 export function DelegationTreeGraph({ delegation }: { delegation?: DelegationAttribution }) {
   if (!delegation?.chain.length) return null;
 
   const { chain, acting_agent, sub, depth, root_jti, leaf_jti, inherited_taint } = delegation;
-  const width = chain.length * (NODE_WIDTH + HOP_GAP) - HOP_GAP + 2;
+  const hops = chain.slice(0, MAX_HOPS).map((agent) => abbreviate(agent, MAX_LABEL_LENGTH));
+  const omitted = chain.length - hops.length;
+  const width = hops.length * (NODE_WIDTH + HOP_GAP) - HOP_GAP + 2;
   const height = NODE_HEIGHT + 2;
 
   return (
@@ -26,13 +37,13 @@ export function DelegationTreeGraph({ delegation }: { delegation?: DelegationAtt
           height={height}
           viewBox={`0 0 ${width} ${height}`}
           role="img"
-          aria-label={`${chain.map((agent, index) => `DT_${index} ${agent}`).join(" → ")}. Acting agent ${acting_agent}.`}
+          aria-label={`${hops.map((agent, index) => `DT_${index} ${agent}`).join(" → ")}.${omitted ? ` +${omitted} omitted.` : ""} Acting agent ${abbreviate(acting_agent, MAX_LABEL_LENGTH)}.`}
         >
-          {chain.map((agent, index) => {
+          {hops.map((agent, index) => {
             const x = 1 + index * (NODE_WIDTH + HOP_GAP);
-            const active = index === chain.length - 1 && agent === acting_agent;
+            const active = index === chain.length - 1 && chain[index] === acting_agent;
             return (
-              <g key={agent} transform={`translate(${x} 1)`}>
+              <g key={index} transform={`translate(${x} 1)`}>
                 <title>{active ? `${agent} · acting agent` : agent}</title>
                 {index > 0 && (
                   <path d={`M ${-HOP_GAP} 23 H -3 M -7 19 L -3 23 L -7 27`} fill="none" stroke="var(--muted)" />
@@ -56,10 +67,11 @@ export function DelegationTreeGraph({ delegation }: { delegation?: DelegationAtt
         </svg>
       </div>
       <div className="chips">
-        <Chip title={sub}>sub {abbreviate(sub, 22)}</Chip>
+        {omitted > 0 && <Chip>+{omitted} omitted</Chip>}
+        <Chip title={abbreviate(sub, MAX_LABEL_LENGTH)}>sub {abbreviate(sub, 22)}</Chip>
         <Chip>depth {depth}</Chip>
-        <Chip title={root_jti}>root_jti {abbreviate(root_jti, 12)}</Chip>
-        <Chip title={leaf_jti}>leaf_jti {abbreviate(leaf_jti, 12)}</Chip>
+        <Chip title={abbreviate(root_jti, MAX_LABEL_LENGTH)}>root_jti {abbreviate(root_jti, 12)}</Chip>
+        <Chip title={abbreviate(leaf_jti, MAX_LABEL_LENGTH)}>leaf_jti {abbreviate(leaf_jti, 12)}</Chip>
         <Chip tone={inherited_taint ? "warn" : ""}>{inherited_taint ? "taint inherited" : "clean"}</Chip>
       </div>
     </section>

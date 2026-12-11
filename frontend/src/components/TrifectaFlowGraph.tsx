@@ -57,7 +57,7 @@ export function TrifectaFlowGraph({
     <div className="trifecta-flow">
       <svg
         viewBox="0 0 660 100"
-        role="img"
+        role="group"
         aria-label="Lethal Trifecta capability flow diagram"
       >
         <defs>

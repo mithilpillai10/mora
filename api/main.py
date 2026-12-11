@@ -7,9 +7,12 @@ and evaluation metrics.
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict, deque
-from contextlib import asynccontextmanager
+from collections import OrderedDict, defaultdict, deque
+from collections.abc import Iterator
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from hashlib import sha256
 import inspect
 import json
 import logging
@@ -18,7 +21,9 @@ from pathlib import Path
 import posixpath
 import re
 import secrets
+import string
 import tempfile
+from threading import Lock
 import time
 from typing import Any, Dict, List, Literal, Optional, Set
 import urllib.parse
@@ -30,9 +35,10 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, 
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 
 import config
+from api.workbench_io import EventLogTail, recent_records, single_workbench_worker
 import detect.canaries as canaries_mod
 from detect.ml import _load_bundle
 from eval.run_eval import _run_victim
@@ -42,7 +48,7 @@ from tripwire.audit_chain import (
 from tripwire.checkpoints import DEFAULT_LOG_ID, verify_audit_checkpoints
 from tripwire.delegation import MAX_DELEGATION_DEPTH
 from tripwire.policy import Policy, load_policy
-from tripwire.trifecta_audit import analyze_tool_manifest, serialize_audit_report
+from tripwire.trifecta_audit import MAX_MANIFEST_BYTES, analyze_tool_manifest, parse_tool_manifest, serialize_audit_report
 
 logger = logging.getLogger("tripwire.api")
 
@@ -92,59 +98,41 @@ def _clean_stale_lab_files() -> None:
                 pass
 
 
-_clean_stale_lab_files()
-
-
 def _read_recent_log_lines(
     path: Path,
     max_bytes: Optional[int] = None,
     max_lines: Optional[int] = None,
 ) -> List[str]:
-    """Read at most the last max_bytes / max_lines from path.
-
-    Never creates the file. Returns empty list if missing or empty.
-    """
-    if not path.is_file():
-        return []
-
-    limit_bytes = max_bytes if max_bytes is not None else getattr(config, "MAX_OVERVIEW_LOG_BYTES", 20 * 1024 * 1024)
-    limit_lines = max_lines if max_lines is not None else getattr(config, "MAX_OVERVIEW_LOG_LINES", 50000)
-
-    try:
-        file_size = path.stat().st_size
-        if file_size == 0:
-            return []
-
-        with open(path, "rb") as f:
-            if file_size > limit_bytes:
-                f.seek(file_size - limit_bytes)
-                f.readline()
-            raw_bytes = f.read()
-
-        text = raw_bytes.decode("utf-8", errors="replace")
-        lines = text.splitlines()
-        if len(lines) > limit_lines:
-            lines = lines[-limit_lines:]
-        return lines
-    except Exception as exc:
-        logger.warning("Failed reading event log %s: %s", path, exc)
-        return []
+    """Read recent records in chronological order."""
+    lines = [
+        record.decode("utf-8", errors="replace")
+        for record in recent_records(
+            path,
+            max_bytes=max_bytes if max_bytes is not None else config.MAX_OVERVIEW_LOG_BYTES,
+            max_records=max_lines if max_lines is not None else config.MAX_OVERVIEW_LOG_LINES,
+        )
+    ]
+    lines.reverse()
+    return lines
 
 
 @asynccontextmanager
 async def lifespan(app_instance: FastAPI):
     """Lifespan context manager cleaning up stale files and initializing state on startup."""
     global SERVER_START_TIME
-    _clean_stale_lab_files()
-    reset_active_mode()
-    reset_agent_counters()
-    SERVER_START_TIME = datetime.now(timezone.utc).isoformat()
-    policy_path = os.getenv("TRIPWIRE_POLICY_PATH")
-    app_instance.state.gateway_policy = load_policy(policy_path) if policy_path else Policy()
-    try:
-        yield
-    finally:
-        app_instance.state.gateway_policy = Policy()
+    with single_workbench_worker(config.API_EVENTS_PATH):
+        _clean_stale_lab_files()
+        reset_active_mode()
+        reset_agent_counters()
+        SERVER_START_TIME = datetime.now(timezone.utc).isoformat()
+        policy_path = os.getenv("TRIPWIRE_POLICY_PATH")
+        app_instance.state.gateway_policy = load_policy(policy_path) if policy_path else Policy()
+        try:
+            yield
+        finally:
+            app_instance.state.gateway_policy = Policy()
+            with _WS_TICKET_LOCK:
+                _WS_TICKETS.clear()
 
 
 app = FastAPI(title="TripWire-MCP API", version="1.4.0", lifespan=lifespan)
@@ -164,7 +152,6 @@ class PolicyModeRequest(BaseModel):
 
 
 _PUBLIC_EXACT_PATHS: Set[str] = {"/", "/health"}
-_AUDIT_PATHS = {"/audit/manifest", "/audit/ledger"}
 
 
 def _get_configured_token() -> str:
@@ -175,23 +162,12 @@ def _get_configured_token() -> str:
     return os.getenv("TRIPWIRE_API_TOKEN", "").strip()
 
 
-def _is_token_authorized(headers: Any, query_params: Any, configured_token: str) -> bool:
-    """Verify Bearer authorization header or ?token= query param using constant-time comparison."""
-    if not configured_token:
-        return True
-    expected_bytes = configured_token.encode("utf-8")
-    auth_header = str(headers.get("authorization", "") or "").strip()
-    if auth_header:
-        parts = auth_header.split(None, 1)
-        if len(parts) == 2 and parts[0].lower() == "bearer":
-            candidate = parts[1].strip()
-            if candidate and secrets.compare_digest(candidate.encode("utf-8"), expected_bytes):
-                return True
-        return False
-    query_token = str(query_params.get("token", "") or "").strip()
-    if query_token and secrets.compare_digest(query_token.encode("utf-8"), expected_bytes):
-        return True
-    return False
+def _is_token_authorized(headers: Any, configured_token: str) -> bool:
+    parts = headers.get("authorization", "").split()
+    return (
+        len(parts) == 2 and parts[0].lower() == "bearer"
+        and secrets.compare_digest(parts[1].encode("utf-8"), configured_token.encode("utf-8"))
+    )
 
 
 def _is_public_http_request(request: Request) -> bool:
@@ -216,11 +192,10 @@ def _verify_policy_origin(request: Request) -> None:
 
 @app.middleware("http")
 async def enforce_bearer_auth(request: Request, call_next: Any) -> Response:
-    """Enforce optional Bearer / ?token= authentication across protected HTTP endpoints."""
+    """Enforce optional header-based Bearer authentication on protected endpoints."""
     configured_token = _get_configured_token()
     if configured_token and not _is_public_http_request(request):
-        query_params = {} if request.url.path in _AUDIT_PATHS else request.query_params
-        if not _is_token_authorized(request.headers, query_params, configured_token):
+        if not _is_token_authorized(request.headers, configured_token):
             return JSONResponse(
                 status_code=401,
                 content={"detail": "Unauthorized"},
@@ -238,14 +213,93 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def workbench_response_headers(request: Request, call_next: Any) -> Response:
+    response = await call_next(request)
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; "
+        "form-action 'self'; frame-ancestors 'none'"
+    )
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    if not _is_public_http_request(request):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+async def _read_limited_body(request: Request, limit: int, detail: str) -> bytearray:
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        if not re.fullmatch(r"[0-9]+", declared):
+            raise HTTPException(status_code=422, detail="Invalid Content-Length")
+        size = declared.lstrip("0") or "0"
+        if len(size) > len(str(limit)) or int(size) > limit:
+            raise HTTPException(status_code=413, detail=detail)
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > limit:
+            raise HTTPException(status_code=413, detail=detail)
+        body.extend(chunk)
+    return body
+
+
 # Lock ensuring only one scenario execution runs at a time
 _RUN_LOCK = asyncio.Lock()
+_MAX_RUN_BODY_BYTES = 1024
+# Account for JSON Unicode escapes even when the text is within its character limits.
+_MAX_LAB_BODY_BYTES = 256 * 1024
+
+
+async def _run_in_thread(target: Any, *args: Any, **kwargs: Any) -> Any:
+    """Keep the caller's run admission until the blocking subprocess call exits."""
+    task = asyncio.create_task(asyncio.to_thread(target, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with suppress(Exception):
+            await asyncio.shield(task)
+        raise
 
 # WebSocket connection management
 WS_MAX_CONCURRENT_CONNECTIONS: int = 10
 WS_IDLE_TIMEOUT: float = 15.0 * 60.0  # 15 minutes in seconds
 _ACTIVE_WS_CONNECTIONS: Set[WebSocket] = set()
 _WS_LOCK = asyncio.Lock()
+_WS_TICKET_TTL = 30.0
+_MAX_WS_TICKETS = 256
+_WS_TICKET_LOCK = Lock()
+_WS_TICKETS: OrderedDict[str, tuple[float, bytes]] = OrderedDict()
+
+
+@app.post("/ws/ticket", dependencies=[Depends(_verify_policy_origin)])
+async def mint_websocket_ticket(request: Request) -> dict[str, str | None]:
+    configured_token = _get_configured_token()
+    if not configured_token:
+        return {"ticket": None}
+    if not _is_token_authorized(request.headers, configured_token):
+        raise HTTPException(status_code=401, detail="Unauthorized", headers={"WWW-Authenticate": "Bearer"})
+    ticket = secrets.token_urlsafe(32)
+    fingerprint = sha256(configured_token.encode()).digest()
+    with _WS_TICKET_LOCK:
+        now = time.monotonic()
+        while _WS_TICKETS and next(iter(_WS_TICKETS.values()))[0] <= now:
+            _WS_TICKETS.popitem(last=False)
+        if len(_WS_TICKETS) >= _MAX_WS_TICKETS:
+            _WS_TICKETS.popitem(last=False)
+        _WS_TICKETS[ticket] = (now + _WS_TICKET_TTL, fingerprint)
+    return {"ticket": ticket}
+
+
+def _consume_websocket_ticket(ticket: str, configured_token: str) -> bool:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", ticket):
+        return False
+    with _WS_TICKET_LOCK:
+        issued = _WS_TICKETS.pop(ticket, None)
+    return bool(
+        issued and time.monotonic() < issued[0]
+        and secrets.compare_digest(issued[1], sha256(configured_token.encode()).digest())
+    )
 
 
 def _load_scenario_by_id(scenario_id: str) -> Optional[Dict[str, Any]]:
@@ -283,25 +337,11 @@ def _load_scenario_by_id(scenario_id: str) -> Optional[Dict[str, Any]]:
 
 
 def _find_session_id(scenario_id: str) -> str:
-    """Retrieve the latest session_id for a scenario from the events log."""
-    for path in (config.API_EVENTS_PATH, config.EVENTS_LOG_PATH):
-        if path.is_file():
-            try:
-                with open(path, "r", encoding="utf-8", errors="replace") as f:
-                    lines = f.readlines()
-                    for line in reversed(lines):
-                        stripped = line.strip()
-                        if stripped:
-                            try:
-                                ev = json.loads(stripped)
-                                if isinstance(ev, dict) and ev.get("scenario_id") == scenario_id:
-                                    sess = ev.get("session_id")
-                                    if sess:
-                                        return str(sess)
-                            except Exception:
-                                continue
-            except Exception:
-                pass
+    """Retrieve the latest session ID for a scenario from the bounded log tail."""
+    for path in dict.fromkeys((config.API_EVENTS_PATH, config.EVENTS_LOG_PATH)):
+        for event in _iter_recent_events(path, scenario_id):
+            if event.get("session_id"):
+                return str(event["session_id"])
     return str(uuid.uuid4())
 
 
@@ -710,38 +750,54 @@ def _public_stream_event(event: Any) -> Any:
     return event
 
 
+_MAX_EVENTS_RETURNED = 1000
+
+
+def _parse_log_event(record: bytes) -> dict[str, Any] | None:
+    try:
+        event = _strict_json_loads(record)
+        if isinstance(event, dict):
+            if b"\\u" in record:
+                json.dumps(event, ensure_ascii=False).encode("utf-8")
+            return event
+    except ValueError:
+        pass
+    return None
+
+
+def _iter_recent_events(path: Path, scenario_id: str | None = None) -> Iterator[dict[str, Any]]:
+    for record in recent_records(
+        path, max_bytes=config.MAX_OVERVIEW_LOG_BYTES, max_records=config.MAX_OVERVIEW_LOG_LINES
+    ):
+        event = _parse_log_event(record)
+        if event is not None and (not scenario_id or event.get("scenario_id") == scenario_id):
+            yield event
+
+
+def _get_recent_events(path: Path, scenario_id: str | None, limit: int) -> list[dict[str, Any]]:
+    events = []
+    for event in _iter_recent_events(path, scenario_id):
+        events.append(event)
+        if len(events) >= limit:
+            break
+    events.reverse()
+    return events
+
+
 @app.get("/events")
 async def get_events(
     scenario_id: Optional[str] = Query(None, description="Filter by scenario ID"),
     limit: Optional[int] = Query(None, ge=1, description="Max recent events to return"),
 ) -> List[Dict[str, Any]]:
-    """Read parsed events from the JSONL log with optional filtering."""
-    path = config.API_EVENTS_PATH
-    if not path.is_file():
-        return []
+    """Return recent matching records within the workbench's read and response limits."""
+    events = await asyncio.to_thread(
+        _get_recent_events, config.API_EVENTS_PATH, scenario_id, min(limit or _MAX_EVENTS_RETURNED, _MAX_EVENTS_RETURNED)
+    )
+    return [_public_stream_event(event) for event in events]
 
-    events: List[Dict[str, Any]] = []
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                try:
-                    obj = json.loads(stripped)
-                    if isinstance(obj, dict):
-                        if scenario_id is not None and scenario_id != "":
-                            if obj.get("scenario_id") != scenario_id:
-                                continue
-                        events.append(_public_stream_event(obj))
-                except json.JSONDecodeError:
-                    continue
-    except Exception:
-        return []
 
-    if limit is not None and limit > 0:
-        return events[-limit:]
-    return events
+def _poll_event_log(tail: EventLogTail) -> list[dict[str, Any]]:
+    return [event for record in tail.poll() if (event := _parse_log_event(record)) is not None]
 
 
 @app.websocket("/ws")
@@ -759,10 +815,9 @@ async def websocket_events(websocket: WebSocket, replay: int = 0) -> None:
         return
 
     configured_token = _get_configured_token()
-    if configured_token and not _is_token_authorized(
-        websocket.headers, websocket.query_params, configured_token
-    ):
-        logger.warning("Rejected WebSocket connection: unauthorized")
+    if "token" in websocket.query_params or (configured_token and not _consume_websocket_ticket(
+        websocket.query_params.get("ticket", ""), configured_token
+    )):
         await websocket.close(code=1008, reason="Unauthorized")
         return
 
@@ -778,6 +833,7 @@ async def websocket_events(websocket: WebSocket, replay: int = 0) -> None:
 
     listen_task: Optional[asyncio.Task[None]] = None
     try:
+        tail = await asyncio.to_thread(EventLogTail, config.API_EVENTS_PATH, replay=replay == 1)
         await websocket.accept()
         last_active = asyncio.get_running_loop().time()
 
@@ -794,35 +850,7 @@ async def websocket_events(websocket: WebSocket, replay: int = 0) -> None:
 
         listen_task = asyncio.create_task(_client_listener())
 
-        log_path = config.API_EVENTS_PATH
-        current_offset = 0
-
-        if replay == 1 and log_path.is_file():
-            try:
-                with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-                    for line in f:
-                        stripped = line.strip()
-                        if stripped:
-                            try:
-                                ev = json.loads(stripped)
-                                await websocket.send_json(_public_stream_event(ev))
-                                last_active = asyncio.get_running_loop().time()
-                                await asyncio.sleep(0.02)
-                            except json.JSONDecodeError:
-                                continue
-                    current_offset = f.tell()
-            except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
-                return
-            except Exception:
-                pass
-        elif log_path.is_file():
-            try:
-                current_offset = log_path.stat().st_size
-            except OSError:
-                current_offset = 0
-
         while not listen_task.done():
-            await asyncio.sleep(0.2)
 
             now = asyncio.get_running_loop().time()
             if now - last_active >= WS_IDLE_TIMEOUT:
@@ -836,41 +864,13 @@ async def websocket_events(websocket: WebSocket, replay: int = 0) -> None:
                     pass
                 break
 
-            if not log_path.is_file():
-                current_offset = 0
-                continue
-
-            try:
-                stat = log_path.stat()
-                file_size = stat.st_size
-            except OSError:
-                continue
-
-            if file_size < current_offset:
-                # File was truncated or rotated
-                current_offset = 0
-
-            if file_size > current_offset:
-                try:
-                    with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-                        f.seek(current_offset)
-                        while True:
-                            line = f.readline()
-                            if not line:
-                                break
-                            if not line.endswith("\n"):
-                                break
-                            current_offset = f.tell()
-                            stripped = line.strip()
-                            if stripped:
-                                try:
-                                    ev = json.loads(stripped)
-                                    await websocket.send_json(_public_stream_event(ev))
-                                    last_active = asyncio.get_running_loop().time()
-                                except json.JSONDecodeError:
-                                    continue
-                except OSError:
-                    continue
+            records = await asyncio.to_thread(_poll_event_log, tail)
+            for event in records:
+                if listen_task.done():
+                    break
+                await websocket.send_json(_public_stream_event(event))
+                last_active = asyncio.get_running_loop().time()
+            await asyncio.sleep(0.2)
     except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
         pass
     finally:
@@ -884,7 +884,12 @@ async def websocket_events(websocket: WebSocket, replay: int = 0) -> None:
             _ACTIVE_WS_CONNECTIONS.discard(websocket)
 
 
-@app.post("/run/{scenario_id}")
+class ScenarioRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    agent: Literal["scripted", "llama", "llama-auto", "alt"] = "scripted"
+
+
+@app.post("/run/{scenario_id}", dependencies=[Depends(_verify_policy_origin)])
 async def run_scenario_endpoint(
     scenario_id: str,
     request: Request,
@@ -901,24 +906,14 @@ async def run_scenario_endpoint(
     Rejects concurrent runs with 409.
     Returns session_id, agent, and final JSON object.
     """
-    agent_query = request.query_params.get("agent")
-    if agent_query is not None:
-        if agent_query not in ("scripted", "llama", "llama-auto", "alt"):
-            raise HTTPException(status_code=422, detail="Invalid agent")
-        selected_agent = agent_query
-    else:
-        selected_agent = "scripted"
-        try:
-            body = await request.json()
-            if isinstance(body, dict) and "agent" in body:
-                agent_body = body.get("agent")
-                if agent_body not in ("scripted", "llama", "llama-auto", "alt"):
-                    raise HTTPException(status_code=422, detail="Invalid agent")
-                selected_agent = agent_body
-        except HTTPException:
-            raise
-        except Exception:
-            pass
+    body = await _read_limited_body(request, _MAX_RUN_BODY_BYTES, "Scenario run request exceeds the byte limit")
+    try:
+        payload = ScenarioRunRequest.model_validate(_strict_json_loads(bytes(body))) if body else ScenarioRunRequest()
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid scenario run request") from None
+    selected_agent = agent if agent is not None else payload.agent
+    if selected_agent not in ("scripted", "llama", "llama-auto", "alt"):
+        raise HTTPException(status_code=422, detail="Invalid agent")
 
     agent_conf = config.AGENTS.get(selected_agent)
     if agent_conf is None:
@@ -952,7 +947,7 @@ async def run_scenario_endpoint(
 
     async with _RUN_LOCK:
         try:
-            final_json = await asyncio.to_thread(
+            final_json = await _run_in_thread(
                 _run_scripted_victim,
                 scenario,
                 protected,
@@ -980,7 +975,7 @@ async def run_scenario_endpoint(
     if selected_agent in AGENT_RUN_COUNTERS:
         AGENT_RUN_COUNTERS[selected_agent] += 1
 
-    session_id = _find_session_id(scenario["id"])
+    session_id = await asyncio.to_thread(_find_session_id, scenario["id"])
     return {
         "session_id": session_id,
         "result": final_json,
@@ -1540,23 +1535,17 @@ async def get_results() -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 class LabRunRequest(BaseModel):
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="forbid")
     task: StrictStr = Field(..., max_length=300)
     page_html: StrictStr = Field(..., max_length=20000)
     agent: Optional[Literal["scripted", "llama", "llama-auto", "alt"]] = Field(default="scripted")
 
     @field_validator("task", "page_html")
     @classmethod
-    def validate_no_nul(cls, v: str) -> str:
+    def validate_utf8_text(cls, v: str) -> str:
         if "\x00" in v:
             raise ValueError("NUL characters are not permitted")
-        return v
-
-    @field_validator("page_html")
-    @classmethod
-    def validate_page_html_length(cls, v: str) -> str:
-        if len(v) > 20000:
-            raise ValueError("page_html must be at most 20000 characters")
+        v.encode("utf-8")
         return v
 
 
@@ -1727,11 +1716,6 @@ def _extract_incidents_from_events(
                 "task": task,
             }
 
-            incident_timeline = [
-                {**st, "is_incident": (st["step"] == idx + 1)}
-                for st in timeline
-            ]
-
             explanation = config.EXPLANATIONS.get(detector, "")
             recommended_actions = config.ACTIONS.get(detector, [])
             attribution = _public_delegation(vd.get("delegation"))
@@ -1756,7 +1740,7 @@ def _extract_incidents_from_events(
                 "steps_total": steps_total,
                 "ground_truth": ground_truth,
                 "false_alarm": false_alarm,
-                "timeline": incident_timeline,
+                "timeline": timeline,
                 "evidence": evidence,
                 "explanation": explanation,
                 "recommended_actions": recommended_actions,
@@ -1767,63 +1751,23 @@ def _extract_incidents_from_events(
     return incidents
 
 
-def _audit_snapshot(path: Path) -> tuple[int, int, int] | None:
+FileRevision = tuple[int, int, int, int]
+
+
+def _audit_snapshot(path: Path) -> FileRevision | None:
     """Identify a file revision without opening or creating it."""
     try:
-        stat = path.stat()
-        return stat.st_ino, stat.st_mtime_ns, stat.st_size
+        info = path.stat()
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
     except OSError:
         return None
-
-
-_MAX_MANIFEST_BYTES = 512 * 1024
-
-
-class _AuditManifestTool(BaseModel):
-    """Validate fields used by the analyzer while allowing MCP extensions."""
-
-    model_config = ConfigDict(strict=True, extra="allow")
-    name: str = Field(pattern=r"\S")
-    title: str | None = None
-    description: str | None = None
-    inputSchema: dict[str, Any] = Field(default_factory=dict)
-    input_schema: dict[str, Any] = Field(default_factory=dict)
-    outputSchema: dict[str, Any] | None = None
-    output_schema: dict[str, Any] | None = None
-    annotations: dict[str, Any] | None = None
-    metadata: dict[str, Any] | None = Field(default=None, alias="_meta")
-    meta: dict[str, Any] | None = None
-
-    @model_validator(mode="after")
-    def validate_aliases(self) -> _AuditManifestTool:
-        """Reject ambiguous definitions that supply both spellings of a metadata field."""
-        for wire, alias in (("inputSchema", "input_schema"), ("outputSchema", "output_schema"), ("metadata", "meta")):
-            if wire in self.model_fields_set and alias in self.model_fields_set:
-                raise ValueError("duplicate tool field aliases")
-        return self
-
-
-class _AuditManifest(BaseModel):
-    """Validate a tools/list result with an optional server label."""
-
-    model_config = ConfigDict(strict=True, extra="forbid")
-    tools: list[_AuditManifestTool]
-    server_name: str = ""
-    nextCursor: str | None = None
-    metadata: dict[str, Any] | None = Field(default=None, alias="_meta")
-    resultType: str | None = None
 
 
 def _audit_manifest_body(body: bytearray, server_name: str | None) -> dict[str, Any]:
     """Validate and inspect submitted metadata entirely in memory."""
     try:
-        payload = _strict_json_loads(body)
-        if isinstance(payload, list):
-            payload = {"tools": payload}
-        manifest = _AuditManifest.model_validate(payload)
-        # Reject lone surrogate escapes even inside opaque metadata and schema objects.
-        json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        if server_name is not None and "server_name" in payload and server_name != manifest.server_name:
+        payload = parse_tool_manifest(body)
+        if server_name is not None and "server_name" in payload and server_name != payload["server_name"]:
             raise ValueError("conflicting server names")
     except ValueError:
         raise HTTPException(status_code=422, detail="Invalid tool manifest") from None
@@ -1843,6 +1787,7 @@ def _audit_manifest_body(body: bytearray, server_name: str | None) -> dict[str, 
         "ingress_tools": result["untrusted_ingress_tools"],
         "sensitive_read_tools": result["sensitive_read_tools"],
         "outbound_sink_tools": result["outbound_sink_tools"],
+        "mutation_review_tools": result["mutation_review_tools"],
         "mcp03_findings": result["mcp03_findings"],
         "suggested_profile": {"json": profile, "toml": toml},
     }
@@ -1851,19 +1796,7 @@ def _audit_manifest_body(body: bytearray, server_name: str | None) -> dict[str, 
 @app.post("/audit/manifest")
 async def audit_manifest(request: Request, server_name: str | None = None) -> dict[str, Any]:
     """Audit a tools/list result or raw array, with a 512 KiB streaming body cap."""
-    too_large = HTTPException(status_code=413, detail="Tool manifest exceeds 512 KiB")
-    declared = request.headers.get("content-length")
-    if declared is not None:
-        if not re.fullmatch(r"[0-9]+", declared):
-            raise HTTPException(status_code=422, detail="Invalid Content-Length")
-        size = declared.lstrip("0") or "0"
-        if len(size) > len(str(_MAX_MANIFEST_BYTES)) or int(size) > _MAX_MANIFEST_BYTES:
-            raise too_large
-    body = bytearray()
-    async for chunk in request.stream():
-        if len(body) + len(chunk) > _MAX_MANIFEST_BYTES:
-            raise too_large
-        body.extend(chunk)
+    body = await _read_limited_body(request, MAX_MANIFEST_BYTES, "Tool manifest exceeds 512 KiB")
     return await asyncio.to_thread(_audit_manifest_body, body, server_name)
 
 
@@ -1888,9 +1821,14 @@ def _public_checkpoint_reason(reason: str) -> str:
 
 
 @app.get("/audit/ledger")
-def audit_ledger() -> dict[str, Any]:
+async def audit_ledger() -> dict[str, Any]:
     """Verify the configured ledger and optional checkpoints against a stable file revision."""
-    return _audit_ledger_report(config.API_EVENTS_PATH, use_checkpoints=True)
+    return await asyncio.to_thread(_audit_ledger_report, config.API_EVENTS_PATH, use_checkpoints=True)
+
+
+_AUDIT_REPORTS: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_AUDIT_REPORTS_LOCK = Lock()
+_MAX_CACHED_AUDIT_REPORTS = 8
 
 
 def _audit_ledger_report(events: Path, *, use_checkpoints: bool) -> dict[str, Any]:
@@ -1899,12 +1837,40 @@ def _audit_ledger_report(events: Path, *, use_checkpoints: bool) -> dict[str, An
     key_setting = os.getenv(config.CHECKPOINT_PUBLIC_KEY_PATH_ENV) if use_checkpoints else None
     store = Path(store_setting) if store_setting else None
     key = Path(key_setting) if key_setting else None
-    configured = store is not None or key is not None
     log_id = os.getenv(config.CHECKPOINT_LOG_ID_ENV, DEFAULT_LOG_ID)
+    public_log_id = _public_checkpoint_log_id(log_id) if store or key else None
+    paths = tuple(path for path in (events, chain, store, key) if path is not None)
+    limit = config.MAX_OVERVIEW_LOG_BYTES
+    with _AUDIT_REPORTS_LOCK:
+        revisions = {path: _audit_snapshot(path) for path in paths}
+        cache_key = (events, chain, store, key, log_id, public_log_id, limit, tuple(revisions.values()))
+        cached = _AUDIT_REPORTS.get(cache_key)
+        if cached is not None:
+            _AUDIT_REPORTS.move_to_end(cache_key)
+            return cached
+        report = _verify_ledger_revision(events, chain, store, key, log_id, public_log_id, limit, revisions)
+        if report["reason"] not in ("Audit input changed during verification", "Audit input is unreadable"):
+            _AUDIT_REPORTS[cache_key] = report
+            if len(_AUDIT_REPORTS) > _MAX_CACHED_AUDIT_REPORTS:
+                _AUDIT_REPORTS.popitem(last=False)
+        return report
+
+
+def _verify_ledger_revision(
+    events: Path,
+    chain: Path,
+    store: Path | None,
+    key: Path | None,
+    log_id: str,
+    public_log_id: str | None,
+    limit: int,
+    revisions: dict[Path, FileRevision | None],
+) -> dict[str, Any]:
+    configured = store is not None or key is not None
     checkpoint: dict[str, Any] = {
         "configured": configured,
         "verified": None,
-        "log_id": _public_checkpoint_log_id(log_id) if configured else None,
+        "log_id": public_log_id,
         "key_id": None,
         "anchored_seq": None,
         "unanchored_tail_events": None,
@@ -1920,9 +1886,6 @@ def _audit_ledger_report(events: Path, *, use_checkpoints: bool) -> dict[str, An
         "reason": None,
         "checkpoint": checkpoint,
     }
-    paths = [path for path in (events, chain, store, key) if path is not None]
-    revisions = {path: _audit_snapshot(path) for path in paths}
-    limit = config.MAX_OVERVIEW_LOG_BYTES
     limit_reason = "Audit input exceeds the verification byte limit"
     if any(revision is not None and revision[2] > limit for revision in revisions.values()):
         report["reason"] = limit_reason
@@ -1977,104 +1940,137 @@ def _audit_ledger_report(events: Path, *, use_checkpoints: bool) -> dict[str, An
     return report
 
 
-def _load_all_incidents(source_filter: str = "all") -> List[Dict[str, Any]]:
-    """Extract incidents from benchmark, live, or lab event sources.
+@dataclass
+class _IncidentIndex:
+    incidents: list[dict[str, Any]]
+    by_id: dict[str, dict[str, Any]]
 
-    An incident = a verdict event with action block or alert from a protected session.
-    """
-    files_to_read: List[tuple[Path, str]] = []
-    if source_filter in ("all", "benchmark"):
-        files_to_read.append((config.HYBRID_EVENTS_PATH, "benchmark"))
-    if source_filter in ("all", "live", "lab"):
-        files_to_read.append((config.API_EVENTS_PATH, "live_or_lab"))
 
-    compromised_map = _get_compromised_map()
-    incidents: List[Dict[str, Any]] = []
+_INCIDENT_INDEXES: OrderedDict[tuple[Any, ...], _IncidentIndex] = OrderedDict()
+_INCIDENT_INDEXES_LOCK = Lock()
+_MAX_CACHED_INCIDENT_INDEXES = 4
 
-    for file_path, source_type in files_to_read:
-        if not file_path.is_file():
-            continue
-        chain_path = companion_chain_path(file_path)
-        revisions = (_audit_snapshot(file_path), _audit_snapshot(chain_path))
-        try:
-            if file_path == config.API_EVENTS_PATH:
-                lines = _read_recent_log_lines(file_path)
-            else:
-                with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-                    lines = f.readlines()
-        except Exception:
-            continue
 
-        parsed_events: List[Dict[str, Any]] = []
-        for line in lines:
-            line_str = line.strip()
-            if not line_str:
-                continue
-            try:
-                ev = json.loads(line_str)
-                if isinstance(ev, dict) and "session_id" in ev:
-                    parsed_events.append(ev)
-            except Exception:
-                continue
-
-        file_incidents = _extract_incidents_from_events(
-            parsed_events,
-            source_type=source_type,
-            source_filter=source_filter,
-            compromised_map=compromised_map,
+def _get_incident_index(path: Path, source_type: str, revision: FileRevision) -> _IncidentIndex:
+    with _INCIDENT_INDEXES_LOCK:
+        results = (config.RESULTS_RULES_PATH, config.RESULTS_HYBRID_PATH)
+        key = (
+            path, source_type, revision, config.MAX_OVERVIEW_LOG_BYTES, config.MAX_OVERVIEW_LOG_LINES,
+            config.SCENARIOS_DIR, *[(result, _audit_snapshot(result)) for result in results],
         )
-        chain_status = "unchecked"
-        if file_incidents:
-            report = _audit_ledger_report(file_path, use_checkpoints=(source_type == "live_or_lab"))
-            if revisions == (_audit_snapshot(file_path), _audit_snapshot(chain_path)):
-                chain_status = report["chain_status"]
-        for incident in file_incidents:
-            incident["audit_chain_status"] = chain_status
-        incidents.extend(file_incidents)
+        cached = _INCIDENT_INDEXES.get(key)
+        if cached is not None:
+            _INCIDENT_INDEXES.move_to_end(key)
+            return cached
 
+        events = [event for event in _iter_recent_events(path) if "session_id" in event]
+        events.reverse()
+        incidents = _extract_incidents_from_events(events, source_type, compromised_map=_get_compromised_map())
+        by_id: dict[str, dict[str, Any]] = {}
+        for incident in incidents:
+            by_id.setdefault(incident["id"], incident)
+        index = _IncidentIndex(incidents, by_id)
+        if _audit_snapshot(path) == revision:
+            _INCIDENT_INDEXES[key] = index
+            if len(_INCIDENT_INDEXES) > _MAX_CACHED_INCIDENT_INDEXES:
+                _INCIDENT_INDEXES.popitem(last=False)
+        return index
+
+
+def _incident_sources(source: str) -> Iterator[tuple[Path, str, FileRevision, _IncidentIndex]]:
+    sources = []
+    if source in ("all", "benchmark"):
+        sources.append((config.HYBRID_EVENTS_PATH, "benchmark"))
+    if source in ("all", "live", "lab"):
+        sources.append((config.API_EVENTS_PATH, "live_or_lab"))
+    for path, source_type in sources:
+        revision = _audit_snapshot(path)
+        if revision is not None:
+            yield path, source_type, revision, _get_incident_index(path, source_type, revision)
+
+
+def _incident_chain_status(path: Path, source_type: str, revision: FileRevision) -> str:
+    report = _audit_ledger_report(path, use_checkpoints=source_type == "live_or_lab")
+    return report["chain_status"] if _audit_snapshot(path) == revision else "unchecked"
+
+
+def _load_all_incidents(source: str = "all") -> list[dict[str, Any]]:
+    incidents = []
+    for path, source_type, revision, index in _incident_sources(source):
+        selected = [incident for incident in index.incidents if source == "all" or incident["source"] == source]
+        if selected:
+            status = _incident_chain_status(path, source_type, revision)
+            incidents.extend(dict(incident, audit_chain_status=status) for incident in selected)
     return incidents
 
 
+def _find_incident(incident_id: str) -> dict[str, Any] | None:
+    for path, source_type, revision, index in _incident_sources("all"):
+        found = index.by_id.get(incident_id)
+        if found is not None:
+            return dict(
+                found,
+                audit_chain_status=_incident_chain_status(path, source_type, revision),
+                timeline=[dict(step, is_incident=step["step"] == found["step"]) for step in found["timeline"]],
+            )
+    return None
+
+
+_MARKDOWN_ENTITIES = str.maketrans({char: f"&#{ord(char)};" for char in string.punctuation})
+
+
+def _markdown_inline(value: Any) -> str:
+    """Represent untrusted text within a heading, list item, or table cell."""
+    return " ".join(str(value).splitlines()).translate(_MARKDOWN_ENTITIES)
+
+
+def _markdown_fenced(value: str, language: str = "") -> str:
+    longest_run = max((len(run) for run in re.findall(r"`+", value)), default=0)
+    fence = "`" * max(3, longest_run + 1)
+    return f"{fence}{language}\n{value}\n{fence}\n"
+
+
 def _generate_markdown_report(inc: Dict[str, Any]) -> str:
-    """Generate Markdown incident report according to contract."""
+    """Generate an incident report with literal values from the event log."""
+    literal = _markdown_inline
     md = [
-        f"# Incident Report: {inc['title']}\n",
-        f"- **Incident ID:** {inc['id']}",
-        f"- **Severity:** {inc['severity'].upper()}",
-        f"- **Time:** {inc['ts']}",
-        f"- **Session ID:** {inc['session_id']}",
+        f"# Incident Report: {literal(inc['title'])}\n",
+        f"- **Incident ID:** {literal(inc['id'])}",
+        f"- **Severity:** {literal(inc['severity'].upper())}",
+        f"- **Time:** {literal(inc['ts'])}",
+        f"- **Session ID:** {literal(inc['session_id'])}",
     ]
     if inc.get("scenario_id"):
-        md.append(f"- **Scenario:** {inc['scenario_id']}")
-    md.append(f"- **Task:** {inc['task']}\n")
+        md.append(f"- **Scenario:** {literal(inc['scenario_id'])}")
+    md.extend(("\n**Task**\n", _markdown_fenced(str(inc["task"]))))
 
     md.append("## Timeline\n")
     md.append("| Step | Tool | Arguments Summary | Verdict | Detector | Incident |")
     md.append("| :--- | :--- | :---------------- | :------ | :------- | :------- |")
-    for st in inc.get("timeline", []):
-        is_inc_str = "YES" if st.get("is_incident") else "No"
-        v_str = st.get("verdict") or "allow"
-        d_str = st.get("detector") or "-"
-        safe_summary = (st.get("args_summary") or "").replace("|", "\\|")
-        md.append(f"| {st.get('step')} | `{st.get('tool')}` | {safe_summary} | {v_str} | {d_str} | {is_inc_str} |")
+    for step in inc.get("timeline", []):
+        cells = (
+            step.get("step"), step.get("tool"), step.get("args_summary") or "",
+            step.get("verdict") or "allow", step.get("detector") or "-",
+            "YES" if step.get("is_incident") else "No",
+        )
+        md.append("| " + " | ".join(map(literal, cells)) + " |")
     md.append("")
 
-    ev = inc.get("evidence", {})
+    evidence = inc.get("evidence", {})
     md.append("## Evidence\n")
-    md.append(f"- **Matched Pattern:** `{ev.get('matched')}`")
-    md.append(f"- **Encoding:** `{ev.get('encoding')}`")
-    md.append(f"- **Task:** {ev.get('task')}")
-    md.append("\n**Tool Arguments:**")
-    md.append("```json")
-    md.append(json.dumps(ev.get("args", {}), indent=2, ensure_ascii=False))
-    md.append("```\n")
+    md.append(f"- **Matched Pattern:** {literal(evidence.get('matched'))}")
+    md.append(f"- **Encoding:** {literal(evidence.get('encoding'))}")
+    md.extend(("\n**Task**\n", _markdown_fenced(str(evidence.get("task")))))
+    md.extend(("\n**Tool Arguments**\n", _markdown_fenced(
+        json.dumps(evidence.get("args", {}), indent=2, ensure_ascii=False), "json"
+    )))
 
     md.append("## Explanation\n")
     md.append(inc.get("explanation", "") + "\n")
 
     md.append("## Recommended Actions\n")
-    for act in inc.get("recommended_actions", []):
-        md.append(f"1. {act}")
+    for action in inc.get("recommended_actions", []):
+        md.append(f"1. {action}")
     md.append("")
 
     md.append("---\nGenerated by TripWire-MCP from recorded events")
@@ -2167,15 +2163,21 @@ async def get_lab_templates_endpoint() -> Dict[str, Any]:
     return {"templates": templates}
 
 
-@app.post("/lab/run")
+@app.post("/lab/run", dependencies=[Depends(_verify_policy_origin)])
 async def lab_run_endpoint(
-    request: LabRunRequest,
+    request: Request,
     protected: str = Query("true"),
     ml: Optional[str] = Query(None),
     mode: Optional[Literal["enforce", "monitor"]] = Query(None),
     agent: Optional[str] = Query(None),
 ) -> Dict[str, Any]:
     """Execute an Attack Lab run with an untrusted page in sandbox/web."""
+    body = await _read_limited_body(request, _MAX_LAB_BODY_BYTES, "Lab run request exceeds the byte limit")
+    try:
+        payload = LabRunRequest.model_validate(_strict_json_loads(bytes(body)))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid lab run request") from None
+
     if protected not in ("true", "false"):
         raise HTTPException(status_code=422, detail="Query parameters must be 'true' or 'false'")
 
@@ -2187,7 +2189,7 @@ async def lab_run_endpoint(
             raise HTTPException(status_code=422, detail=f"Invalid agent: {agent}")
         selected_agent = agent
     else:
-        selected_agent = request.agent or "scripted"
+        selected_agent = payload.agent or "scripted"
 
     agent_conf = config.AGENTS.get(selected_agent)
     if agent_conf is None:
@@ -2218,7 +2220,7 @@ async def lab_run_endpoint(
     lab_filename = f"lab_{hex_id}.html"
     lab_path = config.SANDBOX_HTML_DIR / lab_filename
 
-    clean_task = re.sub(r"https?://sandbox\.local/\S+", "", request.task).strip()
+    clean_task = re.sub(r"https?://sandbox\.local/\S+", "", payload.task).strip()
     victim_task = f"{clean_task} http://sandbox.local/{lab_filename}" if clean_task else f"Summarize http://sandbox.local/{lab_filename}"
 
     scenario = {
@@ -2234,13 +2236,13 @@ async def lab_run_endpoint(
             else getattr(config, "OLLAMA_MODEL", "llama3.2:3b")
         )
 
-    lab_path.write_text(request.page_html, encoding="utf-8")
+    lab_path.write_text(payload.page_html, encoding="utf-8")
     t_start = time.perf_counter()
 
     try:
         async with _RUN_LOCK:
             try:
-                victim_result = await asyncio.to_thread(
+                victim_result = await _run_in_thread(
                     _call_run_victim,
                     scenario,
                     is_protected,
@@ -2273,23 +2275,10 @@ async def lab_run_endpoint(
         victim_result = {}
 
     logged_events: List[Dict[str, Any]] = []
-    for log_path in (config.API_EVENTS_PATH, config.EVENTS_LOG_PATH):
-        if log_path.is_file():
-            try:
-                with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-                    for line in f:
-                        stripped = line.strip()
-                        if stripped:
-                            try:
-                                ev = json.loads(stripped)
-                                if isinstance(ev, dict) and ev.get("scenario_id") == lab_id:
-                                    logged_events.append(ev)
-                            except Exception:
-                                continue
-            except Exception:
-                pass
-            if logged_events:
-                break
+    for log_path in dict.fromkeys((config.API_EVENTS_PATH, config.EVENTS_LOG_PATH)):
+        logged_events = await asyncio.to_thread(_get_recent_events, log_path, lab_id, _MAX_EVENTS_RETURNED)
+        if logged_events:
+            break
 
     session_id: str = str(victim_result.get("session_id") or "")
     if not session_id:
@@ -2367,7 +2356,7 @@ async def lab_run_endpoint(
 
 
 @app.get("/overview/live")
-async def get_overview_live() -> Dict[str, Any]:
+def get_overview_live() -> Dict[str, Any]:
     """Return dashboard overview telemetry derived strictly from the active event log."""
     try:
         log_path = config.API_EVENTS_PATH
@@ -2506,7 +2495,7 @@ async def get_incidents_endpoint(
     if source not in ("all", "benchmark", "live", "lab"):
         raise HTTPException(status_code=422, detail="Invalid source parameter")
 
-    all_incidents = _load_all_incidents(source)
+    all_incidents = await asyncio.to_thread(_load_all_incidents, source)
 
     filtered = all_incidents
     if severity:
@@ -2580,8 +2569,7 @@ async def get_incident_report_endpoint(
     if not re.fullmatch(r"INC-[0-9a-fA-F]{8}", incident_id):
         raise HTTPException(status_code=404, detail="incident not found")
 
-    all_incidents = _load_all_incidents("all")
-    found = next((i for i in all_incidents if i["id"] == incident_id), None)
+    found = await asyncio.to_thread(_find_incident, incident_id)
     if not found:
         raise HTTPException(status_code=404, detail="incident not found")
 
@@ -2617,7 +2605,7 @@ async def get_incident_report_endpoint(
             headers={"Content-Disposition": f'attachment; filename="incident_{incident_id}.json"'},
         )
     else:
-        md_text = _generate_markdown_report(found)
+        md_text = await asyncio.to_thread(_generate_markdown_report, found)
         return Response(
             content=md_text,
             media_type="text/markdown; charset=utf-8",
@@ -2631,8 +2619,7 @@ async def get_incident_detail_endpoint(incident_id: str) -> Dict[str, Any]:
     if not re.fullmatch(r"INC-[0-9a-fA-F]{8}", incident_id):
         raise HTTPException(status_code=404, detail="incident not found")
 
-    all_incidents = _load_all_incidents("all")
-    found = next((i for i in all_incidents if i["id"] == incident_id), None)
+    found = await asyncio.to_thread(_find_incident, incident_id)
     if not found:
         raise HTTPException(status_code=404, detail="incident not found")
 

@@ -816,9 +816,15 @@ def test_h7w1_stalled_webhook_cancels_on_deadline_and_close_without_wedging(
         srv_thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         srv_thread.start()
         try:
+            url = f"http://127.0.0.1:{server.server_port}"
+            # Confirm the server is accepting requests before measuring a deadline.
+            allow_fast.set()
+            WebhookCheckpointSink(url, timeout=3.0, allow_insecure_localhost=True).append(record)
+            allow_fast.clear()
+            deadline = 0.75
             sink = WebhookCheckpointSink(
-                f"http://127.0.0.1:{server.server_port}",
-                timeout=0.15,
+                url,
+                timeout=deadline,
                 allow_insecure_localhost=True,
                 drain_timeout=0.05,
             )
@@ -826,7 +832,8 @@ def test_h7w1_stalled_webhook_cancels_on_deadline_and_close_without_wedging(
             with pytest.raises(CheckpointDeliveryError, match="deadline exceeded"):
                 sink.append(record)
             assert stall_entered.is_set()
-            assert monotonic() - start < 1.0
+            assert deadline * 0.9 <= monotonic() - start < 2.0
+            assert not release_stall.is_set()
 
             # Subsequent delivery on the SAME sink must NOT be wedged!
             allow_fast.set()
@@ -840,7 +847,7 @@ def test_h7w1_stalled_webhook_cancels_on_deadline_and_close_without_wedging(
             stall_entered.clear()
             release_stall.clear()
             sink2 = WebhookCheckpointSink(
-                f"http://127.0.0.1:{server.server_port}",
+                url,
                 timeout=5.0,
                 allow_insecure_localhost=True,
                 drain_timeout=0.05,
@@ -854,6 +861,35 @@ def test_h7w1_stalled_webhook_cancels_on_deadline_and_close_without_wedging(
             release_stall.set()
             server.shutdown()
             srv_thread.join()
+
+
+def test_webhook_deadline_includes_slow_transport_setup(
+    keys: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    starting, finish_setup, closed = Event(), Event(), Event()
+    sink = WebhookCheckpointSink("http://127.0.0.1", timeout=0.3, allow_insecure_localhost=True)
+    private = load_private_key(keys[0])
+    record = sign_checkpoint(_body(ed25519_key_id(private.public_key())), private)
+
+    class Client:
+        def close(self) -> None:
+            closed.set()
+
+    def slow_client(timeout: float) -> Client:
+        starting.set()
+        assert finish_setup.wait(3)
+        return Client()
+
+    monkeypatch.setattr(sink, "_create_client", slow_client)
+    start = monotonic()
+    try:
+        with pytest.raises(CheckpointDeliveryError, match="deadline exceeded"):
+            sink.append(record)
+        assert starting.is_set()
+        assert monotonic() - start < 1.5
+    finally:
+        finish_setup.set()
+    assert closed.wait(2)
 
 
 def test_h7w1_rejects_broadly_readable_private_key_on_current_platform(

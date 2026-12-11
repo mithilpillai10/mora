@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+import errno
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ from tripwire.downstream_env import (
     checkpoint_credentials, passthrough_credentials, redact_credentials, redact_diagnostics,
 )
 from tripwire.engine import policy_from_config
-from tripwire.policy import Policy, PolicyError, SkillsPolicy, load_policy, load_skills_policy
+from tripwire.policy import Policy, PolicyError, SkillsPolicy, load_policy, load_skills_policy, read_bounded_regular_file
 
 
 class GatewayArgumentParser(argparse.ArgumentParser):
@@ -369,20 +370,40 @@ def _split_csv_flags(values: Sequence[str] | None) -> list[str] | None:
 
 
 def _read_chain_input(raw_or_path: str) -> str:
+    from tripwire.audit_chain import _strict_json_loads
+    from tripwire.delegation import MAX_CHAIN_BYTES, DelegationError
+
     candidate = raw_or_path.strip()
-    if candidate and len(candidate) <= 4096:
+    # A base64url envelope plus the JSON wrapper emitted by the CLI fits this cap.
+    limit = MAX_CHAIN_BYTES * 2
+    if len(candidate) > limit:
+        raise DelegationError("delegation chain input exceeds the byte limit")
+    raw = candidate.encode("utf-8", errors="surrogatepass")
+    if candidate and not candidate.startswith("{") and len(candidate) <= 4096:
         try:
-            path = Path(candidate)
-            if path.is_file():
-                text = path.read_text(encoding="utf-8").strip()
-                if text.startswith("{"):
-                    parsed = json.loads(text)
-                    if isinstance(parsed, dict) and isinstance(parsed.get("chain"), str):
-                        return parsed["chain"]
-                return text
-        except OSError:
+            raw = read_bounded_regular_file(Path(candidate), limit)
+        except (FileNotFoundError, NotADirectoryError):
             pass
-    return candidate
+        except OSError as exc:
+            # Windows can report an invalid filename when a base64url
+            # envelope exceeds the maximum length of a path component.
+            name_too_long = exc.errno == errno.ENAMETOOLONG or (
+                len(candidate) > 255 and getattr(exc, "winerror", None) in (123, 206)
+            )
+            if not name_too_long or not re.fullmatch(r"[A-Za-z0-9_-]+", candidate):
+                raise DelegationError("cannot read delegation chain file") from exc
+    if len(raw) > limit:
+        raise DelegationError("delegation chain input exceeds the byte limit")
+    try:
+        text = raw.decode("utf-8").strip()
+        if text.startswith("{"):
+            parsed = _strict_json_loads(text.encode("utf-8"))
+            if isinstance(parsed, dict) and isinstance(parsed.get("chain"), str):
+                return parsed["chain"]
+            raise ValueError("chain wrapper must contain a string")
+        return text
+    except ValueError as exc:
+        raise DelegationError("invalid delegation chain input") from exc
 
 
 def _run_delegation_command(command: str, argv: list[str]) -> int:
@@ -717,40 +738,46 @@ def build_proxy_http_parser() -> GatewayArgumentParser:
     return parser
 
 
-def _resolve_http_audit_writer(
-    args: argparse.Namespace, events_path: Path, *, audit_chain: bool
-) -> Any:
-    """Build an AuditChainWriter for HTTP proxy using CLI flags or checkpoint env vars."""
-    from tripwire.audit_chain import AuditChainWriter
-
-    store_path = str(args.checkpoint_store) if args.checkpoint_store else os.getenv(config.CHECKPOINT_STORE_PATH_ENV)
-    webhook_url = args.checkpoint_webhook or os.getenv(config.CHECKPOINT_WEBHOOK_URL_ENV)
-    if not store_path:
-        if webhook_url:
-            raise ValueError("checkpoint webhook requires a checkpoint store path")
-        return AuditChainWriter(events_path) if audit_chain else None
-
+def _validate_http_checkpoint_config(args: argparse.Namespace, events_path: Path) -> tuple[Any, int, Any] | None:
+    """Resolve and validate checkpoint settings without writing files or starting delivery."""
+    from tripwire.audit_chain import companion_chain_path
     from tripwire.checkpoints import (
         DEFAULT_LOG_ID,
         CheckpointPublisher,
         FileCheckpointStore,
         WebhookCheckpointSink,
+        _same_file,
         load_private_key,
     )
 
-    if args.checkpoint_interval is not None:
-        interval = args.checkpoint_interval
-        if type(interval) is not int or interval < 1:
-            raise ValueError("checkpoint interval must be a positive integer")
-    else:
-        try:
-            interval = int(os.getenv(config.CHECKPOINT_INTERVAL_EVENTS_ENV, "100"))
-        except ValueError:
-            raise ValueError("checkpoint interval must be a positive integer") from None
-
+    store_path = args.checkpoint_store or os.getenv(config.CHECKPOINT_STORE_PATH_ENV)
+    webhook_url = args.checkpoint_webhook or os.getenv(config.CHECKPOINT_WEBHOOK_URL_ENV)
+    interval_env = os.getenv(config.CHECKPOINT_INTERVAL_EVENTS_ENV)
     private_path = args.checkpoint_private_key or (
         Path(p) if (p := os.getenv(config.CHECKPOINT_PRIVATE_KEY_PATH_ENV)) else None
     )
+    if not store_path:
+        if webhook_url:
+            raise ValueError("checkpoint webhook requires a checkpoint store path")
+        if (
+            private_path is not None or os.getenv(config.CHECKPOINT_PRIVATE_KEY_PEM_ENV)
+            or args.checkpoint_interval is not None or interval_env is not None
+        ):
+            raise ValueError("checkpoint signing key and interval options require a checkpoint store path")
+        return None
+
+    try:
+        interval = args.checkpoint_interval if args.checkpoint_interval is not None else int(
+            interval_env if interval_env is not None else "100"
+        )
+    except ValueError:
+        raise ValueError("checkpoint interval must be a positive integer") from None
+    if type(interval) is not int or interval < 1:
+        raise ValueError("checkpoint interval must be a positive integer")
+
+    store = FileCheckpointStore(Path(store_path))
+    if any(_same_file(store.path, path) for path in (events_path, companion_chain_path(events_path))):
+        raise ValueError("checkpoint store must be separate from the local audit files")
     key = load_private_key(private_path)
 
     webhook = None
@@ -770,22 +797,23 @@ def _resolve_http_audit_writer(
         )
 
     log_id = args.checkpoint_log_id or os.getenv(config.CHECKPOINT_LOG_ID_ENV, DEFAULT_LOG_ID)
-    publisher = CheckpointPublisher(
-        FileCheckpointStore(Path(store_path)),
-        key,
-        log_id=log_id,
-        webhook=webhook,
-    )
+    if not log_id.strip():
+        raise ValueError("checkpoint log ID must be a nonempty string")
+    log_id.encode("utf-8")
+    return CheckpointPublisher(store, key, log_id=log_id, webhook=webhook), interval, webhook
 
-    def close_webhook() -> None:
-        if webhook is not None:
-            webhook.close()
 
+def _resolve_http_audit_writer(events_path: Path, *, audit_chain: bool, checkpoints: tuple[Any, int, Any] | None) -> Any:
+    from tripwire.audit_chain import AuditChainWriter
+
+    if checkpoints is None:
+        return AuditChainWriter(events_path) if audit_chain else None
+    publisher, interval, webhook = checkpoints
     return AuditChainWriter(
         events_path,
         checkpoint_callback=publisher.publish,
         checkpoint_interval_events=interval,
-        checkpoint_close=close_webhook if webhook is not None else None,
+        checkpoint_close=webhook.close if webhook is not None else None,
     )
 
 
@@ -876,16 +904,18 @@ def _run_proxy_http(argv: list[str]) -> int:
         return exc.code if isinstance(exc.code, int) else 2
 
     debug_enabled = bool(args.debug or os.environ.get("TRIPWIRE_DEBUG") == "1")
-    secrets: frozenset[str] = checkpoint_credentials()
+    secrets = checkpoint_credentials(args.checkpoint_webhook_token_env)
     policy: Policy | None = None
 
     try:
-        cfg, secrets = build_http_proxy_config_from_cli(args)
+        cfg, proxy_secrets = build_http_proxy_config_from_cli(args)
+        secrets |= proxy_secrets
         policy = cfg.policy
+        assert cfg.events_path is not None
+        checkpoints = _validate_http_checkpoint_config(args, cfg.events_path)
         if not args.check:
-            assert cfg.events_path is not None
             cfg.audit_writer = _resolve_http_audit_writer(
-                args, cfg.events_path, audit_chain=cfg.audit_chain
+                cfg.events_path, audit_chain=cfg.audit_chain, checkpoints=checkpoints
             )
     except (PolicyError, ValueError) as exc:
         msg = redact_diagnostics(mask_secrets(f"Configuration error: {exc}\n", policy), secrets)
@@ -974,10 +1004,10 @@ def _run_audit_skills(argv: Sequence[str]) -> int:
     skills = []
     errors = []
     try:
-        policy = load_skills_policy(args.policy) if args.policy else SkillsPolicy()
+        policy_path = args.policy or os.getenv("TRIPWIRE_POLICY_PATH")
+        policy = load_skills_policy(policy_path) if policy_path else SkillsPolicy()
         if args.manifest is not None:
-            with args.manifest.open("rb") as stream:
-                payload = _strict_json_loads(stream.read(_MAX_JSONL_RECORD_BYTES + 1))
+            payload = _strict_json_loads(read_bounded_regular_file(args.manifest, _MAX_JSONL_RECORD_BYTES))
             skills = audit_skill_manifest(payload, policy)
         else:
             skills = audit_skill_directory(args.skill_dir, policy)
