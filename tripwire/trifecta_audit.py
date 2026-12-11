@@ -8,8 +8,71 @@ from pathlib import Path
 import re
 import sys
 from typing import Any
+from urllib.parse import unquote
 
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from tripwire.audit_chain import _strict_json_loads
+from tripwire.policy import read_bounded_regular_file
 from tripwire.tool_integrity import inspect_tool_metadata
+
+
+MAX_MANIFEST_BYTES = 512 * 1024
+_MAX_SCHEMA_DEPTH = 24
+_MAX_SCHEMA_NODES = 2048
+
+
+class _ManifestTool(BaseModel):
+    model_config = ConfigDict(strict=True, extra="allow")
+
+    name: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.-]+$")
+    title: str | None = None
+    description: str | None = None
+    inputSchema: dict[str, Any] = Field(default_factory=dict)
+    input_schema: dict[str, Any] = Field(default_factory=dict)
+    outputSchema: dict[str, Any] | None = None
+    output_schema: dict[str, Any] | None = None
+    annotations: dict[str, Any] | None = None
+    metadata: dict[str, Any] | None = Field(default=None, alias="_meta")
+    meta: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def validate_descriptor(self) -> _ManifestTool:
+        for wire, alias in (("inputSchema", "input_schema"), ("outputSchema", "output_schema"), ("metadata", "meta")):
+            if wire in self.model_fields_set and alias in self.model_fields_set:
+                raise ValueError("Duplicate tool field aliases")
+        annotations = self.annotations or {}
+        for name in ("readOnlyHint", "read_only_hint", "destructiveHint", "idempotentHint", "openWorldHint"):
+            if name in annotations and type(annotations[name]) is not bool:
+                raise ValueError("Invalid tool annotation")
+        if "title" in annotations and not isinstance(annotations["title"], str):
+            raise ValueError("Invalid tool annotation title")
+        return self
+
+
+class _Manifest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    tools: list[_ManifestTool]
+    server_name: str = ""
+    nextCursor: str | None = None
+    metadata: dict[str, Any] | None = Field(default=None, alias="_meta")
+    resultType: str | None = None
+
+
+def parse_tool_manifest(body: bytes | bytearray) -> dict[str, Any]:
+    """Apply the same JSON and descriptor constraints to file and HTTP input."""
+    if len(body) > MAX_MANIFEST_BYTES:
+        raise ValueError("Tool manifest exceeds 512 KiB")
+    payload = _strict_json_loads(bytes(body))
+    if isinstance(payload, list):
+        payload = {"tools": payload}
+    manifest = _Manifest.model_validate(payload)
+    if len({tool.name for tool in manifest.tools}) != len(manifest.tools):
+        raise ValueError("Duplicate tool names")
+    # Validate UTF-8 even in schemas and opaque extension metadata.
+    json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return payload
 
 
 _INGRESS_TERMS = (
@@ -63,35 +126,108 @@ _KNOWN_SINKS = {
 _KNOWN_ROLE_TOOLS = _KNOWN_INGRESS | _KNOWN_SENSITIVE | _KNOWN_SINKS
 
 
-def _tool_parts(tool: dict[str, Any]) -> tuple[str, str, dict[str, Any], list[str]]:
-    name = str(tool.get("name", ""))
-    description = tool.get("description")
-    description_text = description if isinstance(description, str) else ""
-    schema = tool.get("inputSchema", tool.get("input_schema", {}))
-    schema = schema if isinstance(schema, dict) else {}
-    properties = schema.get("properties", {})
-    property_names = [str(key) for key in properties] if isinstance(properties, dict) else []
-    return name, description_text, schema, property_names
+def _resolve_schema_ref(root: dict[str, Any], ref: Any) -> Any:
+    if ref == "#":
+        return root
+    if not isinstance(ref, str) or not ref.startswith("#/") or len(ref) > 1024:
+        return None
+    target: Any = root
+    for key in unquote(ref[2:]).split("/"):
+        if re.search(r"~(?![01])", key):
+            return None
+        key = key.replace("~1", "/").replace("~0", "~")
+        if isinstance(target, dict) and key in target:
+            target = target[key]
+        elif isinstance(target, list) and re.fullmatch(r"0|[1-9][0-9]{0,8}", key) and int(key) < len(target):
+            target = target[int(key)]
+        else:
+            return None
+    return target
+
+
+def _schema_capabilities(root: dict[str, Any]) -> tuple[dict[str, list[dict[str, Any]]], bool, bool]:
+    properties: dict[str, list[dict[str, Any]]] = {}
+    active: set[tuple[int, bool]] = set()
+    visited: set[tuple[int, bool]] = set()
+    writes = False
+    unresolved = False
+    remaining = _MAX_SCHEMA_NODES
+
+    def visit(schema: Any, depth: int, is_method: bool = False) -> None:
+        nonlocal writes, unresolved, remaining
+        visit_key = (id(schema), is_method)
+        if remaining <= 0:
+            unresolved = True
+            return
+        remaining -= 1
+        if depth > _MAX_SCHEMA_DEPTH or visit_key in active:
+            unresolved = True
+            return
+        if type(schema) is bool or visit_key in visited:
+            return
+        if not isinstance(schema, dict):
+            unresolved = True
+            return
+        active.add(visit_key)
+        if is_method:
+            choices = schema.get("enum", [])
+            if any(
+                isinstance(value, str) and value.lower() in _WRITE_METHODS
+                for value in (schema.get("const"), schema.get("default"))
+            ) or (
+                isinstance(choices, list)
+                and any(isinstance(value, str) and value.lower() in _WRITE_METHODS for value in choices)
+            ) or (
+                isinstance(description := schema.get("description"), str)
+                and _WRITE_METHOD_WORDS.search(description)
+            ):
+                writes = True
+        if "$ref" in schema:
+            visit(_resolve_schema_ref(root, schema["$ref"]), depth + 1, is_method)
+        for keyword in ("anyOf", "oneOf", "allOf"):
+            branches = schema.get(keyword, [])
+            if not isinstance(branches, list):
+                unresolved = True
+                continue
+            for branch in branches:
+                visit(branch, depth + 1, is_method)
+                if remaining <= 0:
+                    break
+        declared = schema.get("properties", {})
+        if isinstance(declared, dict):
+            for name, child in declared.items():
+                if remaining <= 0:
+                    unresolved = True
+                    break
+                definitions = properties.setdefault(name, [])
+                if isinstance(child, dict):
+                    definitions.append(child)
+                visit(child, depth + 1, name.lower() in {"method", "http_method"})
+        else:
+            unresolved = True
+        active.remove(visit_key)
+        visited.add(visit_key)
+
+    visit(root, 0)
+    return properties, writes, unresolved
 
 
 def _has_any(haystack: str, terms: tuple[str, ...]) -> bool:
     return any(term in haystack for term in terms)
 
 
-def _inferred_keys(tools: list[dict[str, Any]]) -> tuple[set[str], set[str], set[str]]:
+def _inferred_keys(property_names: set[str]) -> tuple[set[str], set[str], set[str]]:
     recipients: set[str] = set()
     urls: set[str] = set()
     contents: set[str] = set()
-    for tool in tools:
-        _, _, _, property_names = _tool_parts(tool)
-        for original in property_names:
-            key = original.lower()
-            if key in _RECIPIENT_KEYS or any(term in key for term in ("recipient", "email", "channel", "user_id")):
-                recipients.add(original)
-            if key in _URL_KEYS or any(term in key for term in ("url", "uri", "endpoint", "webhook")):
-                urls.add(original)
-            if key in _CONTENT_KEYS or any(term in key for term in ("message", "content", "body", "payload")):
-                contents.add(original)
+    for original in property_names:
+        key = original.lower()
+        if key in _RECIPIENT_KEYS or any(term in key for term in ("recipient", "email", "channel", "user_id")):
+            recipients.add(original)
+        if key in _URL_KEYS or any(term in key for term in ("url", "uri", "endpoint", "webhook")):
+            urls.add(original)
+        if key in _CONTENT_KEYS or any(term in key for term in ("message", "content", "body", "payload")):
+            contents.add(original)
     return recipients, urls, contents
 
 
@@ -108,18 +244,21 @@ def analyze_tool_manifest(tools: list[dict[str, Any]]) -> dict[str, Any]:
     description_findings: list[dict[str, Any]] = []
     unguarded_sinks: set[str] = set()
     mutation_review: set[str] = set()
+    all_properties: set[str] = set()
 
     for tool in tools:
-        name, description, schema, property_names = _tool_parts(tool)
+        name = str(tool.get("name", ""))
+        description = tool.get("description")
+        description = description if isinstance(description, str) else ""
+        schema = tool.get("inputSchema", tool.get("input_schema", {}))
+        properties, writes, unresolved = _schema_capabilities(schema if isinstance(schema, dict) else {})
+        property_names = set(properties)
+        all_properties.update(property_names)
         key_text = " ".join([name, description, *property_names]).lower().replace("-", "_")
-        properties = schema.get("properties", {})
-        property_detail = ""
-        if isinstance(properties, dict):
-            property_detail = " ".join(
-                f"{key} {value.get('type', '') if isinstance(value, dict) else ''} "
-                f"{value.get('description', '') if isinstance(value, dict) else ''}"
-                for key, value in properties.items()
-            ).lower()
+        property_detail = " ".join(
+            f"{key} {value.get('type', '')} {value.get('description', '')}"
+            for key, schemas in properties.items() for value in schemas
+        ).lower()
         evidence = f"{key_text} {property_detail}"
 
         canonical_name = name.lower().replace("-", "_")
@@ -142,18 +281,7 @@ def analyze_tool_manifest(tools: list[dict[str, Any]]) -> dict[str, Any]:
             sensitive.add(name)
         # Explicit write methods in the schema are stronger evidence than a hint.
         # A fetch with a body retains its existing outbound role.
-        if isinstance(properties, dict):
-            for key, prop in properties.items():
-                if key.lower() in {"method", "http_method"} and isinstance(prop, dict):
-                    choices = prop.get("enum", [])
-                    methods = [prop.get("const"), prop.get("default")]
-                    if isinstance(choices, list):
-                        methods.extend(choices)
-                    if (
-                        any(str(choice).lower() in _WRITE_METHODS for choice in methods)
-                        or _WRITE_METHOD_WORDS.search(str(prop.get("description", "")))
-                    ):
-                        sink_match = True
+        sink_match = sink_match or writes
         if "fetch" in canonical_name and {key.lower() for key in property_names} & {"body", "data", "payload"}:
             sink_match = True
         if name and sink_match:
@@ -161,7 +289,7 @@ def analyze_tool_manifest(tools: list[dict[str, Any]]) -> dict[str, Any]:
             destination_keys = {key.lower() for key in property_names} & (_RECIPIENT_KEYS | _URL_KEYS)
             if not destination_keys:
                 unguarded_sinks.add(name)
-        elif name and not known and read_only_hint is False:
+        if name and (unresolved or (not sink_match and not known and read_only_hint is False)):
             mutation_review.add(name)
 
         findings = inspect_tool_metadata(tool)
@@ -175,7 +303,7 @@ def analyze_tool_manifest(tools: list[dict[str, Any]]) -> dict[str, Any]:
         + min(30, len(unguarded_sinks) * 10)
         + min(30, len(description_findings) * 15),
     )
-    recipient_keys, url_keys, content_keys = _inferred_keys(tools)
+    recipient_keys, url_keys, content_keys = _inferred_keys(all_properties)
     all_names = {str(tool.get("name")) for tool in tools if tool.get("name")}
     suggested_profile = {
         "untrusted_ingress_tools": frozenset(ingress),
@@ -216,13 +344,10 @@ def serialize_audit_report(result: dict[str, Any]) -> dict[str, Any]:
 def run_trifecta_audit_cli(manifest_path: Path, output_json: bool = False) -> int:
     """Load a JSON manifest, print its capability audit, and return a status."""
     try:
-        payload = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-        tools = payload.get("tools") if isinstance(payload, dict) else payload
-        if not isinstance(tools, list) or any(not isinstance(tool, dict) for tool in tools):
-            raise ValueError("manifest must be a JSON array of tools or an object with a tools array")
-        result = analyze_tool_manifest(tools)
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
-        sys.stderr.write(f"Tool audit error: {exc}\n")
+        payload = parse_tool_manifest(read_bounded_regular_file(manifest_path, MAX_MANIFEST_BYTES))
+        result = analyze_tool_manifest(payload["tools"])
+    except (OSError, ValueError):
+        sys.stderr.write("Tool audit error: unreadable or invalid tool manifest\n")
         return 2
 
     if output_json:

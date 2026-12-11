@@ -195,6 +195,8 @@ reject_deprecated_cancelled = true
 
 `reject_deprecated_cancelled` controls the guard against legacy `notifications/cancelled` for active tasks. When you run the Workbench API separately, set `TRIPWIRE_POLICY_PATH` on the API process to the same gateway policy file and restart it. Ledger reads the Skills and Tasks summaries from `GET /policy`. The API shows the gateway defaults when the variable is unset.
 
+In v1.5.0 the Workbench worker lock lives next to the configured event log by default. For a read-only ledger directory, set `TRIPWIRE_RUNTIME_DIR` to the same writable, shared directory in every Workbench worker configuration.
+
 ### Offline skill audit
 
 ```sh

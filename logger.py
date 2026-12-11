@@ -1,56 +1,102 @@
 """Schema-validated JSONL logger and async event bus for TripWire-MCP."""
 
 import asyncio
+from collections import deque
 from collections.abc import Collection
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import threading
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional
 import uuid
 
 import jsonschema
 
 import config
-from tripwire.audit_chain import AuditChainWriter, _check_jsonl_size
+from tripwire.audit_chain import (
+    MAX_JSON_NESTING_DEPTH,
+    AuditChainWriter,
+    _bounded_jsonl_lines,
+    _check_json_nesting_depth,
+    _check_jsonl_size,
+    _strict_json_loads,
+    interprocess_file_lock,
+)
 from tripwire.downstream_env import checkpoint_credentials, redact_credentials
+
+
+@dataclass
+class _SubscriberState:
+    queue: asyncio.Queue
+    capacity: int
+    pending_callbacks: int = 0
 
 
 class EventBus:
     """In-memory async event bus for broadcasting events to subscribers."""
 
-    def __init__(self) -> None:
-        self._subscribers: Set[asyncio.Queue] = set()
+    DEFAULT_MAX_QUEUE_SIZE = 1024
+
+    def __init__(self, *, max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE) -> None:
+        if type(max_queue_size) is not int or max_queue_size < 1:
+            raise ValueError("max_queue_size must be a positive integer")
+        self._max_queue_size = max_queue_size
+        self._subscribers: Dict[asyncio.Queue, _SubscriberState] = {}
         self._lock = threading.Lock()
 
-    def subscribe(self) -> asyncio.Queue:
-        """Subscribe to event stream and receive a queue."""
+    def subscribe(self, maxsize: int | None = None) -> asyncio.Queue:
+        """Subscribe to event stream and receive a bounded queue."""
+        cap = self._max_queue_size if maxsize is None else maxsize
+        if type(cap) is not int or cap < 1:
+            raise ValueError("maxsize must be a positive integer")
         with self._lock:
-            q: asyncio.Queue = asyncio.Queue()
-            self._subscribers.add(q)
+            q: asyncio.Queue = asyncio.Queue(maxsize=cap)
+            self._subscribers[q] = _SubscriberState(queue=q, capacity=cap)
             return q
 
     def unsubscribe(self, q: asyncio.Queue) -> None:
         """Unsubscribe a queue from the event stream."""
         with self._lock:
-            self._subscribers.discard(q)
+            self._subscribers.pop(q, None)
+
+    def _deliver_on_loop(self, q: asyncio.Queue, state: _SubscriberState, event: Dict[str, Any]) -> None:
+        with self._lock:
+            state.pending_callbacks = max(0, state.pending_callbacks - 1)
+            if q not in self._subscribers:
+                return
+        try:
+            q.put_nowait(event)
+        except Exception:
+            with self._lock:
+                self._subscribers.pop(q, None)
 
     def publish(self, event: Dict[str, Any]) -> None:
-        """Publish event to all active subscriber queues."""
+        """Publish event to all active subscriber queues without unbounded backlog."""
+        scheduled: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue, _SubscriberState]] = []
         with self._lock:
-            subscribers = list(self._subscribers)
-
-        for q in subscribers:
-            try:
+            for q, state in list(self._subscribers.items()):
+                if q.qsize() + state.pending_callbacks >= state.capacity:
+                    self._subscribers.pop(q, None)
+                    continue
                 loop = getattr(q, "_loop", None)
                 if loop and loop.is_running():
-                    loop.call_soon_threadsafe(q.put_nowait, event)
+                    state.pending_callbacks += 1
+                    scheduled.append((loop, q, state))
                 else:
-                    q.put_nowait(event)
+                    try:
+                        q.put_nowait(event)
+                    except Exception:
+                        self._subscribers.pop(q, None)
+
+        for loop, q, state in scheduled:
+            try:
+                loop.call_soon_threadsafe(self._deliver_on_loop, q, state, event)
             except Exception:
-                # Discard failed queue delivery
-                pass
+                with self._lock:
+                    state.pending_callbacks = max(0, state.pending_callbacks - 1)
+                    self._subscribers.pop(q, None)
 
     def clear(self) -> None:
         """Clear all active subscribers."""
@@ -100,7 +146,7 @@ def _sanitize_delegation_audit(value: Any) -> Any:
 
 
 def _redact_event_fields(event: dict, schema: dict, credentials: Collection[str]) -> dict:
-    """Mask event data while keeping schema-defined keys and enums intact."""
+    """Mask event data while keeping schema-defined keys, enums, and scalar numeric/bool fields intact."""
     properties = schema.get("properties", {})
     redacted = {}
     for key, value in event.items():
@@ -109,7 +155,7 @@ def _redact_event_fields(event: dict, schema: dict, credentials: Collection[str]
             value = _sanitize_delegation_audit(value)
         if field is None:
             key = redact_credentials(key, credentials)
-        elif "enum" in field:
+        elif "enum" in field or field.get("type") in ("number", "integer", "boolean"):
             redacted[key] = value
             continue
         elif "properties" in field and isinstance(value, dict):
@@ -148,7 +194,6 @@ def emit(
             target_path = writer_path
     else:
         target_path = Path(events_path) if events_path is not None else config.EVENTS_LOG_PATH
-    target_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Populate defaults if missing
     if "id" not in event:
@@ -166,16 +211,22 @@ def emit(
         event = {**event, "delegation": _sanitize_delegation_audit(event["delegation"])}
     jsonschema.validate(instance=event, schema=schema)
 
-    # Append to JSONL log
-    line = (json.dumps(event, ensure_ascii=False, allow_nan=False) + os.linesep).encode("utf-8")
+    # Pre-validate depth and serialized byte size before touching any file
+    raw_json = json.dumps(event, ensure_ascii=False, allow_nan=False)
+    _check_json_nesting_depth(raw_json, MAX_JSON_NESTING_DEPTH)
+    line = (raw_json + os.linesep).encode("utf-8")
     _check_jsonl_size(line)
+
+    target_path.parent.mkdir(parents=True, exist_ok=True)
     with _LOG_LOCK:
-        with target_path.open("ab") as stream:
-            stream.write(line)
-            stream.flush()
-            os.fsync(stream.fileno())
         if audit_chain is not None:
-            audit_chain.append(event)
+            audit_chain.emit_event(event, line)
+        else:
+            with interprocess_file_lock(Path(f"{target_path}.lock")):
+                with target_path.open("ab") as stream:
+                    stream.write(line)
+                    stream.flush()
+                    os.fsync(stream.fileno())
 
     # Push to async event bus
     _EVENT_BUS.publish(event)
@@ -190,23 +241,23 @@ def read_events(limit: Optional[int] = None) -> List[Dict[str, Any]]:
     Returns:
         List of event dictionaries.
     """
-    if not config.EVENTS_LOG_PATH.is_file():
+    if limit is not None and (type(limit) is not int or limit < 0):
+        raise ValueError("limit must be a non-negative integer")
+    if not config.EVENTS_LOG_PATH.is_file() or limit == 0:
         return []
 
-    events: List[Dict[str, Any]] = []
-    with _LOG_LOCK:
-        with open(config.EVENTS_LOG_PATH, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    try:
-                        events.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        continue
+    buffer: deque[Dict[str, Any]] | List[Dict[str, Any]] = (
+        deque(maxlen=limit) if limit is not None else []
+    )
+    with _LOG_LOCK, interprocess_file_lock(Path(f"{config.EVENTS_LOG_PATH}.lock")):
+        with open(config.EVENTS_LOG_PATH, "rb") as f:
+            for line_no, raw_line in _bounded_jsonl_lines(f):
+                obj = _strict_json_loads(raw_line)
+                if not isinstance(obj, dict):
+                    raise ValueError(f"event on line {line_no} is not a JSON object")
+                buffer.append(obj)
 
-    if limit is not None and limit > 0:
-        return events[-limit:]
-    return events
+    return list(buffer)
 
 
 def clear_events() -> None:

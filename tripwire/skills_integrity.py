@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 import copy
 from dataclasses import dataclass, field
 import hashlib
 import hmac
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
+import posixpath
 import re
+import stat
 import threading
 import time
 from typing import Any
@@ -195,9 +199,72 @@ def _strip_yaml_comment(line: str) -> str:
     return line.rstrip()
 
 
-def _parse_yaml_scalar(raw: str, *, depth: int = 0) -> Any:
+_YAML_DOUBLE_QUOTED_ESCAPES: dict[str, str] = {
+    "0": "\x00",
+    "a": "\x07",
+    "b": "\x08",
+    "t": "\t",
+    "\t": "\t",
+    "n": "\n",
+    "v": "\x0b",
+    "f": "\x0c",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    '"': '"',
+    "/": "/",
+    "\\": "\\",
+    "N": "\x85",
+    "_": "\xa0",
+    "L": "\u2028",
+    "P": "\u2029",
+}
+_YAML_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _unescape_yaml_double_quoted(inner: str) -> str:
+    """Decode YAML 1.2 double-quoted escapes strictly; reject unsupported escapes."""
+    out: list[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == '"':
+            raise ValueError("Unexpected unescaped double quote inside YAML scalar")
+        if ch == "\\":
+            if i + 1 >= n:
+                raise ValueError("Trailing backslash in double-quoted YAML scalar")
+            nxt = inner[i + 1]
+            if nxt in _YAML_DOUBLE_QUOTED_ESCAPES:
+                out.append(_YAML_DOUBLE_QUOTED_ESCAPES[nxt])
+                i += 2
+                continue
+            if nxt in ("x", "u", "U"):
+                width = 2 if nxt == "x" else (4 if nxt == "u" else 8)
+                hex_start = i + 2
+                hex_end = hex_start + width
+                if hex_end > n:
+                    raise ValueError(f"Truncated \\{nxt} escape in double-quoted YAML scalar")
+                hex_part = inner[hex_start:hex_end]
+                if not all(c in _YAML_HEX_DIGITS for c in hex_part):
+                    raise ValueError(f"Invalid hex digits in \\{nxt} escape in double-quoted YAML scalar")
+                cp = int(hex_part, 16)
+                if cp > 0x10FFFF or (0xD800 <= cp <= 0xDFFF):
+                    raise ValueError(f"Invalid Unicode code point in \\{nxt} escape")
+                out.append(chr(cp))
+                i = hex_end
+                continue
+            raise ValueError(f"Unsupported YAML double-quoted escape sequence \\{nxt}")
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _parse_yaml_scalar(raw: str, *, depth: int = 0, key_counter: list[int] | None = None) -> Any:
     if depth > _MAX_FRONTMATTER_DEPTH:
         raise ValueError("SKILL.md frontmatter exceeds maximum nesting depth")
+    if key_counter is None:
+        key_counter = [0]
     val = raw.strip()
     if val == "" or val in ("null", "Null", "NULL", "~"):
         return None
@@ -206,29 +273,15 @@ def _parse_yaml_scalar(raw: str, *, depth: int = 0) -> Any:
     if val in ("false", "False", "FALSE"):
         return False
     if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
-        inner = val[1:-1]
-        out: list[str] = []
-        i = 0
-        while i < len(inner):
-            ch = inner[i]
-            if ch == "\\" and i + 1 < len(inner):
-                nxt = inner[i + 1]
-                escapes = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\", "/": "/"}
-                if nxt in escapes:
-                    out.append(escapes[nxt])
-                    i += 2
-                    continue
-            out.append(ch)
-            i += 1
-        return "".join(out)
+        return _unescape_yaml_double_quoted(val[1:-1])
     if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
         return val[1:-1].replace("''", "'")
     if val.startswith(("&", "*", "!")):
         raise ValueError("YAML anchors, aliases, and tags are forbidden")
     if val.startswith("[") and val.endswith("]"):
-        return _parse_inline_yaml_list(val[1:-1], depth=depth + 1)
+        return _parse_inline_yaml_list(val[1:-1], depth=depth + 1, key_counter=key_counter)
     if val.startswith("{") and val.endswith("}"):
-        return _parse_inline_yaml_map(val[1:-1], depth=depth + 1)
+        return _parse_inline_yaml_map(val[1:-1], depth=depth + 1, key_counter=key_counter)
     if re.fullmatch(r"-?[0-9]+", val):
         return int(val)
     if re.fullmatch(r"-?[0-9]+\.[0-9]+", val):
@@ -289,34 +342,47 @@ def _split_inline_yaml_elements(s: str, *, open_ch: str, close_ch: str) -> list[
     return parts
 
 
-def _parse_inline_yaml_list(inner: str, *, depth: int = 1) -> list[Any]:
+def _parse_inline_yaml_list(
+    inner: str, *, depth: int = 1, key_counter: list[int] | None = None
+) -> list[Any]:
     if depth > _MAX_FRONTMATTER_DEPTH:
         raise ValueError("SKILL.md frontmatter exceeds maximum nesting depth")
+    if key_counter is None:
+        key_counter = [0]
     s = inner.strip()
     if not s:
         return []
     return [
-        _parse_yaml_scalar(elem, depth=depth)
+        _parse_yaml_scalar(elem, depth=depth, key_counter=key_counter)
         for elem in _split_inline_yaml_elements(s, open_ch="[", close_ch="]")
     ]
 
 
-def _parse_inline_yaml_map(inner: str, *, depth: int = 1) -> dict[str, Any]:
+def _parse_inline_yaml_map(
+    inner: str, *, depth: int = 1, key_counter: list[int] | None = None
+) -> dict[str, Any]:
     if depth > _MAX_FRONTMATTER_DEPTH:
         raise ValueError("SKILL.md frontmatter exceeds maximum nesting depth")
+    if key_counter is None:
+        key_counter = [0]
     s = inner.strip()
     if not s:
         return {}
     out: dict[str, Any] = {}
     for elem in _split_inline_yaml_elements(s, open_ch="{", close_ch="}"):
-        key, raw_val = _split_yaml_key_value(elem.strip(), depth=depth)
+        key_counter[0] += 1
+        if key_counter[0] > _MAX_FRONTMATTER_KEYS:
+            raise ValueError("SKILL.md frontmatter exceeds maximum key count")
+        key, raw_val = _split_yaml_key_value(elem.strip(), depth=depth, key_counter=key_counter)
         if key in out:
             raise ValueError(f"Duplicate key {key!r} in inline YAML mapping")
-        out[key] = _parse_yaml_scalar(raw_val, depth=depth)
+        out[key] = _parse_yaml_scalar(raw_val, depth=depth, key_counter=key_counter)
     return out
 
 
-def _split_yaml_key_value(content: str, *, depth: int = 0) -> tuple[str, str]:
+def _split_yaml_key_value(
+    content: str, *, depth: int = 0, key_counter: list[int] | None = None
+) -> tuple[str, str]:
     if depth > _MAX_FRONTMATTER_DEPTH:
         raise ValueError("SKILL.md frontmatter exceeds maximum nesting depth")
     in_single = False
@@ -354,7 +420,7 @@ def _split_yaml_key_value(content: str, *, depth: int = 0) -> tuple[str, str]:
                 raw_val = content[idx + 1 :].strip()
                 if not raw_key or raw_key.startswith(("[", "{")):
                     raise ValueError("Frontmatter mapping key must be a scalar string, not a collection")
-                key = _parse_yaml_scalar(raw_key, depth=depth + 1)
+                key = _parse_yaml_scalar(raw_key, depth=depth + 1, key_counter=key_counter)
                 if not isinstance(key, str) or not key:
                     raise ValueError("Frontmatter mapping key must be a non-empty string")
                 return key, raw_val
@@ -405,10 +471,9 @@ def parse_yaml_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, str]:
                 return None, "", "SKILL.md frontmatter contains forbidden YAML tags, anchors, or aliases"
         entries.append((indent, content))
 
-    key_count = 0
+    key_counter = [0]
 
     def _parse_block(start: int, base_indent: int, depth: int) -> tuple[Any, int]:
-        nonlocal key_count
         if depth > _MAX_FRONTMATTER_DEPTH:
             raise ValueError("SKILL.md frontmatter exceeds maximum nesting depth")
         if start >= len(entries):
@@ -434,7 +499,7 @@ def parse_yaml_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, str]:
                         items.append(None)
                         idx += 1
                 else:
-                    items.append(_parse_yaml_scalar(item_str, depth=depth + 1))
+                    items.append(_parse_yaml_scalar(item_str, depth=depth + 1, key_counter=key_counter))
                     idx += 1
             return items, idx
 
@@ -448,10 +513,10 @@ def parse_yaml_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, str]:
                 raise ValueError("Unexpected indentation in YAML mapping")
             if cnt == "-" or cnt.startswith("- "):
                 break
-            key_count += 1
-            if key_count > _MAX_FRONTMATTER_KEYS:
+            key_counter[0] += 1
+            if key_counter[0] > _MAX_FRONTMATTER_KEYS:
                 raise ValueError("SKILL.md frontmatter exceeds maximum key count")
-            key, val_str = _split_yaml_key_value(cnt, depth=depth)
+            key, val_str = _split_yaml_key_value(cnt, depth=depth, key_counter=key_counter)
             if key in mapping:
                 raise ValueError(f"Duplicate key {key!r} in SKILL.md frontmatter")
             if val_str == "":
@@ -467,7 +532,7 @@ def parse_yaml_frontmatter(text: str) -> tuple[dict[str, Any] | None, str, str]:
                     mapping[key] = None
                     idx += 1
             else:
-                mapping[key] = _parse_yaml_scalar(val_str, depth=depth)
+                mapping[key] = _parse_yaml_scalar(val_str, depth=depth, key_counter=key_counter)
                 idx += 1
         return mapping, idx
 
@@ -1169,20 +1234,176 @@ def audit_skill_manifest(payload: Any, policy: SkillsPolicy) -> list[dict[str, A
     return records
 
 
+def _read_regular_skill_fd(fd: int, limit: int) -> bytes:
+    owns_fd = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SkillIntegrityError("Expected a regular file inside the skill directory")
+        stream = os.fdopen(fd, "rb")
+        owns_fd = False
+    finally:
+        if owns_fd:
+            os.close(fd)
+    with stream:
+        return stream.read(limit + 1)
+
+
+@contextmanager
+def _pin_posix_skill_directory(directory: Path) -> Iterator[Callable[[list[str], int], bytes]]:
+    anchor_flags = os.O_RDONLY | os.O_DIRECTORY
+    directory_flags = anchor_flags | os.O_NOFOLLOW
+    if os.name != "nt":
+        parts = PurePosixPath(os.path.abspath(directory)).parts
+    elif isinstance(directory, PurePosixPath) and directory.is_absolute():
+        parts = PurePosixPath(posixpath.normpath(str(directory))).parts
+    else:
+        abs_path = Path(os.path.abspath(directory))
+        parts = ("/", *abs_path.parts[1:]) if abs_path.parts else ("/",)
+
+    anchor = parts[0] if parts else "/"
+    segments = parts[1:] if parts else ()
+    if any(seg in ("", ".", "..") for seg in segments):
+        raise SkillIntegrityError(f"Invalid skill directory path segment in {directory!r}")
+
+    cur_fd = os.open(anchor, anchor_flags)
+    try:
+        for segment in segments:
+            next_fd = os.open(segment, directory_flags, dir_fd=cur_fd)
+            prev_fd = cur_fd
+            cur_fd = next_fd
+            os.close(prev_fd)
+        root_fd = cur_fd
+
+        def read(rel_parts: list[str], limit: int) -> bytes:
+            with ExitStack() as stack:
+                parent = root_fd
+                for part in rel_parts[:-1]:
+                    parent = os.open(part, directory_flags, dir_fd=parent)
+                    stack.callback(os.close, parent)
+                fd = os.open(rel_parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+                return _read_regular_skill_fd(fd, limit)
+
+        yield read
+    finally:
+        os.close(cur_fd)
+
+
+@contextmanager
+def _pin_windows_skill_directory(directory: Path) -> Iterator[Callable[[list[str], int], bytes]]:
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.GetFileType.argtypes = [wintypes.HANDLE]
+    kernel.GetFileType.restype = wintypes.DWORD
+    kernel.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    kernel.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    kernel.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+
+    def open_checked(path: Path, parent: Path | None, *, directory: bool) -> tuple[int, Path]:
+        # Read attributes for directories, read data for files. Open the reparse point
+        # itself, and omit FILE_SHARE_DELETE to pin the opened component against rename.
+        handle = kernel.CreateFileW(
+            str(path), 0x80 if directory else 0x80000000, 0x3, None, 3, 0x02200000, None,
+        )
+        if handle == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if kernel.GetFileType(handle) != 1:  # FILE_TYPE_DISK
+                raise SkillIntegrityError("Expected a disk file or directory inside the skill directory")
+            attributes = (wintypes.DWORD * 2)()  # FILE_ATTRIBUTE_TAG_INFO
+            if not kernel.GetFileInformationByHandleEx(handle, 9, attributes, ctypes.sizeof(attributes)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if attributes[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise SkillIntegrityError("Reparse points are forbidden in skill directory paths")
+            if bool(attributes[0] & stat.FILE_ATTRIBUTE_DIRECTORY) != directory:
+                raise SkillIntegrityError("Unexpected file type in skill directory path")
+            size = kernel.GetFinalPathNameByHandleW(handle, None, 0, 0)
+            if not size:
+                raise ctypes.WinError(ctypes.get_last_error())
+            buffer = ctypes.create_unicode_buffer(size)
+            length = kernel.GetFinalPathNameByHandleW(handle, buffer, size, 0)
+            if not length or length >= size:
+                raise SkillIntegrityError("Cannot resolve the opened skill path")
+            resolved = Path(buffer.value)
+            if parent is not None and str(resolved.parent) != str(parent):
+                raise SkillIntegrityError("Opened skill path is outside its pinned parent directory")
+            return handle, resolved
+        except BaseException:
+            kernel.CloseHandle(handle)
+            raise
+
+    def open_dir(stack: ExitStack, path: Path, parent: Path | None) -> Path:
+        handle, resolved = open_checked(path, parent, directory=True)
+        stack.callback(kernel.CloseHandle, handle)
+        return resolved
+
+    with ExitStack() as stack:
+        root = open_dir(stack, Path(directory.anchor), None)
+        for part in directory.parts[1:]:
+            root = open_dir(stack, root / part, root)
+
+        def read(parts: list[str], limit: int) -> bytes:
+            with ExitStack() as parents:
+                parent = root
+                for part in parts[:-1]:
+                    parent = open_dir(parents, parent / part, parent)
+                handle, _ = open_checked(parent / parts[-1], parent, directory=False)
+                try:
+                    fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+                except BaseException:
+                    kernel.CloseHandle(handle)
+                    raise
+                return _read_regular_skill_fd(fd, limit)
+
+        yield read
+
+
 def audit_skill_directory(directory: Path, policy: SkillsPolicy) -> list[dict[str, Any]]:
     """Build pins and inspect SKILL.md and its frontmatter-declared companion files."""
-    directory = directory.resolve(strict=True)
-    name = directory.name
+    directory = Path(os.path.abspath(directory))
+    pin = _pin_windows_skill_directory if os.name == "nt" else _pin_posix_skill_directory
+    with pin(directory) as read:
+        return _audit_pinned_skill(directory.name, policy, read)
+
+
+def _audit_pinned_skill(
+    name: str, policy: SkillsPolicy, read: Callable[[list[str], int], bytes],
+) -> list[dict[str, Any]]:
     base_uri, error = validate_skill_uri(f"skill://{name}", expected_skill_name=name)
     if base_uri is None:
         raise SkillIntegrityError(error)
 
     def read_file(relative_path: str) -> bytes:
-        candidate = (directory / relative_path).resolve(strict=True)
-        if not candidate.is_relative_to(directory) or not candidate.is_file():
-            raise SkillIntegrityError(f"Expected a regular file inside the skill directory: {relative_path!r}")
-        with candidate.open("rb") as stream:
-            data = stream.read(policy.max_skill_bytes + 1)
+        if (
+            not isinstance(relative_path, str)
+            or not relative_path
+            or "\x00" in relative_path
+            or "\\" in relative_path
+            or ":" in relative_path
+            or relative_path.startswith("/")
+            or Path(relative_path).is_absolute()
+        ):
+            raise SkillIntegrityError(f"Invalid relative companion path inside skill directory: {relative_path!r}")
+        parts = relative_path.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            raise SkillIntegrityError(f"Path traversal or empty segment forbidden in skill directory: {relative_path!r}")
+
+        try:
+            data = read(parts, policy.max_skill_bytes)
+        except (OSError, SkillIntegrityError) as exc:
+            raise SkillIntegrityError(
+                f"Cannot open regular file inside skill directory {relative_path!r}: {exc}"
+            ) from exc
         if len(data) > policy.max_skill_bytes:
             raise SkillIntegrityError(f"{relative_path!r} exceeds max_skill_bytes")
         return data

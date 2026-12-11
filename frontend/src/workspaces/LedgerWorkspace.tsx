@@ -7,7 +7,7 @@ import type {
   ResultsResponse,
   WorkspaceId,
 } from "../types/api";
-import { actionTone } from "../utils/workbench";
+import { actionTone, ledgerStatus } from "../utils/workbench";
 
 export interface LedgerWorkspaceProps {
   hidden: boolean;
@@ -54,11 +54,7 @@ export function LedgerWorkspace({
     const ledgerTask = apiFetch<LedgerResponse>("/audit/ledger")
       .then((data) => {
         onRememberRaw("ledger", data);
-        onChainStatusChange(
-          `MCP08 · ${data.chain_status}${
-            data.checkpoint.verified ? " · anchored" : " · unanchored"
-          }`,
-        );
+        onChainStatusChange(ledgerStatus(data));
         setLedgerState({ data });
         if (data.checkpoint.configured) setGuideOpen(false);
       })

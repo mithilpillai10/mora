@@ -12,6 +12,7 @@ import type {
   ScenarioSummary,
   WorkspaceId,
 } from "./types/api";
+import { ledgerStatus } from "./utils/workbench";
 import { AttackLabWorkspace } from "./workspaces/AttackLabWorkspace";
 import { InterceptorWorkspace } from "./workspaces/InterceptorWorkspace";
 import type { StreamControls } from "./workspaces/InterceptorWorkspace";
@@ -215,11 +216,7 @@ export function App() {
         apiFetch<LedgerResponse>("/audit/ledger")
           .then((data) => {
             if (!cancelled) {
-              setChainStatusText(
-                `MCP08 · ${data.chain_status}${
-                  data.checkpoint.verified ? " · anchored" : " · unanchored"
-                }`,
-              );
+              setChainStatusText(ledgerStatus(data));
             }
           })
           .catch(() => {});

@@ -1,4 +1,4 @@
-FROM node:22-alpine AS frontend-builder
+FROM node:22-alpine@sha256:2dcba0c1231f6aeb65339ab6c76a46f4c1e5f697de5a48243abdcbf50edbc498 AS frontend-builder
 
 WORKDIR /src/frontend
 COPY frontend/package.json frontend/package-lock.json ./
@@ -6,7 +6,7 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
-FROM python:3.12-slim
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -25,12 +25,23 @@ COPY requirements.txt ./requirements.txt
 RUN python -m pip install --no-cache-dir --upgrade pip==25.1.1 \
     && python -m pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY tripwire/ ./tripwire/
+COPY detect/ ./detect/
+COPY api/ ./api/
+COPY schemas/ ./schemas/
+COPY ml/__init__.py ml/features.py ml/model.joblib ./ml/
+COPY sandbox/ ./sandbox/
+COPY agent/__init__.py agent/victim.py ./agent/
+COPY eval/__init__.py eval/run_eval.py eval/baseline.py eval/metrics.py ./eval/
+COPY eval/results_hybrid_v3_40.json eval/results_rules_v3_40.json eval/events_hybrid_final.jsonl eval/events_rules_final.jsonl ./eval/
+COPY eval/scenarios/ ./eval/scenarios/
+COPY proxy.py logger.py config.py models.py tools_server.py pyproject.toml ./
 COPY --from=frontend-builder /src/ui/dist ./ui/dist
 
 RUN mkdir -p /app/logs /app/sandbox \
     && touch /app/sandbox/outbox.jsonl \
-    && chown -R tripwire:tripwire /app
+    && chmod -R go-w /app \
+    && chown -R tripwire:tripwire /app/logs /app/sandbox
 
 USER tripwire
 
@@ -38,4 +49,4 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)" || exit 1
 
-CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000", "--lifespan", "on"]

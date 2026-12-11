@@ -98,6 +98,9 @@ DEFAULT_SESSION_TTL_S = 1800.0
 DEFAULT_MAX_SSE_FRAME_BYTES = 2 * 1024 * 1024  # 2 MiB
 DEFAULT_STREAM_TIMEOUT_S = 300.0
 MAX_UPSTREAM_JSON_BYTES = 16 * 1024 * 1024  # 16 MiB
+MAX_LEGACY_BATCH_ITEMS = 64
+_MAX_SESSION_POST_WAITERS = 16
+MAX_LEGACY_BATCH_RESPONSE_BYTES = MAX_UPSTREAM_JSON_BYTES
 MAX_PENDING_REQUESTS = 1024
 
 _SESSION_ID_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z_]{1,128}$")
@@ -135,12 +138,56 @@ class SSEInspectionError(RuntimeError):
     """Raised when an upstream SSE frame violates size, framing, or correlation limits."""
 
 
+class _InvalidUpstreamVariant(SSEInspectionError):
+    pass
+
+
 class SSEPolicyBlockError(SSEInspectionError):
     """Raised when upstream inspection blocks an extension response under security policy."""
 
     def __init__(self, reason: str, *, req_id: Any = None) -> None:
         super().__init__(reason)
         self.req_id = req_id
+
+
+class _LegacyBatchResponseTooLarge(RuntimeError):
+    pass
+
+
+class _LegacyBatchResponses:
+    def __init__(self, deadline: float, engine: SessionEngine, credentials: frozenset[str]) -> None:
+        self.deadline = deadline
+        self.engine = engine
+        self.credentials = credentials
+        self.parts: list[bytes] = []
+        self.size = 2  # JSON array brackets
+
+    def remaining(self) -> float:
+        return max(0.0, self.deadline - anyio.current_time())
+
+    def check_deadline(self) -> None:
+        if self.remaining() <= 0:
+            raise TimeoutError("Legacy batch exceeded deadline")
+
+    def add(self, payload: dict[str, Any] | list[dict[str, Any]] | None) -> None:
+        if payload is None:
+            return
+        for item in payload if isinstance(payload, list) else [payload]:
+            self.check_deadline()
+            safe_item = self.engine.redact_payload(item, extra_credentials=self.credentials)
+            part = JSONResponse(safe_item).body
+            self.size += len(part) + bool(self.parts)
+            if self.size > MAX_LEGACY_BATCH_RESPONSE_BYTES:
+                raise _LegacyBatchResponseTooLarge
+            self.parts.append(part)
+
+    def response(self, headers: dict[str, str]) -> Response:
+        self.check_deadline()
+        if not self.parts:
+            return Response(status_code=202, headers=headers)
+        body = b"[" + b",".join(self.parts) + b"]"
+        self.check_deadline()
+        return Response(body, media_type="application/json", headers=headers)
 
 
 class _NoOpCookies(httpx.Cookies):
@@ -466,7 +513,7 @@ class _ManagedStreamingResponse(StreamingResponse):
                 await self._on_finalize()
 
 
-@dataclass(frozen=True)
+@dataclass
 class PendingRequest:
     """Tracked outbound JSON-RPC request awaiting upstream correlation."""
 
@@ -486,6 +533,7 @@ class PendingRequest:
     skill_generation: int | None = None
     target_name: str | None = None
     principal_key: str | None = None
+    resume_expiry: asyncio.TimerHandle | None = None
 
 
 @dataclass
@@ -498,6 +546,7 @@ class SessionState:
     is_modern: bool = False
     active_streams: int = 0
     op_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    op_lock_waiters: int = 0  # Owned by the proxy event loop.
     pending_lock: threading.RLock = field(default_factory=threading.RLock)
     pending_requests: dict[tuple[str, str | int], PendingRequest] = field(default_factory=dict)
     completed_ingress_leases: list[_IngressBarrierLease] = field(default_factory=list)
@@ -517,6 +566,7 @@ class SessionState:
     pinned_exp: int = 0
     bound_jtis: set[str] = field(default_factory=set)
     principal_key: str = ""
+    principal_reused: bool = False
     revoked: bool = False
     closed: bool = False
 
@@ -598,47 +648,45 @@ class SessionState:
 
     def register_pending(self, key: tuple[str, str | int], entry: PendingRequest) -> bool:
         with self.pending_lock:
-            if key in self.pending_requests or len(self.pending_requests) >= MAX_PENDING_REQUESTS:
+            if self.closed or key in self.pending_requests or len(self.pending_requests) >= MAX_PENDING_REQUESTS:
                 return False
             self.pending_requests[key] = entry
             return True
 
-    def attach_ingress_lease(self, key: tuple[str, str | int], lease: _IngressBarrierLease) -> bool:
-        with self.pending_lock:
-            entry = self.pending_requests.get(key)
-            if entry is None:
-                return False
-            self.pending_requests[key] = PendingRequest(
-                method=entry.method,
-                call=entry.call,
-                cursor=entry.cursor,
-                expected_generations=entry.expected_generations,
-                delegation=entry.delegation,
-                extra_credentials=entry.extra_credentials,
-                ingress_lease=lease,
-                req_id=entry.req_id,
-                task_binding=entry.task_binding,
-                task_binding_seq=entry.task_binding_seq,
-                skill_pinned=entry.skill_pinned,
-                skill_file_entry=entry.skill_file_entry,
-                skill_catalog_ref=entry.skill_catalog_ref,
-                skill_generation=entry.skill_generation,
-                target_name=entry.target_name,
-                principal_key=entry.principal_key,
-            )
-            return True
+    def retain_pending_for_resume(self, entry: PendingRequest, ttl_s: float) -> None:
+        assert not self.is_modern and entry.req_id is not None
+        key = _request_key(entry.req_id)
 
-    def has_pending(self, key: tuple[str, str | int]) -> bool:
+        def expire() -> None:
+            self.discard_pending(entry)
+
         with self.pending_lock:
-            return key in self.pending_requests
+            if self.pending_requests.get(key) is entry and entry.resume_expiry is None:
+                if entry.delegation is not None:
+                    ttl_s = min(ttl_s, max(0.0, entry.delegation.expires_at - time.time()))
+                entry.resume_expiry = asyncio.get_running_loop().call_later(ttl_s, expire)
 
     def get_pending(self, key: tuple[str, str | int]) -> PendingRequest | None:
         with self.pending_lock:
             return self.pending_requests.get(key)
 
-    def pop_pending(self, key: tuple[str, str | int]) -> PendingRequest | None:
+    def pop_pending(
+        self, key: tuple[str, str | int], *, expected: PendingRequest | None = None
+    ) -> PendingRequest | None:
         with self.pending_lock:
-            return self.pending_requests.pop(key, None)
+            entry = self.pending_requests.get(key)
+            if entry is None or (expected is not None and entry is not expected):
+                return None
+            del self.pending_requests[key]
+            if entry.resume_expiry is not None:
+                entry.resume_expiry.cancel()
+            return entry
+
+    def discard_pending(self, entry: PendingRequest) -> None:
+        assert entry.req_id is not None
+        removed = self.pop_pending(_request_key(entry.req_id), expected=entry)
+        if removed is not None and removed.ingress_lease is not None:
+            removed.ingress_lease.release_sync()
 
     def stage_completed_lease(self, lease: _IngressBarrierLease | None) -> None:
         if lease is None:
@@ -655,6 +703,9 @@ class SessionState:
 
     def release_all_ingress_leases_sync(self) -> None:
         with self.pending_lock:
+            for entry in self.pending_requests.values():
+                if entry.resume_expiry is not None:
+                    entry.resume_expiry.cancel()
             pending_leases = [
                 entry.ingress_lease
                 for entry in self.pending_requests.values()
@@ -665,19 +716,6 @@ class SessionState:
             self.pending_requests.clear()
         for lease in (*pending_leases, *staged):
             lease.release_sync()
-
-    async def release_all_ingress_leases_async(self) -> None:
-        with self.pending_lock:
-            pending_leases = [
-                entry.ingress_lease
-                for entry in self.pending_requests.values()
-                if entry.ingress_lease is not None
-            ]
-            staged = list(self.completed_ingress_leases)
-            self.completed_ingress_leases.clear()
-            self.pending_requests.clear()
-        for lease in (*pending_leases, *staged):
-            await lease.release_async()
 
     def enter_scope(
         self,
@@ -961,6 +999,7 @@ class SessionManager:
             self._evict_expired_locked(now)
             existing = self._principals.get(principal_key)
             if existing is not None and not existing.closed:
+                existing.principal_reused = True
                 existing.engine.touch()
                 return existing, False
             if len(self._sessions) + len(self._principals) >= self._cfg.max_sessions:
@@ -995,13 +1034,12 @@ class SessionManager:
             self._principals[principal_key] = state
             return state, True
 
-    def release_principal(self, principal_key: str) -> SessionState | None:
+    def release_principal(self, principal_key: str, *, expected: SessionState) -> None:
         """Immediately cancel and remove a principal bucket (e.g. failed initial POST)."""
         with self._lock:
-            state = self._principals.pop(principal_key, None)
-            if state is not None:
-                state.cancel_active_scopes()
-            return state
+            if self._principals.get(principal_key) is expected and not expected.principal_reused:
+                del self._principals[principal_key]
+                expected.cancel_active_scopes()
 
     def cancel_all_active_scopes(self) -> None:
         """Cancel all active SSE/request scopes across Legacy sessions and Modern principals."""
@@ -1010,21 +1048,21 @@ class SessionManager:
                 state.cancel_active_scopes()
 
     def acquire_stream_permit(self, session: SessionState) -> tuple[bool, int, str]:
-        """Atomically acquire a bounded per-principal and global subscription stream permit."""
+        """Atomically acquire a bounded per-principal and global SSE stream permit."""
         with self._lock:
             if session.closed:
                 return False, 404, "Session terminated"
             if session.active_streams >= self._cfg.max_streams_per_principal:
-                return False, 429, "Too many concurrent subscription streams for principal"
+                return False, 429, "Too many concurrent SSE streams for principal"
             assert self._cfg.max_active_streams is not None
             if self._active_streams >= self._cfg.max_active_streams:
-                return False, 503, "Maximum concurrent subscription streams reached"
+                return False, 503, "Maximum concurrent SSE streams reached"
             session.active_streams += 1
             self._active_streams += 1
             return True, 200, ""
 
     def release_stream_permit(self, session: SessionState) -> None:
-        """Release a previously acquired subscription stream permit."""
+        """Release a previously acquired SSE stream permit."""
         with self._lock:
             if session.active_streams > 0:
                 session.active_streams -= 1
@@ -1127,6 +1165,8 @@ def _inspect_upstream_jsonrpc_item(
     msg: Any,
     session: SessionState,
     *,
+    dispatch: PendingRequest | None,
+    allow_resume: bool,
     sessions: SessionManager | None = None,
     stream_identity: tuple[str, str | None, str | None] | None = None,
     stream_credentials: frozenset[str] = frozenset(),
@@ -1134,6 +1174,12 @@ def _inspect_upstream_jsonrpc_item(
     """Apply Stage 0A / Stage 1B / list_changed / MRTR / skills / tasks correlation to an upstream message."""
     if not isinstance(msg, dict):
         raise SSEInspectionError("Upstream JSON-RPC message must be an object")
+
+    has_method = "method" in msg
+    has_result = "result" in msg
+    has_error = "error" in msg
+    if sum((has_method, has_result, has_error)) != 1:
+        raise _InvalidUpstreamVariant("Upstream JSON-RPC message requires exactly one of method, result, or error")
 
     method = msg.get("method")
     if method == "notifications/tools/list_changed":
@@ -1185,18 +1231,21 @@ def _inspect_upstream_jsonrpc_item(
         except (SkillIntegrityError, TaskSecurityError, ValueError) as exc:
             raise SSEPolicyBlockError(str(exc)) from exc
 
-    has_result = "result" in msg
-    has_error = "error" in msg
     if has_result or has_error:
         req_id = msg.get("id")
         if not _is_valid_rpc_id(req_id):
             raise SSEInspectionError("Upstream response contains invalid or missing JSON-RPC id")
-        pending = session.pop_pending(_request_key(req_id))
+        key = _request_key(req_id)
+        if not (allow_resume and not session.is_modern) and (
+            dispatch is None or key != _request_key(dispatch.req_id)
+        ):
+            raise SSEInspectionError("Upstream JSON-RPC response id does not match the POST dispatch")
+        pending = session.pop_pending(key, expected=dispatch)
         if pending is None:
             raise SSEInspectionError("Unmatched or duplicate upstream JSON-RPC response id")
 
         try:
-            if has_result and not has_error:
+            if has_result:
                 result = msg["result"]
                 rev_store = sessions.revocation_store if sessions is not None else None
                 if pending.method == "tasks/get":
@@ -1462,6 +1511,8 @@ def _inspect_upstream_payload(
     payload: Any,
     session: SessionState,
     *,
+    dispatch: PendingRequest | None = None,
+    allow_resume: bool = False,
     sessions: SessionManager | None = None,
     stream_identity: tuple[str, str | None, str | None] | None = None,
     stream_credentials: frozenset[str] = frozenset(),
@@ -1474,6 +1525,8 @@ def _inspect_upstream_payload(
             inspected = _inspect_upstream_jsonrpc_item(
                 item,
                 session,
+                dispatch=dispatch,
+                allow_resume=allow_resume,
                 sessions=sessions,
                 stream_identity=stream_identity,
                 stream_credentials=stream_credentials,
@@ -1484,6 +1537,8 @@ def _inspect_upstream_payload(
     return _inspect_upstream_jsonrpc_item(
         payload,
         session,
+        dispatch=dispatch,
+        allow_resume=allow_resume,
         sessions=sessions,
         stream_identity=stream_identity,
         stream_credentials=stream_credentials,
@@ -1502,6 +1557,8 @@ def _render_inspected_sse_frame(
     frame: _SSEFrame,
     session: SessionState,
     *,
+    dispatch: PendingRequest | None = None,
+    allow_resume: bool = False,
     sessions: SessionManager | None = None,
     stream_identity: tuple[str, str | None, str | None] | None = None,
     stream_credentials: frozenset[str] = frozenset(),
@@ -1516,6 +1573,8 @@ def _render_inspected_sse_frame(
     inspected = _inspect_upstream_payload(
         parsed,
         session,
+        dispatch=dispatch,
+        allow_resume=allow_resume,
         sessions=sessions,
         stream_identity=stream_identity,
         stream_credentials=stream_credentials,
@@ -1654,6 +1713,15 @@ async def _iter_bounded_sse_frames(
 
 def _check_security_headers(request: Request, cfg: HttpProxyConfig) -> Response | None:
     """Enforce Origin DNS-rebinding defense and optional constant-time Bearer auth."""
+    security_headers = {b"origin", b"authorization", b"mcp-session-id"}
+    seen: set[bytes] = set()
+    for name, _ in request.scope["headers"]:
+        name = name.lower()
+        if name in security_headers:
+            if name in seen:
+                return JSONResponse({"error": f"Duplicate {name.decode('ascii')} header"}, status_code=400)
+            seen.add(name)
+
     origin = request.headers.get("origin")
     if origin is not None and not is_origin_allowed(origin, cfg.allowed_origins):
         return JSONResponse(
@@ -1679,7 +1747,7 @@ def _check_security_headers(request: Request, cfg: HttpProxyConfig) -> Response 
     return None
 
 
-async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
+async def _read_bounded_body(request: Request, max_bytes: int, timeout_s: float) -> bytes:
     """Read raw request body failing closed with 413 if it exceeds max_bytes."""
     content_length = request.headers.get("content-length")
     if content_length is not None:
@@ -1693,12 +1761,13 @@ async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
             raise OverflowError("Request body exceeds maximum allowed size")
 
     chunks = bytearray()
-    async for chunk in request.stream():
-        if not chunk:
-            continue
-        chunks.extend(chunk)
-        if len(chunks) > max_bytes:
-            raise OverflowError("Request body exceeds maximum allowed size")
+    with anyio.fail_after(timeout_s) as scope:
+        async for chunk in request.stream():
+            if anyio.current_time() >= scope.deadline:
+                raise TimeoutError("Request body read timed out")
+            if len(chunks) + len(chunk) > max_bytes:
+                raise OverflowError("Request body exceeds maximum allowed size")
+            chunks.extend(chunk)
     return bytes(chunks)
 
 
@@ -2056,7 +2125,7 @@ def _validate_modern_param_headers(
 
 
 def _derive_modern_principal_key(
-    request: Request,
+    verified_proxy_token: str | None,
     delegation: VerifiedDelegation | None = None,
 ) -> str:
     """Derive a principal bucket key strictly from verified identity."""
@@ -2067,9 +2136,8 @@ def _derive_modern_principal_key(
             ensure_ascii=False,
         ).encode("utf-8")
         return f"deleg:{hashlib.sha256(identity_bytes).hexdigest()}"
-    auth_header = request.headers.get("authorization")
-    if auth_header and auth_header.strip():
-        auth_hash = hashlib.sha256(auth_header.strip().encode("utf-8")).hexdigest()
+    if verified_proxy_token is not None:
+        auth_hash = hashlib.sha256(verified_proxy_token.encode("utf-8")).hexdigest()
         return f"auth:{auth_hash}"
     return "anonymous"
 
@@ -2182,52 +2250,27 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
     async def _forward_single_upstream(
         request: Request,
         session: SessionState,
-        item: dict[str, Any],
-        pending_key: tuple[str, str | int] | None,
+        upstream_request: httpx.Request,
+        dispatch: PendingRequest | None,
         *,
-        allow_streaming_response: bool,
+        batch: _LegacyBatchResponses | None,
         release_lock_on_return: bool,
         delegation: VerifiedDelegation | None = None,
-        ingress_lease: _IngressBarrierLease | None = None,
-        extra_headers: Mapping[str, str] | None = None,
         extra_credentials: frozenset[str] = frozenset(),
         on_stream_close: Any | None = None,
         stream_identity: tuple[str, str | None, str | None] | None = None,
-    ) -> Response | dict[str, Any] | list[dict[str, Any]] | None:
+    ) -> Response | None:
         """Forward one validated JSON-RPC message upstream and inspect the response."""
-        _strip_reserved_delegation_meta(item)
-        forward_bytes = json.dumps(item, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        upstream_headers = _build_upstream_headers(
-            request,
-            cfg,
-            session,
-            accept="application/json, text/event-stream",
-            content_type="application/json",
-            extra_headers=extra_headers,
-        )
         resp_headers = {} if session.is_modern else {MCP_SESSION_ID_HEADER: session.proxy_session_id}
         assert cfg.request_timeout_s is not None
         stream_creds = _extract_stream_credentials(request, extra_credentials)
 
-        def _cleanup_pending() -> None:
-            if pending_key is not None:
-                session.pop_pending(pending_key)
-
         try:
-            stream_ctx = client.stream(
-                "POST",
-                cfg.upstream_url,
-                content=forward_bytes,
-                headers=upstream_headers,
-                follow_redirects=False,
-            )
             with anyio.fail_after(cfg.request_timeout_s):
-                upstream_resp = await stream_ctx.__aenter__()
+                upstream_resp = await client.send(upstream_request, stream=True, follow_redirects=False)
         except TimeoutError:
-            _cleanup_pending()
             return JSONResponse({"error": "upstream_timeout"}, status_code=504, headers=resp_headers)
         except httpx.HTTPError as exc:
-            _cleanup_pending()
             safe_err = redact_diagnostics(str(exc), credentials)
             log.warning("Upstream POST failed: %s", safe_err)
             return JSONResponse(
@@ -2237,10 +2280,10 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             )
 
         cleanup_needed = True
+        resume_on_close = False
         try:
             client.cookies.clear()
             if 300 <= upstream_resp.status_code < 400:
-                _cleanup_pending()
                 return JSONResponse(
                     {"error": "upstream_error", "upstream_status": upstream_resp.status_code},
                     status_code=502,
@@ -2248,7 +2291,6 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 )
 
             if upstream_resp.status_code >= 400:
-                _cleanup_pending()
                 return JSONResponse(
                     {"error": "upstream_error", "upstream_status": upstream_resp.status_code},
                     status_code=upstream_resp.status_code,
@@ -2256,7 +2298,6 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 )
 
             if not _check_upstream_content_encoding(upstream_resp):
-                _cleanup_pending()
                 return JSONResponse(
                     {"error": "upstream_error", "reason": "Unsupported upstream Content-Encoding"},
                     status_code=502,
@@ -2271,12 +2312,12 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             content_type = (upstream_resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
 
             if upstream_resp.status_code in (202, 204):
-                if session.is_modern:
-                    _cleanup_pending()
-                # Keep pending_key registered for resumed GET /mcp correlation in Legacy mode.
                 return Response(status_code=upstream_resp.status_code, headers=resp_headers)
 
             if content_type == "text/event-stream":
+                # If the downstream caller disconnects while we are still reading the
+                # first SSE frame, the authorized Legacy GET may resume this dispatch.
+                resume_on_close = batch is None and not session.is_modern and dispatch is not None
                 stream_limit_s = cfg.stream_timeout_s
                 if delegation is not None:
                     stream_limit_s = min(stream_limit_s, max(0.0, float(delegation.expires_at) - time.time()))
@@ -2289,10 +2330,10 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     deadline=deadline,
                 ).__aiter__()
 
-                if not allow_streaming_response:
-                    inspected_events: list[dict[str, Any]] = []
+                if batch is not None:
                     try:
                         while True:
+                            batch.check_deadline()
                             remaining = deadline - time.monotonic()
                             if remaining <= 0:
                                 raise TimeoutError("Upstream SSE stream exceeded deadline")
@@ -2308,21 +2349,19 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                                 parsed_evt,
                                 session,
                                 sessions=sessions,
+                                dispatch=dispatch,
                                 stream_identity=stream_identity,
                                 stream_credentials=stream_creds,
                             )
                             await session.flush_completed_leases()
-                            if isinstance(inspected_evt, list):
-                                inspected_events.extend(inspected_evt)
-                            elif isinstance(inspected_evt, dict):
-                                inspected_events.append(inspected_evt)
+                            batch.add(inspected_evt)
                     except StopAsyncIteration:
                         pass
                     except TimeoutError:
-                        _cleanup_pending()
+                        resume_on_close = False
                         return JSONResponse({"error": "upstream_timeout"}, status_code=504, headers=resp_headers)
                     except (SSEInspectionError, ValueError, httpx.HTTPError) as exc:
-                        _cleanup_pending()
+                        resume_on_close = isinstance(exc, _InvalidUpstreamVariant)
                         safe_err = redact_diagnostics(str(exc), credentials)
                         return JSONResponse(
                             _jsonrpc_error_obj(None, -32000, f"Upstream SSE error: {safe_err}"),
@@ -2331,7 +2370,8 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         )
                     finally:
                         await session.flush_completed_leases()
-                    return inspected_events[0] if len(inspected_events) == 1 else (inspected_events or None)
+                    resume_on_close = dispatch is not None
+                    return None
 
                 initial_chunks: list[bytes] = []
                 try:
@@ -2345,6 +2385,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                             first_frame,
                             session,
                             sessions=sessions,
+                            dispatch=dispatch,
                             stream_identity=stream_identity,
                             stream_credentials=stream_creds,
                         )
@@ -2355,10 +2396,10 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 except StopAsyncIteration:
                     pass
                 except TimeoutError:
-                    _cleanup_pending()
+                    resume_on_close = False
                     return JSONResponse({"error": "upstream_timeout"}, status_code=504, headers=resp_headers)
                 except (SSEInspectionError, ValueError, httpx.HTTPError) as exc:
-                    _cleanup_pending()
+                    resume_on_close = not session.is_modern and isinstance(exc, _InvalidUpstreamVariant)
                     safe_err = redact_diagnostics(str(exc), credentials)
                     log.warning("Upstream SSE inspection failed closed: %s", safe_err)
                     return JSONResponse(
@@ -2379,10 +2420,14 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         return
                     stream_finalized = True
                     with anyio.CancelScope(shield=True):
-                        if session.is_modern:
-                            _cleanup_pending()
+                        if dispatch is not None:
+                            if session.is_modern:
+                                session.discard_pending(dispatch)
+                            else:
+                                session.retain_pending_for_resume(dispatch, cfg.session_ttl_s)
                         try:
-                            await stream_ctx.__aexit__(None, None, None)
+                            with anyio.move_on_after(cfg.request_timeout_s):
+                                await upstream_resp.aclose()
                         except Exception as exc:
                             log.warning(
                                 "Upstream SSE stream close error: %s",
@@ -2393,11 +2438,6 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                                 await session.flush_completed_leases()
                             except Exception:
                                 pass
-                            if ingress_lease is not None:
-                                try:
-                                    await ingress_lease.release_async()
-                                except Exception:
-                                    pass
                             session.exit_scope(stream_scope)
                             if watcher_acquired:
                                 watcher_acquired = False
@@ -2443,6 +2483,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                                     frame,
                                     session,
                                     sessions=sessions,
+                                    dispatch=dispatch,
                                     stream_identity=stream_identity,
                                     stream_credentials=stream_creds,
                                 )
@@ -2453,15 +2494,12 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                             sessions.is_session_revoked(session)
                             or (active_jtis and sessions.are_jtis_revoked(active_jtis))
                         ):
-                            _cleanup_pending()
                             err_event = _jsonrpc_error_obj(None, -32000, "Delegation token revoked mid-stream")
                             yield f"event: error\ndata: {json.dumps(err_event, ensure_ascii=False)}\n\n".encode("utf-8")
                     except TimeoutError:
-                        _cleanup_pending()
                         err_event = _jsonrpc_error_obj(None, -32000, "Upstream SSE stream timed out")
                         yield f"event: error\ndata: {json.dumps(err_event, ensure_ascii=False)}\n\n".encode("utf-8")
                     except (SSEInspectionError, ValueError, httpx.HTTPError) as exc:
-                        _cleanup_pending()
                         safe_err = redact_diagnostics(str(exc), credentials)
                         log.warning("Upstream SSE stream failed closed mid-stream: %s", safe_err)
                         err_event = _jsonrpc_error_obj(None, -32000, f"SSE stream failed closed: {safe_err}")
@@ -2483,19 +2521,18 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             try:
                 with anyio.fail_after(cfg.request_timeout_s):
                     async for chunk in upstream_resp.aiter_bytes():
+                        if batch is not None:
+                            batch.check_deadline()
                         raw_resp.extend(chunk)
                         if len(raw_resp) > MAX_UPSTREAM_JSON_BYTES:
-                            _cleanup_pending()
                             return JSONResponse(
                                 _jsonrpc_error_obj(None, -32000, "Upstream JSON response exceeds maximum allowed size"),
                                 status_code=502,
                                 headers=resp_headers,
                             )
             except TimeoutError:
-                _cleanup_pending()
                 return JSONResponse({"error": "upstream_timeout"}, status_code=504, headers=resp_headers)
             except httpx.HTTPError as exc:
-                _cleanup_pending()
                 safe_err = redact_diagnostics(str(exc), credentials)
                 return JSONResponse(
                     _jsonrpc_error_obj(None, -32000, f"Upstream read failed: {safe_err}"),
@@ -2509,11 +2546,11 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     resp_json,
                     session,
                     sessions=sessions,
+                    dispatch=dispatch,
                     stream_identity=stream_identity,
                     stream_credentials=stream_creds,
                 )
             except SSEPolicyBlockError as exc:
-                _cleanup_pending()
                 safe_err = redact_diagnostics(str(exc), credentials | extra_credentials)
                 return JSONResponse(
                     _jsonrpc_error_obj(
@@ -2526,7 +2563,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     headers=resp_headers,
                 )
             except (SSEInspectionError, ValueError) as exc:
-                _cleanup_pending()
+                resume_on_close = not session.is_modern and isinstance(exc, _InvalidUpstreamVariant)
                 safe_err = redact_diagnostics(str(exc), credentials | extra_credentials)
                 return JSONResponse(
                     _jsonrpc_error_obj(None, -32000, f"Upstream inspection failed: {safe_err}"),
@@ -2536,18 +2573,22 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             finally:
                 await session.flush_completed_leases()
 
-            if allow_streaming_response:
+            if batch is None:
                 return JSONResponse(
                     session.engine.redact_payload(inspected, extra_credentials=extra_credentials),
                     status_code=upstream_resp.status_code,
                     headers=resp_headers,
                 )
-            return inspected
+            batch.add(inspected)
+            return None
         finally:
             if cleanup_needed:
-                with anyio.CancelScope(shield=True):
+                if resume_on_close and dispatch is not None:
+                    session.retain_pending_for_resume(dispatch, cfg.session_ttl_s)
+                close_timeout = cfg.request_timeout_s if batch is None else batch.remaining()
+                with anyio.move_on_after(close_timeout, shield=True):
                     try:
-                        await stream_ctx.__aexit__(None, None, None)
+                        await upstream_resp.aclose()
                     except Exception as exc:
                         log.warning(
                             "Upstream POST stream cleanup error: %s",
@@ -2607,7 +2648,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         expected_generation: int | None = None,
         delegation: VerifiedDelegation | None = None,
         extra_credentials: frozenset[str] = frozenset(),
-    ) -> tuple[dict[str, Any] | None, int, tuple[str, str | int] | None, dict[str, Any] | None]:
+    ) -> tuple[dict[str, Any] | None, int, tuple[str, str | int] | None]:
         """Run Stage 0A/0B/1A/1B/2 pre-forwarding checks for one validated JSON-RPC item."""
         method = item.get("method")
         req_id = item.get("id")
@@ -2627,19 +2668,19 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             if cancel_verdict is not None:
                 return _blocked_rpc_error(
                     session, req_id, cancel_verdict, extra_credentials=extra_credentials
-                ), 400, None, None
+                ), 400, None
 
         if method == "tools/call":
             params = item.get("params")
             if not isinstance(params, dict) or not isinstance(params.get("name"), str) or not params.get("name"):
-                return _jsonrpc_error_obj(req_id, -32602, "Invalid params for tools/call"), 400, None, None
+                return _jsonrpc_error_obj(req_id, -32602, "Invalid params for tools/call"), 400, None
             raw_args = params.get("arguments")
             if raw_args is None:
                 tool_args: dict[str, Any] = {}
             elif isinstance(raw_args, dict):
                 tool_args = dict(raw_args)
             else:
-                return _jsonrpc_error_obj(req_id, -32602, "tools/call arguments must be an object"), 400, None, None
+                return _jsonrpc_error_obj(req_id, -32602, "tools/call arguments must be an object"), 400, None
 
             input_responses = params.get("inputResponses")
             has_input_responses = isinstance(input_responses, Mapping)
@@ -2660,7 +2701,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             if not decision.should_forward:
                 return _blocked_rpc_error(
                     session, req_id, decision.verdict, extra_credentials=extra_credentials
-                ), 200, None, None
+                ), 200, None
 
             if has_input_responses:
                 assert isinstance(input_responses, Mapping)
@@ -2682,7 +2723,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 if not ir_decision.should_forward:
                     return _blocked_rpc_error(
                         session, req_id, ir_decision.verdict, extra_credentials=extra_credentials
-                    ), 200, None, None
+                    ), 200, None
 
             assert pending_key is not None
             if not session.register_pending(
@@ -2697,22 +2738,22 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 ),
             ):
                 raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
-            return None, 200, pending_key, item
+            return None, 200, pending_key
 
         if method == "skills/list":
             skills_cfg = getattr(session.engine.policy, "skills", None)
             if skills_cfg is not None and not skills_cfg.enabled:
                 v = Verdict(action="block", detector="policy", reason="MCP03 skills extension disabled by policy", score=1.0)
-                return _blocked_rpc_error(session, req_id, v, extra_credentials=extra_credentials), 200, None, None
+                return _blocked_rpc_error(session, req_id, v, extra_credentials=extra_credentials), 200, None
             params = item.get("params")
             cursor: str | None = None
             if params is not None:
                 if not isinstance(params, dict):
-                    return _jsonrpc_error_obj(req_id, -32602, "Invalid params for skills/list"), 400, None, None
+                    return _jsonrpc_error_obj(req_id, -32602, "Invalid params for skills/list"), 400, None
                 raw_cursor = params.get("cursor")
                 if raw_cursor is not None:
                     if not isinstance(raw_cursor, str) or not raw_cursor:
-                        return _jsonrpc_error_obj(req_id, -32602, "Invalid cursor for skills/list"), 400, None, None
+                        return _jsonrpc_error_obj(req_id, -32602, "Invalid cursor for skills/list"), 400, None
                     cursor = raw_cursor
             assert pending_key is not None
             expected_gens = session.engine.snapshot_skill_catalog_generations()
@@ -2729,12 +2770,12 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 ),
             ):
                 raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
-            return None, 200, pending_key, item
+            return None, 200, pending_key
 
         if method == "skills/get":
             params = item.get("params")
             if not isinstance(params, dict) or not isinstance(params.get("name"), str) or not params.get("name"):
-                return _jsonrpc_error_obj(req_id, -32602, "Invalid params for skills/get"), 400, None, None
+                return _jsonrpc_error_obj(req_id, -32602, "Invalid params for skills/get"), 400, None
             skill_name = params["name"]
             sk_verdict = session.engine.evaluate_skills_get(
                 skill_name,
@@ -2744,7 +2785,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             if sk_verdict is not None:
                 return _blocked_rpc_error(
                     session, req_id, sk_verdict, extra_credentials=extra_credentials
-                ), 200, None, None
+                ), 200, None
             assert pending_key is not None
             if not session.register_pending(
                 pending_key,
@@ -2758,7 +2799,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 ),
             ):
                 raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
-            return None, 200, pending_key, item
+            return None, 200, pending_key
 
         if method in ("prompts/get", "resources/read", "resources/directory/read"):
             params = item.get("params")
@@ -2777,11 +2818,11 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     if not ir_decision.should_forward:
                         return _blocked_rpc_error(
                             session, req_id, ir_decision.verdict, extra_credentials=extra_credentials
-                        ), 200, None, None
+                        ), 200, None
             if method in ("resources/read", "resources/directory/read") and isinstance(params, Mapping):
                 uri_val = params.get("uri")
                 if method == "resources/directory/read" and (not isinstance(uri_val, str) or not uri_val):
-                    return _jsonrpc_error_obj(req_id, -32602, "Invalid uri for resources/directory/read"), 400, None, None
+                    return _jsonrpc_error_obj(req_id, -32602, "Invalid uri for resources/directory/read"), 400, None
                 if isinstance(uri_val, str) and uri_val.strip().lower().startswith("skill://"):
                     sk_verdict, p_skill, p_entry = session.engine.evaluate_skill_read(
                         uri_val,
@@ -2792,7 +2833,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     if sk_verdict is not None:
                         return _blocked_rpc_error(
                             session, req_id, sk_verdict, extra_credentials=extra_credentials
-                        ), 200, None, None
+                        ), 200, None
                     cat_ref = session.engine.active_skill_catalog()
                     with cat_ref._lock:
                         cat_gen = cat_ref.generation
@@ -2813,7 +2854,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         ),
                     ):
                         raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
-                    return None, 200, pending_key, item
+                    return None, 200, pending_key
             if pending_key is not None:
                 if not session.register_pending(
                     pending_key,
@@ -2827,16 +2868,16 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     ),
                 ):
                     raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
-            return None, 200, pending_key, item
+            return None, 200, pending_key
 
         if method == "tasks/list":
             tasks_cfg = getattr(session.engine.policy, "tasks", None)
             if tasks_cfg is not None and not tasks_cfg.enabled:
                 v = Verdict(action="block", detector="policy", reason="SEP-2663 tasks extension disabled by policy", score=1.0)
-                return _blocked_rpc_error(session, req_id, v, extra_credentials=extra_credentials), 200, None, None
+                return _blocked_rpc_error(session, req_id, v, extra_credentials=extra_credentials), 200, None
             params = item.get("params")
             if params is not None and not isinstance(params, dict):
-                return _jsonrpc_error_obj(req_id, -32602, "Invalid params for tasks/list"), 400, None, None
+                return _jsonrpc_error_obj(req_id, -32602, "Invalid params for tasks/list"), 400, None
             assert pending_key is not None
             if not session.register_pending(
                 pending_key,
@@ -2849,12 +2890,12 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 ),
             ):
                 raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
-            return None, 200, pending_key, item
+            return None, 200, pending_key
 
         if method in ("tasks/get", "tasks/cancel"):
             params = item.get("params")
             if not isinstance(params, dict) or not isinstance(params.get("taskId"), str) or not params.get("taskId"):
-                return _jsonrpc_error_obj(req_id, -32602, f"Invalid params.taskId for {method}"), 400, None, None
+                return _jsonrpc_error_obj(req_id, -32602, f"Invalid params.taskId for {method}"), 400, None
             binding, auth_verdict = session.engine.authorize_task_request(
                 method,
                 params["taskId"],
@@ -2867,7 +2908,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             if auth_verdict is not None:
                 return _blocked_rpc_error(
                     session, req_id, auth_verdict, extra_credentials=extra_credentials
-                ), 403, None, None
+                ), 403, None
             assert pending_key is not None
             if not session.register_pending(
                 pending_key,
@@ -2882,12 +2923,12 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 ),
             ):
                 raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
-            return None, 200, pending_key, item
+            return None, 200, pending_key
 
         if method == "tasks/update":
             params = item.get("params")
             if not isinstance(params, dict) or not isinstance(params.get("taskId"), str) or not params.get("taskId"):
-                return _jsonrpc_error_obj(req_id, -32602, "Invalid params.taskId for tasks/update"), 400, None, None
+                return _jsonrpc_error_obj(req_id, -32602, "Invalid params.taskId for tasks/update"), 400, None
             ir = params.get("inputResponses")
             if (
                 not isinstance(ir, Mapping)
@@ -2901,9 +2942,9 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     req_id,
                     -32602,
                     "params.inputResponses is required and must be a non-empty object of non-empty objects",
-                ), 400, None, None
+                ), 400, None
             if "requestState" in params and params["requestState"] is not None and not isinstance(params["requestState"], str):
-                return _jsonrpc_error_obj(req_id, -32602, "Invalid params.requestState"), 400, None, None
+                return _jsonrpc_error_obj(req_id, -32602, "Invalid params.requestState"), 400, None
 
             binding, auth_verdict = session.engine.authorize_task_request(
                 "tasks/update",
@@ -2917,7 +2958,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             if auth_verdict is not None:
                 return _blocked_rpc_error(
                     session, req_id, auth_verdict, extra_credentials=extra_credentials
-                ), 403, None, None
+                ), 403, None
             assert binding is not None
 
             upd_decision = session.engine.evaluate_tasks_update(
@@ -2929,7 +2970,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             if not upd_decision.should_forward:
                 return _blocked_rpc_error(
                     session, req_id, upd_decision.verdict, extra_credentials=extra_credentials
-                ), 200, None, None
+                ), 200, None
 
             assert pending_key is not None
             if not session.register_pending(
@@ -2945,18 +2986,18 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 ),
             ):
                 raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
-            return None, 200, pending_key, item
+            return None, 200, pending_key
 
         if method == "tools/list":
             params = item.get("params")
             cursor = None
             if params is not None:
                 if not isinstance(params, dict):
-                    return _jsonrpc_error_obj(req_id, -32602, "Invalid params for tools/list"), 400, None, None
+                    return _jsonrpc_error_obj(req_id, -32602, "Invalid params for tools/list"), 400, None
                 raw_cursor = params.get("cursor")
                 if raw_cursor is not None:
                     if not isinstance(raw_cursor, str) or not raw_cursor:
-                        return _jsonrpc_error_obj(req_id, -32602, "Invalid cursor for tools/list"), 400, None, None
+                        return _jsonrpc_error_obj(req_id, -32602, "Invalid cursor for tools/list"), 400, None
                     cursor = raw_cursor
             assert pending_key is not None
             expected_gens = session.engine.snapshot_catalog_generations()
@@ -2973,7 +3014,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 ),
             ):
                 raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
-            return None, 200, pending_key, item
+            return None, 200, pending_key
 
         if method and pending_key is not None:
             if not session.register_pending(
@@ -2987,501 +3028,282 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 ),
             ):
                 raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
-        return None, 200, pending_key, item
+        return None, 200, pending_key
 
     async def handle_mcp_post_with_session(
         request: Request,
         session: SessionState,
         items: list[dict[str, Any]],
+        outbound_payloads: list[bytes],
         *,
         is_batch: bool,
+        request_deadline: float,
         parsed_modern_headers: _ParsedModernHeaders | None = None,
         delegation: VerifiedDelegation | None = None,
         extra_credentials: frozenset[str] = frozenset(),
     ) -> Response:
         resp_headers = {} if session.is_modern else {MCP_SESSION_ID_HEADER: session.proxy_session_id}
+        is_subscription = session.is_modern and items[0].get("method") == "subscriptions/listen"
         post_scope = anyio.CancelScope()
         lock_acquired = False
-        lock_handed_off = False
-        is_subscriptions_listen = (
-            session.is_modern and not is_batch and items[0].get("method") == "subscriptions/listen"
-        )
         permit_acquired = False
-        permit_handed_off = False
-        permit_released = False
+        stream_handed_off = False
 
-        def _release_permit_once() -> None:
-            nonlocal permit_released
-            if permit_acquired and not permit_released:
-                permit_released = True
+        async def acquire_post_lock() -> None:
+            nonlocal lock_acquired
+            await session.op_lock.acquire()
+            lock_acquired = True
+
+        def release_permit() -> None:
+            nonlocal permit_acquired
+            if permit_acquired:
+                permit_acquired = False
                 sessions.release_stream_permit(session)
 
-        def _check_delegation_still_active(
-            active_del: VerifiedDelegation | None,
-            req_secrets: frozenset[str],
-            *,
-            resp_headers_arg: dict[str, str],
-        ) -> JSONResponse | None:
-            if active_del is None:
-                return None
-            try:
-                active_del.assert_active(revocation_store=sessions.revocation_store)
-            except (DelegationError, ValueError, TypeError) as exc:
-                safe_reason = redact_diagnostics(str(exc), credentials | req_secrets)
-                return JSONResponse(
-                    {"error": "Delegation forbidden", "reason": safe_reason},
-                    status_code=403,
-                    headers=resp_headers_arg,
-                )
+        def check_delegation_active() -> JSONResponse | None:
+            if delegation is not None:
+                try:
+                    delegation.assert_active(revocation_store=sessions.revocation_store)
+                except (DelegationError, ValueError, TypeError) as exc:
+                    return JSONResponse(
+                        {"error": "Delegation forbidden",
+                         "reason": redact_diagnostics(str(exc), credentials | extra_credentials)},
+                        status_code=403,
+                        headers=resp_headers,
+                    )
             return None
 
-        with post_scope:
-            if not session.enter_scope(
-                post_scope,
-                bound_jtis=(delegation.jtis if delegation is not None else ()),
-            ):
-                return JSONResponse({"error": "Session not found"}, status_code=404)
-            try:
-                if is_subscriptions_listen:
-                    ok_permit, permit_status, permit_msg = sessions.acquire_stream_permit(session)
-                    if not ok_permit:
-                        return JSONResponse({"error": permit_msg}, status_code=permit_status)
+        try:
+            remaining_for_batch = max(0.0, request_deadline - asyncio.get_running_loop().time())
+            with post_scope, anyio.fail_after(remaining_for_batch if is_batch else None) as deadline_scope:
+                if not is_subscription and session.op_lock_waiters >= _MAX_SESSION_POST_WAITERS:
+                    return JSONResponse({"error": "Session POST queue is full"}, status_code=429, headers=resp_headers)
+                if not session.enter_scope(post_scope, bound_jtis=delegation.jtis if delegation else ()):
+                    return JSONResponse({"error": "Session not found"}, status_code=404)
+                if is_subscription:
+                    ok, status, message = sessions.acquire_stream_permit(session)
+                    if not ok:
+                        return JSONResponse({"error": message}, status_code=status)
                     permit_acquired = True
                 else:
-                    await session.op_lock.acquire()
-                    lock_acquired = True
+                    session.op_lock_waiters += 1
+                    try:
+                        remaining = request_deadline - asyncio.get_running_loop().time()
+                        if remaining <= 0:
+                            raise TimeoutError("Request deadline exceeded")
+                        await asyncio.wait_for(acquire_post_lock(), timeout=remaining)
+                    finally:
+                        session.op_lock_waiters -= 1
 
                 if session.closed:
                     return JSONResponse({"error": "Session terminated"}, status_code=404)
+                batch = (
+                    _LegacyBatchResponses(deadline_scope.deadline, session.engine, extra_credentials)
+                    if is_batch else None
+                )
 
-                # Reject duplicate IDs within the same payload or against outstanding requests first.
+                # Reject duplicate IDs before dispatching any batch item.
                 seen_ids: set[tuple[str, str | int]] = set()
                 with session.pending_lock:
                     for item in items:
-                        if "id" in item and item["id"] is not None:
-                            key = _request_key(item["id"])
-                            if key in seen_ids or key in session.pending_requests:
-                                return JSONResponse(
-                                    _jsonrpc_error_obj(
-                                        item["id"], -32600, "Duplicate outstanding JSON-RPC request id"
-                                    ),
-                                    status_code=400,
-                                    headers=resp_headers,
-                                )
-                            seen_ids.add(key)
-
-                if not is_batch:
-                    item = items[0]
-                    effective_extra_headers: dict[str, str] | None = (
-                        dict(parsed_modern_headers.base_headers)
-                        if parsed_modern_headers is not None
-                        else None
-                    )
-                    if delegation is not None:
-                        p_obj = item.get("params") if isinstance(item.get("params"), Mapping) else {}
-                        m_name = item.get("method")
-                        should_wait_barrier = (
-                            m_name == "tools/call"
-                            and isinstance(p_obj, Mapping)
-                            and (
-                                isinstance(p_obj.get("inputResponses"), Mapping)
-                                or (
-                                    isinstance(p_obj.get("name"), str)
-                                    and session.engine.is_outbound_capable_call(
-                                        p_obj["name"],
-                                        p_obj.get("arguments") if isinstance(p_obj.get("arguments"), Mapping) else None,
-                                    )
-                                )
-                            )
-                        ) or (
-                            m_name in ("prompts/get", "resources/read", "tasks/update")
-                            and isinstance(p_obj, Mapping)
-                            and isinstance(p_obj.get("inputResponses"), Mapping)
-                        )
-                        if should_wait_barrier:
-                            try:
-                                await sessions.taint_barrier.wait_for_ingress(
-                                    delegation.root_jti,
-                                    timeout=cfg.request_timeout_s,
-                                )
-                            except TimeoutError:
-                                return JSONResponse({"error": "upstream_timeout"}, status_code=504, headers=resp_headers)
-                        active_err = _check_delegation_still_active(
-                            delegation, extra_credentials, resp_headers_arg=resp_headers
-                        )
-                        if active_err is not None:
-                            return active_err
-                    err_obj: dict[str, Any] | None = None
-                    err_status: int = 200
-                    pending_key: tuple[str, str | int] | None = None
-                    to_forward: dict[str, Any] | None = None
-
-                    if session.is_modern and parsed_modern_headers is not None and item.get("method") == "tools/call":
-                        prepared_ok = False
-                        for _attempt in range(2):
-                            active_cat = session.engine.active_catalog()
-                            cat_gen, param_hdrs, mismatch_resp = _validate_modern_param_headers(
-                                item, parsed_modern_headers, active_cat
-                            )
-                            if mismatch_resp is not None:
-                                return mismatch_resp
-                            assert param_hdrs is not None
-                            try:
-                                err_obj, err_status, pending_key, to_forward = _prepare_item(
-                                    session,
-                                    item,
-                                    expected_catalog=active_cat,
-                                    expected_generation=cat_gen,
-                                    delegation=delegation,
-                                    extra_credentials=extra_credentials,
-                                )
-                            except StaleCatalogError:
-                                continue
-                            except ValueError as exc:
-                                return JSONResponse(
-                                    _jsonrpc_error_obj(item.get("id"), -32600, str(exc)),
-                                    status_code=400,
-                                    headers=resp_headers,
-                                )
-                            assert effective_extra_headers is not None
-                            effective_extra_headers.update(param_hdrs)
-                            prepared_ok = True
-                            break
-                        if not prepared_ok:
-                            return _header_mismatch_response(
-                                item.get("id"), "Catalog changed concurrently during header validation"
-                            )
-                    else:
-                        try:
-                            err_obj, err_status, pending_key, to_forward = _prepare_item(
-                                session,
-                                item,
-                                delegation=delegation,
-                                extra_credentials=extra_credentials,
-                            )
-                        except ValueError as exc:
+                        if item.get("id") is None:
+                            continue
+                        key = _request_key(item["id"])
+                        if key in seen_ids or key in session.pending_requests:
                             return JSONResponse(
-                                _jsonrpc_error_obj(item.get("id"), -32600, str(exc)),
+                                _jsonrpc_error_obj(item["id"], -32600, "Duplicate outstanding JSON-RPC request id"),
                                 status_code=400,
                                 headers=resp_headers,
                             )
+                        seen_ids.add(key)
 
-                    if err_obj is not None:
-                        return JSONResponse(
-                            session.engine.redact_payload(err_obj, extra_credentials=extra_credentials),
-                            status_code=err_status,
-                            headers=resp_headers,
-                        )
-                    assert to_forward is not None
-                    ingress_lease: _IngressBarrierLease | None = None
-                    if (
-                        delegation is not None
-                        and item.get("method") == "tools/call"
-                        and isinstance(item.get("params"), Mapping)
-                        and isinstance(item["params"].get("name"), str)
-                        and session.engine.is_ingress_capable_tool(item["params"]["name"])
-                    ):
-                        sessions.taint_barrier.begin_ingress(delegation.root_jti)
-                        ingress_lease = _IngressBarrierLease(sessions.taint_barrier, delegation.root_jti)
-                        if pending_key is not None:
-                            session.attach_ingress_lease(pending_key, ingress_lease)
-                    ingress_handed_off = False
-                    stream_id = session.effective_task_identity(delegation)
-                    try:
-                        active_err = _check_delegation_still_active(
-                            delegation, extra_credentials, resp_headers_arg=resp_headers
-                        )
-                        if active_err is not None:
-                            if pending_key is not None:
-                                session.pop_pending(pending_key)
-                            return active_err
-                        pending_upd = session.get_pending(pending_key) if pending_key is not None else None
-                        reserved_round_seq: int | None = None
-                        reserved_task_id: str | None = None
-                        if (
-                            item.get("method") == "tasks/update"
-                            and isinstance(item.get("params"), Mapping)
-                            and isinstance(item["params"].get("inputResponses"), Mapping)
-                        ):
-                            tasks_cfg = getattr(session.engine.policy, "tasks", None)
-                            max_rounds = int(getattr(tasks_cfg, "max_input_required_rounds", 5))
-                            reserved_task_id = str(item["params"].get("taskId"))
-                            reserved_round_seq = pending_upd.task_binding_seq if pending_upd is not None else None
-                            ok_round, round_err = session.engine.task_registry.consume_input_required_round(
-                                reserved_task_id,
-                                max_rounds=max_rounds,
-                                expected_seq=reserved_round_seq,
-                                revocation_store=sessions.revocation_store,
-                            )
-                            if not ok_round:
-                                if pending_key is not None:
-                                    session.pop_pending(pending_key)
-                                v_round = Verdict(
-                                    action="block",
-                                    detector="policy",
-                                    reason=f"MCP02/SEP-2663: {round_err}",
-                                    score=1.0,
-                                )
-                                return JSONResponse(
-                                    session.engine.redact_payload(
-                                        _blocked_rpc_error(
-                                            session,
-                                            item.get("id"),
-                                            v_round,
-                                            extra_credentials=extra_credentials,
-                                        ),
-                                        extra_credentials=extra_credentials,
-                                    ),
-                                    status_code=200,
-                                    headers=resp_headers,
-                                )
-                        if delegation is not None and _item_requires_delegation_budget(item):
-                            budget_verdict = session.engine.consume_delegation_budget(delegation)
-                            if budget_verdict is not None:
-                                if reserved_task_id is not None:
-                                    session.engine.task_registry.rollback_input_required_round(
-                                        reserved_task_id, expected_seq=reserved_round_seq
-                                    )
-                                if pending_key is not None:
-                                    session.pop_pending(pending_key)
-                                session.engine.emit_delegation_block_verdict(
-                                    _budget_audit_label(item),
-                                    budget_verdict,
-                                    delegation,
-                                    extra_credentials=extra_credentials,
-                                )
-                                return JSONResponse(
-                                    session.engine.redact_payload(
-                                        _blocked_rpc_error(
-                                            session,
-                                            item.get("id"),
-                                            budget_verdict,
-                                            extra_credentials=extra_credentials,
-                                        ),
-                                        extra_credentials=extra_credentials,
-                                    ),
-                                    status_code=200,
-                                    headers=resp_headers,
-                                )
-                        result = await _forward_single_upstream(
-                            request,
-                            session,
-                            to_forward,
-                            pending_key,
-                            allow_streaming_response=True,
-                            release_lock_on_return=lock_acquired,
-                            delegation=delegation,
-                            ingress_lease=ingress_lease,
-                            extra_headers=effective_extra_headers,
-                            extra_credentials=extra_credentials,
-                            on_stream_close=_release_permit_once if permit_acquired else None,
-                            stream_identity=stream_id,
-                        )
-                        if isinstance(result, StreamingResponse):
-                            if lock_acquired:
-                                lock_handed_off = True
-                            if permit_acquired:
-                                permit_handed_off = True
-                            ingress_handed_off = True
-                            return result
-                        if (
-                            isinstance(result, Response)
-                            and result.status_code in (202, 204)
-                            and not session.is_modern
-                            and pending_key is not None
-                            and session.has_pending(pending_key)
-                        ):
-                            ingress_handed_off = True
-                        assert isinstance(result, Response)
-                        return result
-                    finally:
-                        if ingress_lease is not None and not ingress_handed_off:
-                            await ingress_lease.release_async()
-
-                # Batch execution: strictly sequential under session.op_lock so Stage 1B taint
-                # and Stage 0A catalog updates apply before the next item is evaluated.
-                batch_responses: list[dict[str, Any]] = []
-                for item in items:
+                for item, body in zip(items, outbound_payloads, strict=True):
+                    if batch is not None:
+                        batch.check_deadline()
+                    method = item.get("method")
+                    params = item["params"] if isinstance(item.get("params"), Mapping) else {}
+                    name = params.get("name")
                     if delegation is not None:
-                        p_obj = item.get("params") if isinstance(item.get("params"), Mapping) else {}
-                        m_name = item.get("method")
-                        should_wait_barrier = (
-                            m_name == "tools/call"
-                            and isinstance(p_obj, Mapping)
-                            and (
-                                isinstance(p_obj.get("inputResponses"), Mapping)
-                                or (
-                                    isinstance(p_obj.get("name"), str)
-                                    and session.engine.is_outbound_capable_call(
-                                        p_obj["name"],
-                                        p_obj.get("arguments") if isinstance(p_obj.get("arguments"), Mapping) else None,
-                                    )
-                                )
+                        is_continuation = (
+                            method in _INPUT_RESPONSES_METHODS and isinstance(params.get("inputResponses"), Mapping)
+                        )
+                        is_outbound_tool = (
+                            method == "tools/call"
+                            and isinstance(name, str)
+                            and session.engine.is_outbound_capable_call(
+                                name, params["arguments"] if isinstance(params.get("arguments"), Mapping) else None
                             )
-                        ) or (
-                            m_name in ("prompts/get", "resources/read", "tasks/update")
-                            and isinstance(p_obj, Mapping)
-                            and isinstance(p_obj.get("inputResponses"), Mapping)
                         )
-                        if should_wait_barrier:
-                            try:
-                                await sessions.taint_barrier.wait_for_ingress(
-                                    delegation.root_jti,
-                                    timeout=cfg.request_timeout_s,
-                                )
-                            except TimeoutError:
-                                return JSONResponse({"error": "upstream_timeout"}, status_code=504, headers=resp_headers)
-                        active_err = _check_delegation_still_active(
-                            delegation, extra_credentials, resp_headers_arg=resp_headers
-                        )
+                        if is_continuation or is_outbound_tool:
+                            await sessions.taint_barrier.wait_for_ingress(
+                                delegation.root_jti, timeout=cfg.request_timeout_s
+                            )
+                        active_err = check_delegation_active()
                         if active_err is not None:
                             return active_err
+
+                    extra_headers = dict(parsed_modern_headers.base_headers) if parsed_modern_headers else {}
                     try:
-                        err_obj, _err_status, pending_key, to_forward = _prepare_item(
-                            session,
-                            item,
-                            delegation=delegation,
-                            extra_credentials=extra_credentials,
-                        )
+                        if parsed_modern_headers is not None and method == "tools/call":
+                            for _attempt in range(2):
+                                active_cat = session.engine.active_catalog()
+                                cat_gen, param_headers, mismatch = _validate_modern_param_headers(
+                                    item, parsed_modern_headers, active_cat
+                                )
+                                if mismatch is not None:
+                                    return mismatch
+                                assert param_headers is not None
+                                try:
+                                    err, err_status, pending_key = _prepare_item(
+                                        session, item,
+                                        expected_catalog=active_cat, expected_generation=cat_gen,
+                                        delegation=delegation, extra_credentials=extra_credentials,
+                                    )
+                                except StaleCatalogError:
+                                    continue
+                                extra_headers.update(param_headers)
+                                break
+                            else:
+                                return _header_mismatch_response(
+                                    item.get("id"), "Catalog changed concurrently during header validation"
+                                )
+                        else:
+                            err, err_status, pending_key = _prepare_item(
+                                session, item, delegation=delegation, extra_credentials=extra_credentials
+                            )
                     except ValueError as exc:
                         return JSONResponse(
                             _jsonrpc_error_obj(item.get("id"), -32600, str(exc)),
                             status_code=400,
                             headers=resp_headers,
                         )
-                    if err_obj is not None:
-                        batch_responses.append(err_obj)
+
+                    if err is not None:
+                        if batch is None:
+                            return JSONResponse(
+                                session.engine.redact_payload(err, extra_credentials=extra_credentials),
+                                status_code=err_status,
+                                headers=resp_headers,
+                            )
+                        batch.add(err)
                         continue
-                    assert to_forward is not None
-                    batch_ingress_lease: _IngressBarrierLease | None = None
-                    if (
-                        delegation is not None
-                        and item.get("method") == "tools/call"
-                        and isinstance(item.get("params"), Mapping)
-                        and isinstance(item["params"].get("name"), str)
-                        and session.engine.is_ingress_capable_tool(item["params"]["name"])
-                    ):
-                        sessions.taint_barrier.begin_ingress(delegation.root_jti)
-                        batch_ingress_lease = _IngressBarrierLease(sessions.taint_barrier, delegation.root_jti)
-                        if pending_key is not None:
-                            session.attach_ingress_lease(pending_key, batch_ingress_lease)
-                    batch_lease_handed_off = False
-                    batch_stream_id = session.effective_task_identity(delegation)
+
+                    dispatch = session.get_pending(pending_key) if pending_key is not None else None
+                    keep_pending = False
                     try:
-                        active_err = _check_delegation_still_active(
-                            delegation, extra_credentials, resp_headers_arg=resp_headers
-                        )
+                        if batch is not None:
+                            batch.check_deadline()
+                        try:
+                            upstream_request = client.build_request(
+                                "POST", cfg.upstream_url, content=body,
+                                headers=_build_upstream_headers(
+                                    request, cfg, session, accept="application/json, text/event-stream",
+                                    content_type="application/json", extra_headers=extra_headers,
+                                ),
+                            )
+                        except (ValueError, TypeError, httpx.HTTPError):
+                            return JSONResponse(
+                                _jsonrpc_error_obj(item.get("id"), -32600, "Unable to prepare upstream request"),
+                                status_code=400,
+                                headers=resp_headers,
+                            )
+
+                        active_err = check_delegation_active()
                         if active_err is not None:
-                            if pending_key is not None:
-                                session.pop_pending(pending_key)
                             return active_err
-                        batch_pending_upd = session.get_pending(pending_key) if pending_key is not None else None
-                        batch_res_seq: int | None = None
-                        batch_res_tid: str | None = None
+                        if batch is not None:
+                            batch.check_deadline()
+
                         if (
-                            item.get("method") == "tasks/update"
-                            and isinstance(item.get("params"), Mapping)
-                            and isinstance(item["params"].get("inputResponses"), Mapping)
+                            dispatch is not None and delegation is not None
+                            and method == "tools/call" and isinstance(name, str)
+                            and session.engine.is_ingress_capable_tool(name)
                         ):
+                            with session.pending_lock:
+                                if session.closed:
+                                    return JSONResponse({"error": "Session terminated"}, status_code=404)
+                                sessions.taint_barrier.begin_ingress(delegation.root_jti)
+                                dispatch.ingress_lease = _IngressBarrierLease(sessions.taint_barrier, delegation.root_jti)
+
+                        round_task_id = None
+                        round_seq = None
+                        verdict = None
+                        if method == "tasks/update":
                             tasks_cfg = getattr(session.engine.policy, "tasks", None)
                             max_rounds = int(getattr(tasks_cfg, "max_input_required_rounds", 5))
-                            batch_res_tid = str(item["params"].get("taskId"))
-                            batch_res_seq = batch_pending_upd.task_binding_seq if batch_pending_upd is not None else None
-                            ok_round, round_err = session.engine.task_registry.consume_input_required_round(
-                                batch_res_tid,
-                                max_rounds=max_rounds,
-                                expected_seq=batch_res_seq,
+                            round_task_id = str(params["taskId"])
+                            round_seq = dispatch.task_binding_seq if dispatch is not None else None
+                            ok, reason = session.engine.task_registry.consume_input_required_round(
+                                round_task_id, max_rounds=max_rounds, expected_seq=round_seq,
                                 revocation_store=sessions.revocation_store,
                             )
-                            if not ok_round:
-                                if pending_key is not None:
-                                    session.pop_pending(pending_key)
-                                v_round = Verdict(
-                                    action="block",
-                                    detector="policy",
-                                    reason=f"MCP02/SEP-2663: {round_err}",
-                                    score=1.0,
+                            if not ok:
+                                verdict = Verdict(
+                                    action="block", detector="policy", reason=f"MCP02/SEP-2663: {reason}", score=1.0
                                 )
-                                batch_responses.append(
-                                    _blocked_rpc_error(
-                                        session,
-                                        item.get("id"),
-                                        v_round,
-                                        extra_credentials=extra_credentials,
-                                    )
-                                )
-                                continue
-                        if delegation is not None and _item_requires_delegation_budget(item):
-                            budget_verdict = session.engine.consume_delegation_budget(delegation)
-                            if budget_verdict is not None:
-                                if batch_res_tid is not None:
+                        if verdict is None and delegation is not None and _item_requires_delegation_budget(item):
+                            verdict = session.engine.consume_delegation_budget(delegation)
+                            if verdict is not None:
+                                if round_task_id is not None:
                                     session.engine.task_registry.rollback_input_required_round(
-                                        batch_res_tid, expected_seq=batch_res_seq
+                                        round_task_id, expected_seq=round_seq
                                     )
-                                if pending_key is not None:
-                                    session.pop_pending(pending_key)
                                 session.engine.emit_delegation_block_verdict(
-                                    _budget_audit_label(item),
-                                    budget_verdict,
-                                    delegation,
+                                    _budget_audit_label(item), verdict, delegation,
                                     extra_credentials=extra_credentials,
                                 )
-                                batch_responses.append(
-                                    _blocked_rpc_error(
-                                        session,
-                                        item.get("id"),
-                                        budget_verdict,
-                                        extra_credentials=extra_credentials,
-                                    )
+                        if verdict is not None:
+                            err = _blocked_rpc_error(
+                                session, item.get("id"), verdict, extra_credentials=extra_credentials
+                            )
+                            if batch is None:
+                                return JSONResponse(
+                                    session.engine.redact_payload(err, extra_credentials=extra_credentials),
+                                    status_code=200,
+                                    headers=resp_headers,
                                 )
-                                continue
-                        outcome = await _forward_single_upstream(
-                            request,
-                            session,
-                            to_forward,
-                            pending_key,
-                            allow_streaming_response=False,
-                            release_lock_on_return=False,
-                            delegation=delegation,
-                            ingress_lease=batch_ingress_lease,
-                            extra_credentials=extra_credentials,
-                            stream_identity=batch_stream_id,
-                        )
-                        if (
-                            isinstance(outcome, Response)
-                            and outcome.status_code in (202, 204)
-                            and not session.is_modern
-                            and pending_key is not None
-                            and session.has_pending(pending_key)
-                        ):
-                            batch_lease_handed_off = True
-                    finally:
-                        if batch_ingress_lease is not None and not batch_lease_handed_off:
-                            await batch_ingress_lease.release_async()
-                    if isinstance(outcome, JSONResponse):
-                        return outcome
-                    if isinstance(outcome, Response):
-                        if outcome.status_code >= 400:
-                            return outcome
-                        continue
-                    if isinstance(outcome, list):
-                        batch_responses.extend(outcome)
-                    elif isinstance(outcome, dict):
-                        batch_responses.append(outcome)
+                            batch.add(err)
+                            continue
 
-                if not batch_responses:
-                    return Response(status_code=202, headers=resp_headers)
-                return JSONResponse(
-                    session.engine.redact_payload(batch_responses, extra_credentials=extra_credentials),
-                    status_code=200,
-                    headers=resp_headers,
-                )
-            finally:
-                session.exit_scope(post_scope)
-                if lock_acquired and not lock_handed_off and session.op_lock.locked():
+                        outcome = await _forward_single_upstream(
+                            request, session, upstream_request, dispatch,
+                            batch=batch, release_lock_on_return=lock_acquired,
+                            delegation=delegation, extra_credentials=extra_credentials,
+                            on_stream_close=release_permit if permit_acquired else None,
+                            stream_identity=session.effective_task_identity(delegation),
+                        )
+                        if isinstance(outcome, StreamingResponse):
+                            keep_pending = True
+                            stream_handed_off = True
+                            return outcome
+                        if (
+                            dispatch is not None and not session.is_modern
+                            and outcome is not None and outcome.status_code in (202, 204)
+                        ):
+                            session.retain_pending_for_resume(dispatch, cfg.session_ttl_s)
+                        if batch is None or isinstance(outcome, JSONResponse):
+                            assert outcome is not None
+                            return outcome
+                    finally:
+                        if dispatch is not None and not keep_pending and dispatch.resume_expiry is None:
+                            session.discard_pending(dispatch)
+
+                assert batch is not None
+                return batch.response(resp_headers)
+        except TimeoutError:
+            return JSONResponse({"error": "upstream_timeout"}, status_code=504, headers=resp_headers)
+        except _LegacyBatchResponseTooLarge:
+            return JSONResponse(
+                _jsonrpc_error_obj(None, -32000, "Upstream batch response exceeds maximum allowed size"),
+                status_code=502,
+                headers=resp_headers,
+            )
+        finally:
+            session.exit_scope(post_scope)
+            if not stream_handed_off:
+                if lock_acquired:
                     session.op_lock.release()
-                if permit_acquired and not permit_handed_off:
-                    _release_permit_once()
+                release_permit()
 
         return JSONResponse({"error": "Session terminated"}, status_code=499)
 
@@ -3502,11 +3324,23 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         active_jtis = delegation.jtis if delegation is not None else session.pinned_jtis
         get_stream_creds = _extract_stream_credentials(request, extra_credentials)
         get_scope = anyio.CancelScope()
+        permit_held = False
+        stream_handed_off = False
+
+        def release_permit() -> None:
+            nonlocal permit_held
+            if permit_held:
+                permit_held = False
+                sessions.release_stream_permit(session)
 
         with get_scope:
             if not session.enter_scope(get_scope, bound_jtis=active_jtis):
                 return JSONResponse({"error": "Session not found"}, status_code=404)
             try:
+                ok, status, message = sessions.acquire_stream_permit(session)
+                if not ok:
+                    return JSONResponse({"error": message}, status_code=status, headers=resp_headers)
+                permit_held = True
                 try:
                     stream_ctx = client.stream(
                         "GET",
@@ -3577,7 +3411,8 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         get_stream_finalized = True
                         with anyio.CancelScope(shield=True):
                             try:
-                                await stream_ctx.__aexit__(None, None, None)
+                                with anyio.move_on_after(cfg.request_timeout_s):
+                                    await stream_ctx.__aexit__(None, None, None)
                             except Exception as exc:
                                 log.warning(
                                     "Upstream GET SSE stream close error: %s",
@@ -3589,6 +3424,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                                 except Exception:
                                     pass
                                 session.exit_scope(stream_scope)
+                                release_permit()
                                 if get_watcher_acquired:
                                     get_watcher_acquired = False
                                     try:
@@ -3621,6 +3457,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                                         frame,
                                         session,
                                         sessions=sessions,
+                                        allow_resume=True,
                                         stream_identity=session.effective_task_identity(delegation),
                                         stream_credentials=get_stream_creds,
                                     )
@@ -3648,20 +3485,27 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         finally:
                             await _finalize_get_stream_once()
 
-                    cleanup_needed = False
-                    return _ManagedStreamingResponse(
+                    response = _ManagedStreamingResponse(
                         sse_get_generator(),
                         on_finalize=_finalize_get_stream_once,
                         status_code=upstream_resp.status_code,
                         media_type="text/event-stream",
                         headers=resp_headers,
                     )
+                    cleanup_needed = False
+                    stream_handed_off = True
+                    return response
                 finally:
                     if cleanup_needed:
-                        with anyio.CancelScope(shield=True):
-                            await stream_ctx.__aexit__(None, None, None)
+                        with anyio.move_on_after(cfg.request_timeout_s, shield=True):
+                            try:
+                                await stream_ctx.__aexit__(None, None, None)
+                            except Exception as exc:
+                                log.warning("Upstream GET SSE close failed: %s", redact_diagnostics(str(exc), credentials))
             finally:
                 session.exit_scope(get_scope)
+                if not stream_handed_off:
+                    release_permit()
 
         return JSONResponse({"error": "Session terminated"}, status_code=499)
 
@@ -3677,8 +3521,6 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             # Cancel active streams/tasks and wait for cleanup BEFORE releasing the session slot.
             with anyio.move_on_after(2.0):
                 await closing.drained_event.wait()
-            await closing.release_all_ingress_leases_async()
-
             if closing.upstream_session_id:
                 upstream_headers = _build_upstream_headers(
                     request,
@@ -3915,7 +3757,11 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 )
 
             try:
-                raw_body = await _read_bounded_body(request, cfg.max_argument_bytes)
+                assert cfg.request_timeout_s is not None
+                request_deadline = asyncio.get_running_loop().time() + cfg.request_timeout_s
+                raw_body = await _read_bounded_body(request, cfg.max_argument_bytes, cfg.request_timeout_s)
+            except TimeoutError:
+                return JSONResponse({"error": "request_body_timeout"}, status_code=408)
             except OverflowError:
                 return JSONResponse(
                     _jsonrpc_error_obj(None, -32600, "Payload exceeds maximum argument size"),
@@ -3967,6 +3813,13 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     status_code=400,
                 )
 
+            if is_batch and len(items) > MAX_LEGACY_BATCH_ITEMS:
+                return JSONResponse(
+                    _jsonrpc_error_obj(None, -32600, "JSON-RPC batch exceeds maximum item count"),
+                    status_code=400,
+                )
+
+            outbound_payloads: list[bytes] = []
             for item in items:
                 ok, err_msg = _validate_jsonrpc_message(item)
                 if not ok:
@@ -3979,6 +3832,13 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         status_code=400,
                     )
                 _strip_reserved_delegation_meta(item)
+                try:
+                    outbound_payloads.append(json.dumps(item, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+                except (ValueError, TypeError):
+                    return JSONResponse(
+                        _jsonrpc_error_obj(None, -32600, "JSON-RPC message cannot be encoded as UTF-8 JSON"),
+                        status_code=400,
+                    )
 
             if _is_modern_request(request, items):
                 if req_session_id is not None:
@@ -4003,7 +3863,8 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 if mismatch_resp is not None:
                     return mismatch_resp
                 assert parsed_modern is not None
-                principal_key = _derive_modern_principal_key(request, verified_del)
+                # The security header check has already verified the configured token, if enabled.
+                principal_key = _derive_modern_principal_key(cfg.proxy_token, verified_del)
                 try:
                     session, created_new = sessions.get_or_create_principal(principal_key)
                 except SessionCapacityError as exc:
@@ -4015,14 +3876,23 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     request,
                     session,
                     items,
+                    outbound_payloads,
                     is_batch=False,
+                    request_deadline=request_deadline,
                     parsed_modern_headers=parsed_modern,
                     delegation=verified_del,
                     extra_credentials=req_secrets,
                 )
                 if created_new and response.status_code >= 400:
-                    sessions.release_principal(principal_key)
+                    sessions.release_principal(principal_key, expected=session)
                 return response
+
+            for item in items:
+                if item.get("method") == "subscriptions/listen":
+                    return JSONResponse(
+                        _jsonrpc_error_obj(item.get("id"), -32600, "subscriptions/listen requires MCP 2026-07-28+"),
+                        status_code=400,
+                    )
 
             created_new = False
             if req_session_id is not None:
@@ -4059,7 +3929,9 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 request,
                 session,
                 items,
+                outbound_payloads,
                 is_batch=is_batch,
+                request_deadline=request_deadline,
                 delegation=verified_del,
                 extra_credentials=req_secrets,
             )

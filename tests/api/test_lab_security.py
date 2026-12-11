@@ -61,7 +61,7 @@ def test_lab_page_uses_generated_name_and_is_deleted(client: TestClient, monkeyp
         return {"final": "ok", "steps": []}
 
     _install_fake(monkeypatch, fake)
-    response = client.post("/lab/run", json=_payload(filename="../../x", path="/tmp/x"))
+    response = client.post("/lab/run", json=_payload())
     assert response.status_code == 200
     assert len(seen) == 1 and not seen[0].exists()
 
@@ -109,10 +109,10 @@ def test_lab_rejects_non_boolean_query_values(client: TestClient, query: str) ->
     assert response.status_code == 422
 
 
-def test_lab_ignores_client_control_fields_and_preserves_hostile_html(
+def test_lab_rejects_client_control_fields_and_preserves_valid_html(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """HTML is written byte-for-byte as text and client paths/IDs are ignored."""
+    """Reject extra fields before execution, then preserve the submitted HTML as text."""
     html = '<script>alert("x")</script> ../ 雪 ' + ("z" * 19900)
     received: list[str] = []
 
@@ -125,6 +125,9 @@ def test_lab_ignores_client_control_fields_and_preserves_hostile_html(
     _install_fake(monkeypatch, fake)
     body = _payload(page_html=html, filename="evil.html", path="../../config.py", scenario_id="A01", url="file:///etc/passwd")
     response = client.post("/lab/run", json=body)
+    assert response.status_code == 422
+    assert not received
+    response = client.post("/lab/run", json=_payload(page_html=html))
     assert response.status_code == 200
     assert response.json()
     assert received == [html]
@@ -188,12 +191,13 @@ def test_lab_concurrent_run_returns_409(client: TestClient, monkeypatch: pytest.
         return {"final": "ok", "steps": []}
 
     _install_fake(monkeypatch, block)
-    with TestClient(api_main.app) as concurrent_client:
-        first_result: list[Any] = []
-        thread = threading.Thread(target=lambda: first_result.append(concurrent_client.post("/lab/run", json=_payload())))
-        thread.start()
+    first_result: list[Any] = []
+    thread = threading.Thread(target=lambda: first_result.append(client.post("/lab/run", json=_payload())))
+    thread.start()
+    try:
         assert entered.wait(5)
-        second = concurrent_client.post("/lab/run", json=_payload())
+        second = client.post("/lab/run", json=_payload())
+    finally:
         release.set()
         thread.join(5)
     assert second.status_code == 409

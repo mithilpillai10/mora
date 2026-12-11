@@ -1,6 +1,17 @@
 import { useEffect } from "react";
 import type { RefObject } from "react";
-import type { EventFrame } from "../types/api";
+import type { EventFrame, LedgerResponse } from "../types/api";
+
+export function ledgerStatus({ chain_status, checkpoint }: LedgerResponse): string {
+  const { verified, anchored_seq, unanchored_tail_events } = checkpoint;
+  let coverage = "unanchored";
+  if (verified && unanchored_tail_events === 0) {
+    coverage = "fully anchored";
+  } else if (anchored_seq !== null && unanchored_tail_events !== null && unanchored_tail_events > 0) {
+    coverage = `anchored #${anchored_seq} · +${unanchored_tail_events} tail`;
+  }
+  return `MCP08 · ${chain_status} · ${coverage}`;
+}
 
 export function pretty(value: unknown): string {
   return JSON.stringify(value, null, 2);

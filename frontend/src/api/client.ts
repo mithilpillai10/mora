@@ -20,7 +20,7 @@ function writeStoredToken(token: string): void {
   }
 }
 
-let bearer = readStoredToken();
+let credential = { token: readStoredToken() };
 let pendingAuth: Promise<void> | undefined;
 let authPrompter: (() => Promise<string>) | undefined;
 
@@ -31,8 +31,9 @@ export function registerAuthPrompter(prompter: () => Promise<string>): () => voi
   };
 }
 
-export function getBearerToken(): string {
-  return bearer;
+function setToken(token: string): void {
+  credential = { token };
+  writeStoredToken(token);
 }
 
 async function askToken(): Promise<void> {
@@ -45,8 +46,7 @@ async function askToken(): Promise<void> {
     .then((token) => {
       const cleaned = token.trim();
       if (!cleaned) throw new Error("Gateway authentication required.");
-      bearer = cleaned;
-      writeStoredToken(cleaned);
+      setToken(cleaned);
     })
     .finally(() => {
       pendingAuth = undefined;
@@ -64,10 +64,10 @@ export async function apiFetch<T = unknown>(
   path: string,
   { body, method = "GET", asText = false }: ApiFetchOptions = {},
 ): Promise<T> {
-  const request = () => {
+  const request = (token: string) => {
     const headers: Record<string, string> = {};
     if (body !== undefined) headers["Content-Type"] = "application/json";
-    if (bearer) headers.Authorization = `Bearer ${bearer}`;
+    if (token) headers.Authorization = `Bearer ${token}`;
     return fetch(path, {
       method,
       mode: "same-origin",
@@ -77,15 +77,22 @@ export async function apiFetch<T = unknown>(
     });
   };
 
-  const original = bearer;
-  let response = await request();
+  const original = credential;
+  let response = await request(original.token);
   if (response.status === 401) {
-    if (bearer === original) {
-      bearer = "";
-      writeStoredToken("");
+    if (pendingAuth) {
+      await pendingAuth;
+    } else if (credential === original) {
+      setToken("");
       await askToken();
     }
-    response = await request();
+    const replacement = credential;
+    if (replacement.token) {
+      response = await request(replacement.token);
+      if (response.status === 401 && credential === replacement) {
+        setToken("");
+      }
+    }
   }
 
   if (!response.ok) {
@@ -136,13 +143,26 @@ export function useEventStream({
     let socket: WebSocket | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
-    function connect() {
+    function scheduleReconnect() {
+      if (stopped) return;
+      onStatusRef.current("Reconnecting");
+      timer = setTimeout(connect, retry);
+      retry = Math.min(30000, retry * 2);
+    }
+
+    async function connect() {
       if (stopped) return;
       const url = new URL("/ws", window.location.href);
       url.protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      if (bearer) url.searchParams.set("token", bearer);
-
-      socket = new WebSocket(url);
+      try {
+        const { ticket } = await apiFetch<{ ticket: string | null }>("/ws/ticket", { method: "POST" });
+        if (stopped) return;
+        if (ticket) url.searchParams.set("ticket", ticket);
+        socket = new WebSocket(url);
+      } catch {
+        scheduleReconnect();
+        return;
+      }
       socket.onopen = () => {
         retry = 1000;
         onStatusRef.current("Live");
@@ -159,15 +179,10 @@ export function useEventStream({
           onFrameRef.current(frame as EventFrame);
         }
       };
-      socket.onclose = () => {
-        if (stopped) return;
-        onStatusRef.current("Reconnecting");
-        timer = setTimeout(connect, retry);
-        retry = Math.min(30000, retry * 2);
-      };
+      socket.onclose = scheduleReconnect;
     }
 
-    connect();
+    void connect();
 
     return () => {
       stopped = true;

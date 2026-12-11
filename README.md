@@ -1,6 +1,8 @@
-# Mora v1.4.0 — Behavior-Based Security Gateway for MCP Agents
+# Mora v1.5.0 — Behavior-Based Security Gateway for MCP Agents
 
 Powered by `tripwire-mcp` and licensed under [Apache-2.0](LICENSE).
+
+Mora v1.5.0 is a hardening-only release following the full five-slice security and reliability audit. It strengthens transport limits, ledger verification and recovery, credential handling, and Workbench isolation.
 
 Mora is a security gateway between an MCP agent and its tool servers. It evaluates tool behavior at the MCP boundary, where calls can be inspected before they reach downstream tools. Decoy tools and canary values expose suspicious behavior; deterministic rules, session taint tracking, and a multi-feature model can allow, alert on, or block calls.
 

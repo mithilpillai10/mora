@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import math
+import os
 from pathlib import Path
 import re
+import stat
 import tomllib
 from typing import Any
 
@@ -107,20 +108,34 @@ def _get_default_decoys() -> list[dict[str, Any]]:
     ]
 
 
+def read_bounded_regular_file(path: Path, limit: int) -> bytes:
+    """Read up to limit + 1 bytes from a validated regular file descriptor."""
+    def is_regular(info: os.stat_result) -> bool:
+        return stat.S_ISREG(info.st_mode) and not (
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        )
+
+    before = path.lstat()
+    if not is_regular(before):
+        raise OSError("Input must be a regular file")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        # Windows has no O_NOFOLLOW in os.open. Reject replaced entries and
+        # reparse points before reading from the handle on either platform.
+        after = path.lstat()
+        if not is_regular(opened) or not is_regular(after) or not (
+            os.path.samestat(before, opened) and os.path.samestat(opened, after)
+        ):
+            raise OSError("Input must be a stable regular file")
+        return stream.read(limit + 1)
+
+
 def _read_policy_toml(policy_path: Path) -> dict[str, Any]:
-    if not policy_path.exists() or not policy_path.is_file():
-        raise PolicyError("Policy file not found")
-
     try:
-        file_size = policy_path.stat().st_size
-    except OSError as exc:
-        raise PolicyError("Could not inspect policy file") from exc
-
-    if file_size > _MAX_POLICY_BYTES:
-        raise PolicyError("Policy file exceeds maximum allowed size of 256 KiB")
-
-    try:
-        raw_bytes = policy_path.read_bytes()
+        raw_bytes = read_bounded_regular_file(policy_path, _MAX_POLICY_BYTES)
+    except FileNotFoundError as exc:
+        raise PolicyError("Policy file not found") from exc
     except OSError as exc:
         raise PolicyError("Could not read policy file") from exc
 
@@ -130,10 +145,10 @@ def _read_policy_toml(policy_path: Path) -> dict[str, Any]:
     try:
         raw_text = raw_bytes.decode(encoding="utf-8-sig")
         data = tomllib.loads(raw_text)
-    except tomllib.TOMLDecodeError as exc:
-        raise PolicyError("Policy file contains invalid TOML syntax") from exc
     except UnicodeDecodeError as exc:
         raise PolicyError("Policy file must be valid UTF-8") from exc
+    except (ValueError, RecursionError) as exc:
+        raise PolicyError("Policy file contains invalid TOML syntax") from exc
 
     if not isinstance(data, dict):
         raise PolicyError("Policy file root must be a table")
@@ -147,9 +162,9 @@ def _read_policy_toml(policy_path: Path) -> dict[str, Any]:
 
 def load_policy(path: str | Path) -> Policy:
     """Load and validate a gateway TOML policy file up to 256 KiB."""
-    policy_path = Path(path).resolve()
+    policy_path = Path(path).absolute()
     data = _read_policy_toml(policy_path)
-    policy_dir = policy_path.parent
+    policy_dir = policy_path.parent.resolve()
 
     # 1. Gateway section
     mode = "enforce"
@@ -459,7 +474,7 @@ def load_policy(path: str | Path) -> Policy:
             tasks.max_input_required_rounds = val
         if "max_task_ttl_s" in tk_sec:
             val = tk_sec["max_task_ttl_s"]
-            if type(val) not in (int, float) or not math.isfinite(float(val)) or float(val) <= 0.0 or float(val) > 86400.0:
+            if type(val) not in (int, float) or not 0 < val <= 86400:
                 raise PolicyError("tasks.max_task_ttl_s must be a finite number in (0, 86400]")
             tasks.max_task_ttl_s = float(val)
 
@@ -529,4 +544,4 @@ def _parse_skills_policy(data: dict[str, Any]) -> SkillsPolicy:
 
 def load_skills_policy(path: str | Path) -> SkillsPolicy:
     """Load the skills section for an offline audit, with no downstream required."""
-    return _parse_skills_policy(_read_policy_toml(Path(path).resolve()))
+    return _parse_skills_policy(_read_policy_toml(Path(path)))

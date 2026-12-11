@@ -133,27 +133,65 @@ def test_valid_bearer_token_authorizes_policy_without_leaking_secret(
     assert TOKEN not in response.text
 
 
-def test_valid_query_token_authorizes_incident_report(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The incident report accepts the documented query-token alternative."""
+def test_incident_report_requires_bearer_header(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     _enable_auth(monkeypatch)
-    monkeypatch.setattr(api_main, "_load_all_incidents", lambda source: [{"id": "INC-1234abcd"}])
+    monkeypatch.setattr(api_main, "_find_incident", lambda incident_id: {"id": incident_id})
     monkeypatch.setattr(api_main, "_generate_markdown_report", lambda incident: "report")
-    response = client.get(f"/incidents/INC-1234abcd/report?format=md&token={TOKEN}")
+    path = "/incidents/INC-1234abcd/report?format=md"
+    assert client.get(path, params={"token": TOKEN}).status_code == 401
+    response = client.get(path, headers={"Authorization": f"Bearer {TOKEN}"})
     assert response.status_code == 200
     assert response.text == "report"
+    assert response.headers["cache-control"] == "no-store"
 
 
-def test_websocket_requires_token_when_auth_enabled(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    """WebSocket clients without a query token are closed with policy code 1008."""
+@pytest.mark.parametrize("query", ["", f"?token={TOKEN}", f"?ticket={TOKEN}"])
+def test_websocket_requires_one_time_ticket(client: TestClient, monkeypatch: pytest.MonkeyPatch, query: str) -> None:
     _enable_auth(monkeypatch)
     with pytest.raises(WebSocketDisconnect) as exc_info:
-        with client.websocket_connect("/ws"):
+        with client.websocket_connect(f"/ws{query}"):
             pass
     assert exc_info.value.code == 1008
 
 
-def test_websocket_accepts_valid_query_token(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A valid query token permits the WebSocket handshake."""
+def test_websocket_accepts_ticket_once(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     _enable_auth(monkeypatch)
-    with client.websocket_connect(f"/ws?token={TOKEN}"):
+    assert client.post("/ws/ticket", params={"token": TOKEN}).status_code == 401
+    response = client.post("/ws/ticket", headers={"Authorization": f"Bearer {TOKEN}"})
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    ticket = response.json()["ticket"]
+    assert ticket != TOKEN
+    with client.websocket_connect(f"/ws?ticket={ticket}"):
         pass
+    with pytest.raises(WebSocketDisconnect) as rejected:
+        with client.websocket_connect(f"/ws?ticket={ticket}"):
+            pass
+    assert rejected.value.code == 1008 and rejected.value.reason == "Unauthorized"
+
+
+def test_websocket_ticket_store_expires_and_evicts(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    _enable_auth(monkeypatch)
+    monkeypatch.setattr(api_main, "_MAX_WS_TICKETS", 2)
+    monkeypatch.setattr(api_main, "time", type("Clock", (), {"monotonic": staticmethod(lambda: now)}))
+    now = 10.0
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    first, second, third = [client.post("/ws/ticket", headers=headers).json()["ticket"] for _ in range(3)]
+    assert tuple(api_main._WS_TICKETS) == (second, third)
+    assert not api_main._consume_websocket_ticket(first, TOKEN)
+    now += api_main._WS_TICKET_TTL
+    assert not api_main._consume_websocket_ticket(second, TOKEN)
+    fresh = client.post("/ws/ticket", headers=headers).json()["ticket"]
+    assert tuple(api_main._WS_TICKETS) == (fresh,)
+
+
+@pytest.mark.parametrize("path", ["/", "/policy", "/fonts/Poppins-Regular.ttf"])
+def test_workbench_security_headers(client: TestClient, path: str) -> None:
+    response = client.get(path)
+    assert response.status_code == 200
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
+    assert "default-src 'self'" in response.headers["content-security-policy"]
+    if path == "/policy":
+        assert response.headers["cache-control"] == "no-store"
