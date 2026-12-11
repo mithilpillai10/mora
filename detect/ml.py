@@ -73,7 +73,8 @@ def _load_bundle() -> dict[str, Any] | None:
             error_val: str | None = None
             try:
                 if not _MODEL_PATH.is_file():
-                    log.info("ML detector disabled: model file is missing at %s", _MODEL_PATH)
+                    error_val = "ML model artifact is missing"
+                    log.error("%s at %s", error_val, _MODEL_PATH)
                 else:
                     raw_bytes = _MODEL_PATH.read_bytes()
                     actual_sha = hashlib.sha256(raw_bytes).hexdigest()
@@ -145,9 +146,13 @@ def _top_contributors(bundle: dict[str, Any], row: np.ndarray, values: dict[str,
 
 def ml_verdict(call: ToolCall, history: list[ToolCall], threshold: float | None = None) -> Verdict:
     """Return the ML verdict with up to three structured feature reasons."""
+    if not in_ml_scope(call.name, call.args):
+        return Verdict(
+            action="allow", detector="ml", reason="Tool is outside the ML v2 training scope", score=0.0,
+        )
     bundle = _load_bundle()
     if bundle is None:
-        if in_ml_scope(call.name, call.args) and _LOAD_ERROR is not None:
+        if _LOAD_ERROR is not None:
             return Verdict(
                 action="block",
                 detector="none",
@@ -155,13 +160,6 @@ def ml_verdict(call: ToolCall, history: list[ToolCall], threshold: float | None 
                 score=0.0,
             )
         return Verdict(action="allow", detector="ml", reason="ML model unavailable; score 0.0", score=0.0)
-    if not in_ml_scope(call.name, call.args):
-        return Verdict(
-            action="allow",
-            detector="ml",
-            reason="Tool is outside the ML v2 training scope",
-            score=0.0,
-        )
     try:
         raw_cutoff = bundle.get("threshold", 0.5) if threshold is None else threshold
         cutoff = _validate_probability(raw_cutoff, "ML threshold")

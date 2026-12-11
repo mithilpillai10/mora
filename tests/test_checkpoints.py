@@ -23,6 +23,7 @@ from typing import Any, AsyncIterator
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from fastapi.testclient import TestClient
+import httpx
 from mcp import ClientSession, StdioServerParameters, stdio_client
 import pytest
 
@@ -424,6 +425,71 @@ def test_webhook_retries_identical_signed_bytes(
     assert sink.delivery_status == {"delivered": 1, "failed": 0, "dropped": 0, "last_error": None}
 
 
+def test_webhook_closes_stream_without_iterating_body(
+    keys: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private = load_private_key(keys[0])
+    record = sign_checkpoint(_body(ed25519_key_id(private.public_key())), private)
+    sink = WebhookCheckpointSink("https://receiver.example.invalid")
+    closed, consumed = Event(), Event()
+
+    class HeaderOnlyResponse(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            consumed.set()
+            yield b"fixture"
+
+        def close(self) -> None:
+            closed.set()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        return httpx.Response(200, headers={"Content-Length": "1073741824"}, stream=HeaderOnlyResponse())
+
+    monkeypatch.setattr(sink, "_create_client", lambda _timeout: httpx.Client(transport=httpx.MockTransport(respond)))
+    sink.append(record)
+    assert closed.is_set()
+    assert not consumed.is_set()
+    assert sink.delivery_status["delivered"] == 1
+
+
+def test_webhook_close_drains_admitted_deliveries(
+    keys: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private = load_private_key(keys[0])
+    body = _body(ed25519_key_id(private.public_key()))
+    records = [sign_checkpoint(body | {"seq": seq}, private) for seq in (1, 2, 3)]
+    sink = WebhookCheckpointSink("https://receiver.example.invalid", timeout=3.0, drain_timeout=2.0)
+    entered, proceed = Event(), Event()
+    delivered = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seq = json.loads(request.content)["seq"]
+        if seq == 1:
+            entered.set()
+            assert proceed.wait(2)
+        delivered.append(seq)
+        return httpx.Response(204)
+
+    monkeypatch.setattr(sink, "_create_client", lambda _timeout: httpx.Client(transport=httpx.MockTransport(respond)))
+    sink.enqueue(records[0])
+    assert entered.wait(1)
+    sink.enqueue(records[1])
+    closer = Thread(target=sink.close)
+    closer.start()
+    try:
+        with sink._ready:
+            assert sink._ready.wait_for(lambda: sink._closing, timeout=1)
+        sink.enqueue(records[2])
+    finally:
+        proceed.set()
+        closer.join(timeout=3)
+    assert not closer.is_alive()
+    assert delivered == [1, 2]
+    assert sink.delivery_status["delivered"] == 2
+    assert sink.delivery_status["failed"] == 0
+    assert sink.delivery_status["dropped"] == 1
+
+
 def test_webhook_can_disable_ambient_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("https_proxy", "http://proxy.example.invalid:8080")
     default = WebhookCheckpointSink("https://receiver.example.invalid")
@@ -448,7 +514,7 @@ def test_webhook_total_deadline_includes_uninterruptible_transport(
     closed = Event()
 
     class StalledClient:
-        def post(self, *args: Any, **kwargs: Any) -> Any:
+        def stream(self, *args: Any, **kwargs: Any) -> Any:
             started.set()
             release.wait(3)
             finished.set()
@@ -870,12 +936,14 @@ def test_webhook_deadline_includes_slow_transport_setup(
     sink = WebhookCheckpointSink("http://127.0.0.1", timeout=0.3, allow_insecure_localhost=True)
     private = load_private_key(keys[0])
     record = sign_checkpoint(_body(ed25519_key_id(private.public_key())), private)
+    setup_calls = []
 
     class Client:
         def close(self) -> None:
             closed.set()
 
     def slow_client(timeout: float) -> Client:
+        setup_calls.append(timeout)
         starting.set()
         assert finish_setup.wait(3)
         return Client()
@@ -887,6 +955,10 @@ def test_webhook_deadline_includes_slow_transport_setup(
             sink.append(record)
         assert starting.is_set()
         assert monotonic() - start < 1.5
+        for _ in range(2):
+            with pytest.raises(CheckpointDeliveryError, match="deadline exceeded"):
+                sink.append(record)
+        assert len(setup_calls) == 1
     finally:
         finish_setup.set()
     assert closed.wait(2)

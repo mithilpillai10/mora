@@ -248,27 +248,11 @@ _WIN_TOKEN_USER = 1
 _WIN_TOKEN_OWNER = 4
 _WIN_ACL_SIZE_INFORMATION = 2
 _WIN_ACCESS_ALLOWED_ACE_TYPE = 0
-_WIN_ACCESS_ALLOWED_OBJECT_ACE_TYPE = 5
-_WIN_INHERIT_ONLY_ACE = 0x08
-_WIN_LOCAL_SYSTEM_SID = 18
+_WIN_ACCESS_DENIED_ACE_TYPE = 1
+_WIN_SYSTEM_AUDIT_ACE_TYPE = 2
+_WIN_LOCAL_SYSTEM_SID = 22
 _WIN_BUILTIN_ADMINISTRATORS_SID = 26
 _WIN_FILE_ALL_ACCESS = 0x001F01FF
-_WIN_SENSITIVE_ACCESS_MASK = (
-    0x0001  # FILE_READ_DATA
-    | 0x0002  # FILE_WRITE_DATA
-    | 0x0004  # FILE_APPEND_DATA
-    | 0x0008  # FILE_READ_EA
-    | 0x0010  # FILE_WRITE_EA
-    | 0x0020  # FILE_EXECUTE
-    | 0x00010000  # DELETE
-    | 0x00040000  # WRITE_DAC
-    | 0x00080000  # WRITE_OWNER
-    | 0x02000000  # MAXIMUM_ALLOWED
-    | 0x10000000  # GENERIC_ALL
-    | 0x20000000  # GENERIC_EXECUTE
-    | 0x40000000  # GENERIC_WRITE
-    | 0x80000000  # GENERIC_READ
-)
 
 
 def _win_open_token():
@@ -439,8 +423,6 @@ def is_windows_private_key_fd_secure(fd: int) -> bool:
     advapi32.GetAclInformation.restype = wintypes.BOOL
     advapi32.GetAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
     advapi32.GetAce.restype = wintypes.BOOL
-    advapi32.EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-    advapi32.EqualSid.restype = wintypes.BOOL
     advapi32.IsValidSid.argtypes = [ctypes.c_void_p]
     advapi32.IsValidSid.restype = wintypes.BOOL
     advapi32.GetLengthSid.argtypes = [ctypes.c_void_p]
@@ -461,13 +443,6 @@ def is_windows_private_key_fd_secure(fd: int) -> bool:
         return False
     finally:
         kernel32.CloseHandle(token)
-
-    allowed_sids = {
-        current_user_sid,
-        token_owner_sid,
-        _win_well_known_sid_bytes(_WIN_LOCAL_SYSTEM_SID),
-        _win_well_known_sid_bytes(_WIN_BUILTIN_ADMINISTRATORS_SID),
-    }
 
     owner_ptr = ctypes.c_void_p()
     dacl_ptr = ctypes.c_void_p()
@@ -491,7 +466,14 @@ def is_windows_private_key_fd_secure(fd: int) -> bool:
         owner_bytes = ctypes.string_at(owner_ptr, owner_len)
         if owner_bytes not in {current_user_sid, token_owner_sid}:
             return False
-        allowed_sids.add(owner_bytes)
+        try:
+            allowed_sids = {
+                owner_bytes,
+                _win_well_known_sid_bytes(_WIN_LOCAL_SYSTEM_SID),
+                _win_well_known_sid_bytes(_WIN_BUILTIN_ADMINISTRATORS_SID),
+            }
+        except OSError:
+            return False
 
         # A NULL DACL grants Everyone full access.
         if not dacl_ptr.value:
@@ -506,22 +488,21 @@ def is_windows_private_key_fd_secure(fd: int) -> bool:
         sid_offset = ACCESS_ALLOWED_ACE.SidStart.offset
         for idx in range(acl_info.AceCount):
             ace_ptr = ctypes.c_void_p()
-            if not advapi32.GetAce(dacl_ptr, idx, ctypes.byref(ace_ptr)):
+            if not advapi32.GetAce(dacl_ptr, idx, ctypes.byref(ace_ptr)) or not ace_ptr.value:
                 return False
             header = ACE_HEADER.from_address(ace_ptr.value)
-            if header.AceFlags & _WIN_INHERIT_ONLY_ACE:
+            if header.AceType in (_WIN_ACCESS_DENIED_ACE_TYPE, _WIN_SYSTEM_AUDIT_ACE_TYPE):
                 continue
-            if header.AceType == _WIN_ACCESS_ALLOWED_ACE_TYPE:
-                ace = ACCESS_ALLOWED_ACE.from_address(ace_ptr.value)
-                if not (ace.Mask & _WIN_SENSITIVE_ACCESS_MASK):
-                    continue
-                ace_sid_ptr = ace_ptr.value + sid_offset
-                if not advapi32.IsValidSid(ace_sid_ptr):
-                    return False
-                ace_sid_bytes = ctypes.string_at(ace_sid_ptr, advapi32.GetLengthSid(ace_sid_ptr))
-                if ace_sid_bytes not in allowed_sids:
-                    return False
-            elif header.AceType == _WIN_ACCESS_ALLOWED_OBJECT_ACE_TYPE:
+            if header.AceType != _WIN_ACCESS_ALLOWED_ACE_TYPE or header.AceSize < sid_offset + 8:
+                return False
+            ace_sid_ptr = ace_ptr.value + sid_offset
+            if not advapi32.IsValidSid(ace_sid_ptr):
+                return False
+            sid_length = advapi32.GetLengthSid(ace_sid_ptr)
+            if not 8 <= sid_length <= header.AceSize - sid_offset:
+                return False
+            ace_sid_bytes = ctypes.string_at(ace_sid_ptr, sid_length)
+            if ace_sid_bytes not in allowed_sids:
                 return False
         return True
     finally:

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 import copy
 from dataclasses import dataclass, field
 import hashlib
@@ -1232,15 +1233,122 @@ def audit_skill_manifest(payload: Any, policy: SkillsPolicy) -> list[dict[str, A
     return records
 
 
+def _read_regular_skill_fd(fd: int, limit: int) -> bytes:
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise SkillIntegrityError("Expected a regular file inside the skill directory")
+        return stream.read(limit + 1)
+
+
+@contextmanager
+def _pin_posix_skill_directory(directory: Path) -> Iterator[Callable[[list[str], int], bytes]]:
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    root_fd = os.open(directory, directory_flags)
+    try:
+        def read(parts: list[str], limit: int) -> bytes:
+            with ExitStack() as stack:
+                parent = root_fd
+                for part in parts[:-1]:
+                    parent = os.open(part, directory_flags, dir_fd=parent)
+                    stack.callback(os.close, parent)
+                fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+                return _read_regular_skill_fd(fd, limit)
+
+        yield read
+    finally:
+        os.close(root_fd)
+
+
+@contextmanager
+def _pin_windows_skill_directory(directory: Path) -> Iterator[Callable[[list[str], int], bytes]]:
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.GetFileType.argtypes = [wintypes.HANDLE]
+    kernel.GetFileType.restype = wintypes.DWORD
+    kernel.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    kernel.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    kernel.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+
+    def open_checked(path: Path, parent: Path | None, *, directory: bool) -> tuple[int, Path]:
+        # Read attributes for directories, read data for files. Open the reparse point
+        # itself, and omit FILE_SHARE_DELETE to pin the opened component against rename.
+        handle = kernel.CreateFileW(
+            str(path), 0x80 if directory else 0x80000000, 0x3, None, 3, 0x02200000, None,
+        )
+        if handle == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if kernel.GetFileType(handle) != 1:  # FILE_TYPE_DISK
+                raise SkillIntegrityError("Expected a disk file or directory inside the skill directory")
+            attributes = (wintypes.DWORD * 2)()  # FILE_ATTRIBUTE_TAG_INFO
+            if not kernel.GetFileInformationByHandleEx(handle, 9, attributes, ctypes.sizeof(attributes)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if attributes[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise SkillIntegrityError("Reparse points are forbidden in skill directory paths")
+            if bool(attributes[0] & stat.FILE_ATTRIBUTE_DIRECTORY) != directory:
+                raise SkillIntegrityError("Unexpected file type in skill directory path")
+            size = kernel.GetFinalPathNameByHandleW(handle, None, 0, 0)
+            if not size:
+                raise ctypes.WinError(ctypes.get_last_error())
+            buffer = ctypes.create_unicode_buffer(size)
+            length = kernel.GetFinalPathNameByHandleW(handle, buffer, size, 0)
+            if not length or length >= size:
+                raise SkillIntegrityError("Cannot resolve the opened skill path")
+            resolved = Path(buffer.value)
+            if parent is not None and str(resolved.parent) != str(parent):
+                raise SkillIntegrityError("Opened skill path is outside its pinned parent directory")
+            return handle, resolved
+        except BaseException:
+            kernel.CloseHandle(handle)
+            raise
+
+    def open_dir(stack: ExitStack, path: Path, parent: Path | None) -> Path:
+        handle, resolved = open_checked(path, parent, directory=True)
+        stack.callback(kernel.CloseHandle, handle)
+        return resolved
+
+    with ExitStack() as stack:
+        root = open_dir(stack, Path(directory.anchor), None)
+        for part in directory.parts[1:]:
+            root = open_dir(stack, root / part, root)
+
+        def read(parts: list[str], limit: int) -> bytes:
+            with ExitStack() as parents:
+                parent = root
+                for part in parts[:-1]:
+                    parent = open_dir(parents, parent / part, parent)
+                handle, _ = open_checked(parent / parts[-1], parent, directory=False)
+                try:
+                    fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+                except BaseException:
+                    kernel.CloseHandle(handle)
+                    raise
+                return _read_regular_skill_fd(fd, limit)
+
+        yield read
+
+
 def audit_skill_directory(directory: Path, policy: SkillsPolicy) -> list[dict[str, Any]]:
     """Build pins and inspect SKILL.md and its frontmatter-declared companion files."""
-    raw_dir = Path(directory)
-    if raw_dir.is_symlink():
-        raise SkillIntegrityError("Skill directory itself must not be a symlink")
-    directory = raw_dir.resolve(strict=True)
-    if not directory.is_dir():
-        raise SkillIntegrityError(f"Expected a directory for skill audit: {directory!s}")
-    name = directory.name
+    directory = Path(os.path.abspath(directory))
+    pin = _pin_windows_skill_directory if os.name == "nt" else _pin_posix_skill_directory
+    with pin(directory) as read:
+        return _audit_pinned_skill(directory.name, policy, read)
+
+
+def _audit_pinned_skill(
+    name: str, policy: SkillsPolicy, read: Callable[[list[str], int], bytes],
+) -> list[dict[str, Any]]:
     base_uri, error = validate_skill_uri(f"skill://{name}", expected_skill_name=name)
     if base_uri is None:
         raise SkillIntegrityError(error)
@@ -1260,28 +1368,12 @@ def audit_skill_directory(directory: Path, policy: SkillsPolicy) -> list[dict[st
         if any(part in ("", ".", "..") for part in parts):
             raise SkillIntegrityError(f"Path traversal or empty segment forbidden in skill directory: {relative_path!r}")
 
-        cur = directory
-        for part in parts:
-            cur = cur / part
-            if cur.is_symlink():
-                raise SkillIntegrityError(f"Symlink is forbidden inside skill directory: {relative_path!r}")
-
-        candidate = cur.resolve(strict=True)
-        if not candidate.is_relative_to(directory) or candidate == directory:
-            raise SkillIntegrityError(f"Expected a regular file inside the skill directory: {relative_path!r}")
-
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
         try:
-            fd = os.open(str(candidate), flags)
-        except OSError as exc:
+            data = read(parts, policy.max_skill_bytes)
+        except (OSError, SkillIntegrityError) as exc:
             raise SkillIntegrityError(
                 f"Cannot open regular file inside skill directory {relative_path!r}: {exc}"
             ) from exc
-        with os.fdopen(fd, "rb") as stream:
-            st = os.fstat(stream.fileno())
-            if not stat.S_ISREG(st.st_mode):
-                raise SkillIntegrityError(f"Expected a regular file inside the skill directory: {relative_path!r}")
-            data = stream.read(policy.max_skill_bytes + 1)
         if len(data) > policy.max_skill_bytes:
             raise SkillIntegrityError(f"{relative_path!r} exceeds max_skill_bytes")
         return data

@@ -2,18 +2,22 @@
 
 from collections.abc import AsyncIterator
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 from threading import Event, Thread, get_ident
 
 from fastapi.testclient import TestClient
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 import httpx
 import pytest
 
 from api import main, workbench_io
 import config
 from tripwire.audit_chain import AuditChainWriter
+from tripwire.checkpoints import CheckpointPublisher, FileCheckpointStore
 
 
 @pytest.fixture(autouse=True)
@@ -127,6 +131,15 @@ def test_incident_cache_reuses_index_and_chain_verification(monkeypatch: pytest.
     }
     writer.audit_path.write_text(json.dumps(event) + "\n", encoding="utf-8")
     writer.append(event)
+    private = Ed25519PrivateKey.generate()
+    key_path = tmp_path / "verify.pem"
+    key_path.write_bytes(private.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
+    ))
+    store = FileCheckpointStore(tmp_path / "checkpoints.jsonl")
+    CheckpointPublisher(store, private).publish(writer.audit_path)
+    monkeypatch.setenv(config.CHECKPOINT_STORE_PATH_ENV, str(store.path))
+    monkeypatch.setenv(config.CHECKPOINT_PUBLIC_KEY_PATH_ENV, str(key_path))
 
     calls = {"index": 0, "verify": 0}
     def track(name, original):
@@ -140,17 +153,55 @@ def test_incident_cache_reuses_index_and_chain_verification(monkeypatch: pytest.
     client = TestClient(main.app)
     assert client.get("/incidents/INC-abcdef01").json()["audit_chain_status"] == "verified"
     assert client.get("/incidents/INC-abcdef01/report?format=md").status_code == 200
-    assert client.get("/audit/ledger").json()["chain_status"] == "verified"
+    audit = client.get("/audit/ledger").json()
+    assert audit["chain_status"] == "verified"
+    assert audit["checkpoint"]["verified"] is True
     assert calls == {"index": 1, "verify": 1}
 
-    raw = writer.audit_path.read_bytes()
-    replacement = tmp_path / "replacement.jsonl"
-    replacement.write_bytes(raw.replace(b"fixture", b"changed"))
-    replacement.replace(writer.audit_path)
+    original = writer.audit_path.stat()
+    with writer.audit_path.open("r+b") as stream:
+        raw = stream.read()
+        stream.seek(0)
+        assert stream.write(raw.replace(b"fixture", b"changed")) == original.st_size
+    os.utime(writer.audit_path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    revision = writer.audit_path.stat()
+    assert (revision.st_ino, revision.st_size, revision.st_mtime_ns) == (
+        original.st_ino, original.st_size, original.st_mtime_ns,
+    )
     response = client.get("/incidents/INC-abcdef01").json()
     assert response["audit_chain_status"] == "failed"
     assert response["reason"] == "changed"
+    audit = client.get("/audit/ledger").json()
+    assert audit["chain_status"] == "failed"
+    assert audit["checkpoint"]["verified"] is False
     assert calls == {"index": 2, "verify": 2}
+
+
+def test_workbench_worker_lock_is_shared_across_temp_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TRIPWIRE_RUNTIME_DIR", raising=False)
+    ledger = tmp_path / "ledger" / "events.jsonl"
+    first_temp = tmp_path / "first-temp"
+    second_temp = tmp_path / "second-temp"
+    first_temp.mkdir()
+    second_temp.mkdir()
+    for var in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(var, str(first_temp))
+    other_env = os.environ | dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(second_temp))
+    probe = [sys.executable, "-c", """
+from pathlib import Path
+import sys
+from api.workbench_io import single_workbench_worker
+with single_workbench_worker(Path(sys.argv[1])):
+    print('lock acquired')
+""", str(ledger)]
+    with workbench_io.single_workbench_worker(ledger):
+        secondary = subprocess.run(probe, env=other_env, capture_output=True, text=True, timeout=20)
+        assert "The Workbench requires one worker per event log" in secondary.stderr
+        assert len(list(ledger.parent.glob(".mora_workbench-*.lock"))) == 1
+    secondary = subprocess.run(probe, env=other_env, capture_output=True, text=True, timeout=20, check=True)
+    assert secondary.stdout.strip() == "lock acquired"
 
 
 def test_workbench_refuses_second_worker_and_serializes_run_routes(monkeypatch: pytest.MonkeyPatch) -> None:

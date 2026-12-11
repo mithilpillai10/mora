@@ -9,6 +9,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 import hashlib
+from io import BytesIO
 from itertools import pairwise
 import json
 import math
@@ -161,11 +162,12 @@ def load_private_key(
     return key
 
 
-def load_public_key(path: Path, *, max_bytes: int | None = None) -> Ed25519PublicKey:
+def load_public_key(path: Path, *, max_bytes: int | None = None, pem: bytes | None = None) -> Ed25519PublicKey:
     """Load an Ed25519 PEM public key."""
     try:
-        with Path(path).open("rb") as stream:
-            pem = stream.read(max_bytes + 1 if max_bytes is not None else -1)
+        if pem is None:
+            with Path(path).open("rb") as stream:
+                pem = stream.read(max_bytes + 1 if max_bytes is not None else -1)
         if max_bytes is not None and len(pem) > max_bytes:
             raise AuditReadLimitError("audit input exceeds the verification byte limit")
         key = serialization.load_pem_public_key(pem)
@@ -400,7 +402,9 @@ class WebhookCheckpointSink:
         self._pending: deque[bytes] = deque()
         self._queue_capacity = queue_capacity
         self._closing = False
+        self._transport_stopped = False
         self._worker: Thread | None = None
+        self._request: Thread | None = None
         self._client_lock = Lock()
         self._active_clients: set[httpx.Client] = set()
         self._active_cancels: set[Event] = set()
@@ -453,7 +457,7 @@ class WebhookCheckpointSink:
                 if not self._pending:
                     return
                 payload = self._pending.popleft()
-            self._record_delivery(self._deliver(payload))
+            self._record_delivery(self._deliver(payload, queued=True))
 
     def _cancel_active_io(self) -> None:
         with self._client_lock:
@@ -474,6 +478,7 @@ class WebhookCheckpointSink:
         if worker is not None:
             worker.join(self._drain_timeout)
         with self._ready:
+            self._transport_stopped = True
             if self._pending:
                 self._outcomes["dropped"] += len(self._pending)
                 self._outcomes["last_error"] = "checkpoint webhook drain deadline exceeded"
@@ -496,13 +501,8 @@ class WebhookCheckpointSink:
         if error is not None:
             raise CheckpointDeliveryError(error)
 
-    def _deliver(self, payload: bytes) -> str | None:
-        with self._ready:
-            if self._closing:
-                return "checkpoint webhook dispatcher closed"
-            cancel_event = Event()
-            with self._client_lock:
-                self._active_cancels.add(cancel_event)
+    def _deliver(self, payload: bytes, *, queued: bool = False) -> str | None:
+        cancel_event = Event()
         deadline = monotonic() + self._timeout
 
         client: httpx.Client | None = None
@@ -532,12 +532,27 @@ class WebhookCheckpointSink:
                         client.close()
 
         request = Thread(target=attempt_delivery, name="checkpoint-webhook-http", daemon=True)
-        try:
-            request.start()
-        except (OSError, RuntimeError):
-            with self._client_lock:
-                self._active_cancels.discard(cancel_event)
-            return "cannot start checkpoint webhook request"
+        while True:
+            with self._ready:
+                if self._transport_stopped or (self._closing and not queued):
+                    return "checkpoint webhook dispatcher closed"
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    return "checkpoint webhook delivery deadline exceeded"
+                previous = self._request
+                if previous is None or not previous.is_alive():
+                    with self._client_lock:
+                        self._active_cancels.add(cancel_event)
+                    try:
+                        request.start()
+                    except (OSError, RuntimeError):
+                        with self._client_lock:
+                            self._active_cancels.discard(cancel_event)
+                        return "cannot start checkpoint webhook request"
+                    self._request = request
+                    break
+            # A timed-out caller leaves its request thread holding the slot until it exits.
+            previous.join(remaining)
 
         request.join(max(0.0, deadline - monotonic()))
         if request.is_alive():
@@ -556,7 +571,7 @@ class WebhookCheckpointSink:
         self, client: httpx.Client, payload: bytes, deadline: float, cancel_event: Event
     ) -> None:
         for attempt in range(3):
-            if cancel_event.is_set() or self._closing:
+            if cancel_event.is_set():
                 raise CheckpointDeliveryError("checkpoint webhook delivery cancelled")
             remaining = deadline - monotonic()
             if remaining <= 0:
@@ -564,7 +579,7 @@ class WebhookCheckpointSink:
             try:
                 self._post(client, payload, remaining)
             except _RetryableDeliveryError:
-                if cancel_event.is_set() or self._closing:
+                if cancel_event.is_set():
                     raise CheckpointDeliveryError("checkpoint webhook delivery cancelled") from None
                 if attempt == 2 and monotonic() < deadline:
                     raise
@@ -576,8 +591,8 @@ class WebhookCheckpointSink:
 
     def _post(self, client: httpx.Client, payload: bytes, timeout: float) -> None:
         try:
-            response = client.post(self._url, content=payload, timeout=httpx.Timeout(timeout))
-            status = response.status_code
+            with client.stream("POST", self._url, content=payload, timeout=httpx.Timeout(timeout)) as response:
+                status = response.status_code
         except (httpx.HTTPError, OSError):
             raise _RetryableDeliveryError("checkpoint webhook delivery failed") from None
         except ValueError:
@@ -651,6 +666,7 @@ def verify_audit_checkpoints(
     log_id: str | None = None,
     require_zero_unanchored: bool = False,
     max_bytes: int | None = None,
+    contents: tuple[bytes, bytes] | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Compare verified local event digests to the independently retained checkpoints."""
     report = _empty_checkpoint_report(log_id)
@@ -660,9 +676,15 @@ def verify_audit_checkpoints(
     try:
         if checkpoint_store_path is None or public_key_path is None:
             raise CheckpointError("checkpoint store and public key are both required")
-        key = load_public_key(public_key_path, max_bytes=max_bytes)
-        store = FileCheckpointStore(checkpoint_store_path)
-        records = _select_checkpoints(store.load_all(max_bytes=max_bytes), key, log_id)
+        if contents is None:
+            key = load_public_key(public_key_path, max_bytes=max_bytes)
+            stored = FileCheckpointStore(checkpoint_store_path).load_all(max_bytes=max_bytes)
+        else:
+            store_bytes, key_bytes = contents
+            key = load_public_key(public_key_path, max_bytes=max_bytes, pem=key_bytes)
+            with BytesIO(store_bytes) as stream:
+                stored = _read_store(stream, max_bytes=max_bytes)
+        records = _select_checkpoints(stored, key, log_id)
         if not records:
             raise CheckpointError("no checkpoints match the requested audit log")
         latest = records[-1]

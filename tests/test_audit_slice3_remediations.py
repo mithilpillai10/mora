@@ -6,6 +6,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
 import time
 from typing import Any
@@ -376,9 +377,7 @@ def test_yaml_frontmatter_strict_escapes_and_inline_map_key_budget() -> None:
     assert over_fm is None and "maximum key count" in over_err
 
 
-def test_audit_skill_directory_rejects_symlink_and_traversal_escapes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_audit_skill_directory_rejects_symlink_and_traversal_escapes(tmp_path: Path) -> None:
     outside = tmp_path / "secret.txt"
     outside.write_text("TOP_SECRET", encoding="utf-8")
 
@@ -402,25 +401,28 @@ def test_audit_skill_directory_rejects_symlink_and_traversal_escapes(
     rep_abs = audit_skill_directory(skill_abs, SkillsPolicy())
     assert rep_abs[0]["reason"] != ""
 
-    # 3. Symlink companion file inside skill dir (real OS symlink, or simulated if host restricts WinError 1314)
+    def link_or_junction(link: Path, target: Path) -> None:
+        try:
+            link.symlink_to(target)
+        except OSError as exc:
+            if os.name != "nt" or exc.winerror != 1314:
+                raise
+            import _winapi
+
+            _winapi.CreateJunction(str(target.parent), str(link))
+
+    # 3. The opened companion must be a regular file reached without links.
     skill_sym = tmp_path / "symhelper"
     skill_sym.mkdir()
     (skill_sym / "SKILL.md").write_text(
         "---\nname: symhelper\ndescription: Clean\nfiles: [link.md]\n---\n# Body\n",
         encoding="utf-8",
     )
-    link_path = skill_sym / "link.md"
-    created_real_symlink = False
-    try:
-        link_path.symlink_to(outside)
-        created_real_symlink = True
-    except OSError:
-        link_path.write_text("placeholder", encoding="utf-8")
-        orig_is_symlink = Path.is_symlink
-        monkeypatch.setattr(Path, "is_symlink", lambda self: True if self == link_path else orig_is_symlink(self))
+    link_or_junction(skill_sym / "link.md", outside)
 
     rep_sym = audit_skill_directory(skill_sym, SkillsPolicy())
-    assert rep_sym[0]["reason"] != "" and any("Symlink" in f for f in rep_sym[0]["findings"])
+    assert rep_sym[0]["reason"] != ""
+    assert any("Cannot open regular file" in finding for finding in rep_sym[0]["findings"])
 
     # 4. CLI audit-skills --skill-dir also returns non-zero on symlink escape
     rc = gateway_main(["audit-skills", "--skill-dir", str(skill_sym), "--json"])
@@ -429,17 +431,11 @@ def test_audit_skill_directory_rejects_symlink_and_traversal_escapes(
     # 5. Symlinked SKILL.md itself rejected
     skill_sym_main = tmp_path / "symmain"
     skill_sym_main.mkdir()
-    main_md = skill_sym_main / "SKILL.md"
-    if created_real_symlink:
-        target_md = tmp_path / "outside_skill.md"
-        target_md.write_text("---\nname: symmain\ndescription: Clean\n---\n# Body\n", encoding="utf-8")
-        main_md.symlink_to(target_md)
-    else:
-        main_md.write_text("---\nname: symmain\ndescription: Clean\n---\n# Body\n", encoding="utf-8")
-        orig_is_symlink2 = Path.is_symlink
-        monkeypatch.setattr(Path, "is_symlink", lambda self: True if self == main_md else orig_is_symlink2(self))
+    target_md = tmp_path / "outside_skill.md"
+    target_md.write_text("---\nname: symmain\ndescription: Clean\n---\n# Body\n", encoding="utf-8")
+    link_or_junction(skill_sym_main / "SKILL.md", target_md)
     rep_main = audit_skill_directory(skill_sym_main, SkillsPolicy())
-    assert "Symlink" in rep_main[0]["reason"]
+    assert "Cannot open regular file" in rep_main[0]["reason"]
 
 
 # ---------------------------------------------------------------------------

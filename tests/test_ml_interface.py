@@ -34,7 +34,7 @@ def test_ml_interface_scores_and_returns_verdict_with_reasons(monkeypatch) -> No
     assert len(verdict.reason.split("contributing features:", 1)[1].split(",")) <= 3
 
 
-def test_missing_model_returns_zero_and_clear_allow(monkeypatch, tmp_path) -> None:
+def test_missing_model_does_not_affect_an_out_of_scope_call(monkeypatch, tmp_path) -> None:
     call = ToolCall("read_file", {"path": "notes.txt"}, "s", "read notes")
     monkeypatch.setattr(detector, "_MODEL_PATH", tmp_path / "missing.joblib")
     monkeypatch.setattr(detector, "_BUNDLE", None)
@@ -42,7 +42,8 @@ def test_missing_model_returns_zero_and_clear_allow(monkeypatch, tmp_path) -> No
     assert detector.ml_score(call, []) == 0.0
     verdict = detector.ml_verdict(call, [])
     assert verdict.action == "allow"
-    assert "unavailable" in verdict.reason
+    assert "outside the ML v2 training scope" in verdict.reason
+    assert detector._LOAD_ATTEMPTED is False
 
 
 def test_ml_stage_skips_tools_outside_training_schema(monkeypatch) -> None:

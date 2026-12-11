@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import inspect
+from io import BytesIO
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ from pathlib import Path
 import posixpath
 import re
 import secrets
+import stat
 import string
 import tempfile
 from threading import Lock
@@ -38,7 +40,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 
 import config
-from api.workbench_io import EventLogTail, recent_records, single_workbench_worker
+from api.workbench_io import EventLogTail, recent_records, recent_stream_records, single_workbench_worker
 import detect.canaries as canaries_mod
 from detect.ml import _load_bundle
 from eval.run_eval import _run_victim
@@ -135,7 +137,7 @@ async def lifespan(app_instance: FastAPI):
                 _WS_TICKETS.clear()
 
 
-app = FastAPI(title="TripWire-MCP API", version="1.4.0", lifespan=lifespan)
+app = FastAPI(title="TripWire-MCP API", version="1.5.0", lifespan=lifespan)
 app.state.gateway_policy = Policy()
 
 # Explicit list of allowed origins
@@ -1751,16 +1753,63 @@ def _extract_incidents_from_events(
     return incidents
 
 
-FileRevision = tuple[int, int, int, int]
+FileRevision = tuple[int, int, int, int, int]
+
+
+def _file_revision(info: os.stat_result) -> FileRevision:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _audit_snapshot(path: Path) -> FileRevision | None:
     """Identify a file revision without opening or creating it."""
     try:
-        info = path.stat()
-        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+        return _file_revision(path.stat())
     except OSError:
         return None
+
+
+@dataclass(frozen=True)
+class _AuditInput:
+    revision: FileRevision | None = None
+    data: bytes | None = None
+    digest: bytes | None = None
+    clipped: bool = False
+    error: str | None = None
+
+
+_AUDIT_CHANGED = "Audit input changed during verification"
+_AUDIT_UNREADABLE = "Audit input is unreadable"
+
+
+def _capture_audit_input(path: Path, limit: int, *, tail: bool = False) -> _AuditInput:
+    """Capture the bounded bytes used for both verification and cache identity."""
+    try:
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode):
+            return _AuditInput(error=_AUDIT_UNREADABLE)
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            revision = _file_revision(info)
+            if not stat.S_ISREG(opened.st_mode) or opened.st_size != info.st_size:
+                return _AuditInput(error=_AUDIT_CHANGED)
+            clipped = opened.st_size > limit
+            if clipped and not tail:
+                return _AuditInput(revision=revision, clipped=True)
+            offset = max(0, opened.st_size - limit) if tail else 0
+            stream.seek(offset)
+            data = stream.read(opened.st_size - offset + 1)
+            if (
+                len(data) != opened.st_size - offset
+                or _file_revision(os.fstat(stream.fileno())) != _file_revision(opened)
+                or _audit_snapshot(path) != revision
+            ):
+                return _AuditInput(error=_AUDIT_CHANGED)
+    except FileNotFoundError:
+        return _AuditInput()
+    except OSError:
+        return _AuditInput(error=_AUDIT_UNREADABLE)
+    return _AuditInput(revision, data, sha256(data).digest(), clipped)
 
 
 def _audit_manifest_body(body: bytearray, server_name: str | None) -> dict[str, Any]:
@@ -1831,7 +1880,9 @@ _AUDIT_REPORTS_LOCK = Lock()
 _MAX_CACHED_AUDIT_REPORTS = 8
 
 
-def _audit_ledger_report(events: Path, *, use_checkpoints: bool) -> dict[str, Any]:
+def _audit_ledger_report(
+    events: Path, *, use_checkpoints: bool, evidence: _AuditInput | None = None,
+) -> dict[str, Any]:
     chain = companion_chain_path(events)
     store_setting = os.getenv(config.CHECKPOINT_STORE_PATH_ENV) if use_checkpoints else None
     key_setting = os.getenv(config.CHECKPOINT_PUBLIC_KEY_PATH_ENV) if use_checkpoints else None
@@ -1842,14 +1893,24 @@ def _audit_ledger_report(events: Path, *, use_checkpoints: bool) -> dict[str, An
     paths = tuple(path for path in (events, chain, store, key) if path is not None)
     limit = config.MAX_OVERVIEW_LOG_BYTES
     with _AUDIT_REPORTS_LOCK:
-        revisions = {path: _audit_snapshot(path) for path in paths}
-        cache_key = (events, chain, store, key, log_id, public_log_id, limit, tuple(revisions.values()))
-        cached = _AUDIT_REPORTS.get(cache_key)
-        if cached is not None:
-            _AUDIT_REPORTS.move_to_end(cache_key)
-            return cached
-        report = _verify_ledger_revision(events, chain, store, key, log_id, public_log_id, limit, revisions)
-        if report["reason"] not in ("Audit input changed during verification", "Audit input is unreadable"):
+        inputs = {path: _capture_audit_input(path, limit) for path in paths}
+        cache_key = (
+            events, chain, store, key, log_id, public_log_id, limit,
+            tuple((item.digest, item.clipped) for item in inputs.values()),
+        )
+        error = next((item.error for item in inputs.values() if item.error), None)
+        if error is None and (
+            any(item.revision != _audit_snapshot(path) for path, item in inputs.items())
+            or (evidence is not None and evidence.digest != inputs[events].digest)
+        ):
+            error = _AUDIT_CHANGED
+        if error is None:
+            cached = _AUDIT_REPORTS.get(cache_key)
+            if cached is not None:
+                _AUDIT_REPORTS.move_to_end(cache_key)
+                return cached
+        report = _verify_ledger_revision(events, chain, store, key, log_id, public_log_id, limit, inputs, error)
+        if report["reason"] not in (_AUDIT_CHANGED, _AUDIT_UNREADABLE):
             _AUDIT_REPORTS[cache_key] = report
             if len(_AUDIT_REPORTS) > _MAX_CACHED_AUDIT_REPORTS:
                 _AUDIT_REPORTS.popitem(last=False)
@@ -1864,7 +1925,8 @@ def _verify_ledger_revision(
     log_id: str,
     public_log_id: str | None,
     limit: int,
-    revisions: dict[Path, FileRevision | None],
+    inputs: dict[Path, _AuditInput],
+    error: str | None,
 ) -> dict[str, Any]:
     configured = store is not None or key is not None
     checkpoint: dict[str, Any] = {
@@ -1887,12 +1949,20 @@ def _verify_ledger_revision(
         "checkpoint": checkpoint,
     }
     limit_reason = "Audit input exceeds the verification byte limit"
-    if any(revision is not None and revision[2] > limit for revision in revisions.values()):
+    if error is not None:
+        report["reason"] = error
+        if error == _AUDIT_UNREADABLE:
+            report["chain_status"] = "failed"
+            if configured:
+                checkpoint.update(verified=False, reason="Checkpoint verification failed")
+        return report
+    if any(item.clipped for item in inputs.values()):
         report["reason"] = limit_reason
         return report
-    if revisions[events] is None or revisions[chain] is None:
+    event_bytes, chain_bytes = inputs[events].data, inputs[chain].data
+    if event_bytes is None or chain_bytes is None:
         report["reason"] = "Audit event log or companion chain is unavailable"
-        if configured or revisions[chain] is not None:
+        if configured or chain_bytes is not None:
             report["chain_status"] = "failed"
             if configured:
                 checkpoint.update(verified=False, reason="Local audit chain is unavailable")
@@ -1901,20 +1971,30 @@ def _verify_ledger_revision(
     hashes: list[str] = []
     checkpoint_result = None
     try:
-        chain_ok, chain_result = _verify_audit_chain(events, chain, hashes=hashes, max_bytes=limit)
-        if configured and chain_ok and store and key and store.is_file() and key.is_file():
-            checkpoint_result = verify_audit_checkpoints(hashes, store, key, log_id=log_id, max_bytes=limit)
+        chain_ok, chain_result = _verify_audit_chain(
+            events, chain, hashes=hashes, max_bytes=limit, contents=(event_bytes, chain_bytes),
+        )
+        if chain_ok and store is not None and key is not None:
+            store_bytes, key_bytes = inputs[store].data, inputs[key].data
+            if store_bytes is not None and key_bytes is not None:
+                checkpoint_result = verify_audit_checkpoints(
+                    hashes, store, key, log_id=log_id, max_bytes=limit, contents=(store_bytes, key_bytes),
+                )
     except AuditReadLimitError:
         report["reason"] = limit_reason
         return report
     except OSError:
-        report.update(chain_status="failed", reason="Audit input is unreadable")
+        report.update(chain_status="failed", reason=_AUDIT_UNREADABLE)
         if configured:
             checkpoint.update(verified=False, reason="Checkpoint verification failed")
         return report
-    if any(revisions[path] != _audit_snapshot(path) for path in revisions):
-        report["reason"] = "Audit input changed during verification"
-        return report
+    for path, before in inputs.items():
+        after = _capture_audit_input(path, limit)
+        if after.error or (after.revision, after.digest, after.clipped) != (
+            before.revision, before.digest, before.clipped,
+        ):
+            report["reason"] = _AUDIT_CHANGED
+            return report
 
     report.update(
         chain_status="verified" if chain_ok else "failed",
@@ -1951,11 +2031,13 @@ _INCIDENT_INDEXES_LOCK = Lock()
 _MAX_CACHED_INCIDENT_INDEXES = 4
 
 
-def _get_incident_index(path: Path, source_type: str, revision: FileRevision) -> _IncidentIndex:
+def _get_incident_index(path: Path, source_type: str, snapshot: _AuditInput) -> _IncidentIndex:
     with _INCIDENT_INDEXES_LOCK:
+        limit = config.MAX_OVERVIEW_LOG_BYTES
+        max_records = config.MAX_OVERVIEW_LOG_LINES
         results = (config.RESULTS_RULES_PATH, config.RESULTS_HYBRID_PATH)
         key = (
-            path, source_type, revision, config.MAX_OVERVIEW_LOG_BYTES, config.MAX_OVERVIEW_LOG_LINES,
+            path, source_type, snapshot.digest, snapshot.clipped, limit, max_records,
             config.SCENARIOS_DIR, *[(result, _audit_snapshot(result)) for result in results],
         )
         cached = _INCIDENT_INDEXES.get(key)
@@ -1963,54 +2045,58 @@ def _get_incident_index(path: Path, source_type: str, revision: FileRevision) ->
             _INCIDENT_INDEXES.move_to_end(key)
             return cached
 
-        events = [event for event in _iter_recent_events(path) if "session_id" in event]
+        assert snapshot.data is not None
+        with BytesIO(snapshot.data) as stream:
+            records = recent_stream_records(stream, max_bytes=limit, max_records=max_records, clipped=snapshot.clipped)
+            events = [event for record in records if (event := _parse_log_event(record)) and "session_id" in event]
         events.reverse()
         incidents = _extract_incidents_from_events(events, source_type, compromised_map=_get_compromised_map())
         by_id: dict[str, dict[str, Any]] = {}
         for incident in incidents:
             by_id.setdefault(incident["id"], incident)
         index = _IncidentIndex(incidents, by_id)
-        if _audit_snapshot(path) == revision:
-            _INCIDENT_INDEXES[key] = index
-            if len(_INCIDENT_INDEXES) > _MAX_CACHED_INCIDENT_INDEXES:
-                _INCIDENT_INDEXES.popitem(last=False)
+        _INCIDENT_INDEXES[key] = index
+        if len(_INCIDENT_INDEXES) > _MAX_CACHED_INCIDENT_INDEXES:
+            _INCIDENT_INDEXES.popitem(last=False)
         return index
 
 
-def _incident_sources(source: str) -> Iterator[tuple[Path, str, FileRevision, _IncidentIndex]]:
+def _incident_sources(source: str) -> Iterator[tuple[Path, str, _AuditInput, _IncidentIndex]]:
     sources = []
     if source in ("all", "benchmark"):
         sources.append((config.HYBRID_EVENTS_PATH, "benchmark"))
     if source in ("all", "live", "lab"):
         sources.append((config.API_EVENTS_PATH, "live_or_lab"))
     for path, source_type in sources:
-        revision = _audit_snapshot(path)
-        if revision is not None:
-            yield path, source_type, revision, _get_incident_index(path, source_type, revision)
+        snapshot = _capture_audit_input(path, config.MAX_OVERVIEW_LOG_BYTES, tail=True)
+        if snapshot.data is not None:
+            yield path, source_type, snapshot, _get_incident_index(path, source_type, snapshot)
 
 
-def _incident_chain_status(path: Path, source_type: str, revision: FileRevision) -> str:
-    report = _audit_ledger_report(path, use_checkpoints=source_type == "live_or_lab")
-    return report["chain_status"] if _audit_snapshot(path) == revision else "unchecked"
+def _incident_chain_status(path: Path, source_type: str, snapshot: _AuditInput) -> str:
+    if snapshot.clipped:
+        return "unchecked"
+    report = _audit_ledger_report(path, use_checkpoints=source_type == "live_or_lab", evidence=snapshot)
+    return report["chain_status"]
 
 
 def _load_all_incidents(source: str = "all") -> list[dict[str, Any]]:
     incidents = []
-    for path, source_type, revision, index in _incident_sources(source):
+    for path, source_type, snapshot, index in _incident_sources(source):
         selected = [incident for incident in index.incidents if source == "all" or incident["source"] == source]
         if selected:
-            status = _incident_chain_status(path, source_type, revision)
+            status = _incident_chain_status(path, source_type, snapshot)
             incidents.extend(dict(incident, audit_chain_status=status) for incident in selected)
     return incidents
 
 
 def _find_incident(incident_id: str) -> dict[str, Any] | None:
-    for path, source_type, revision, index in _incident_sources("all"):
+    for path, source_type, snapshot, index in _incident_sources("all"):
         found = index.by_id.get(incident_id)
         if found is not None:
             return dict(
                 found,
-                audit_chain_status=_incident_chain_status(path, source_type, revision),
+                audit_chain_status=_incident_chain_status(path, source_type, snapshot),
                 timeline=[dict(step, is_incident=step["step"] == found["step"]) for step in found["timeline"]],
             )
     return None

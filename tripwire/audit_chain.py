@@ -5,8 +5,10 @@ from __future__ import annotations
 import base64
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 import errno
 import hashlib
+from io import BytesIO
 import json
 import math
 import os
@@ -21,7 +23,8 @@ from weakref import WeakValueDictionary
 GENESIS_HASH = "0" * 64
 MAX_JSON_NESTING_DEPTH = 64
 _MAX_JSONL_RECORD_BYTES = 8 * 1024 * 1024
-_MAX_JOURNAL_BYTES = _MAX_JSONL_RECORD_BYTES * 2 + 65536
+# Each of the two records expands to four bytes per three input bytes.
+_MAX_JOURNAL_BYTES = 2 * (4 * ((_MAX_JSONL_RECORD_BYTES + 2) // 3)) + 65536
 _HEX64_CHARS = frozenset("0123456789abcdefABCDEF")
 
 
@@ -175,9 +178,12 @@ def _check_json_nesting_depth(raw: str, max_depth: int = MAX_JSON_NESTING_DEPTH)
             depth -= 1
 
 
-def _strict_json_loads(line: bytes) -> Any:
+def _strict_json_loads(line: bytes, *, max_bytes: int = _MAX_JSONL_RECORD_BYTES) -> Any:
     """Decode UTF-8 without accepting ambiguous or non-finite JSON values."""
-    _check_jsonl_size(line)
+    if max_bytes == _MAX_JSONL_RECORD_BYTES:
+        _check_jsonl_size(line)
+    elif len(line) > max_bytes:
+        raise ValueError("JSON input exceeds its byte limit")
     raw = line.decode("utf-8")
     _check_json_nesting_depth(raw)
     try:
@@ -201,12 +207,14 @@ def companion_chain_path(events_path: Path) -> Path:
     return Path(f"{path}.chain.jsonl")
 
 
-def _read_jsonl(path: Path, *, max_bytes: int | None = None) -> tuple[list[Any], tuple[int, str] | None]:
+def _read_jsonl(
+    path: Path, *, max_bytes: int | None = None, data: bytes | None = None,
+) -> tuple[list[Any], tuple[int, str] | None]:
     values: list[Any] = []
     try:
-        if not path.is_file():
+        if data is None and not path.is_file():
             return values, (1, f"audit file missing or not a regular file: {path}")
-        with path.open("rb") as stream:
+        with (path.open("rb") if data is None else BytesIO(data)) as stream:
             for line_no, line in _bounded_jsonl_lines(stream, max_bytes=max_bytes):
                 try:
                     values.append(_strict_json_loads(line))
@@ -226,13 +234,15 @@ def verify_audit_chain(
 
 
 def _verify_audit_chain(
-    events_path: Path, chain_path: Path | None, *, hashes: list[str] | None = None, max_bytes: int | None = None
+    events_path: Path, chain_path: Path | None, *, hashes: list[str] | None = None,
+    max_bytes: int | None = None, contents: tuple[bytes, bytes] | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Optionally collect the digests from the same verified snapshot."""
     events_path = Path(events_path)
     chain_path = Path(chain_path) if chain_path is not None else companion_chain_path(events_path)
-    events, event_error = _read_jsonl(events_path, max_bytes=max_bytes)
-    records, chain_error = _read_jsonl(chain_path, max_bytes=max_bytes)
+    event_bytes, chain_bytes = contents if contents is not None else (None, None)
+    events, event_error = _read_jsonl(events_path, max_bytes=max_bytes, data=event_bytes)
+    records, chain_error = _read_jsonl(chain_path, max_bytes=max_bytes, data=chain_bytes)
     previous = GENESIS_HASH
     verified = 0
     result: dict[str, Any] = {
@@ -314,12 +324,12 @@ def _is_hex64(value: Any) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(ch in _HEX64_CHARS for ch in value)
 
 
-def _read_slice(path: Path, offset: int, length: int | None = None) -> bytes:
+def _read_slice(path: Path, offset: int, length: int) -> bytes:
     if not path.exists():
         return b""
     with path.open("rb") as stream:
         stream.seek(offset)
-        return stream.read(-1 if length is None else length)
+        return stream.read(length)
 
 
 def _truncate_fsync(path: Path, size: int) -> None:
@@ -346,6 +356,25 @@ def _append_fsync(path: Path, data: bytes) -> None:
         os.fsync(stream.fileno())
 
 
+def _fsync_file(path: Path) -> None:
+    with path.open("r+b") as stream:
+        os.fsync(stream.fileno())
+
+
+def _fsync_dir(directory: Path) -> None:
+    if os.name == "posix":
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _remove_journal(journal_path: Path) -> None:
+    journal_path.unlink()
+    _fsync_dir(journal_path.parent)
+
+
 def _write_atomic_journal(journal_path: Path, payload: dict[str, Any]) -> None:
     raw = (_canonical_json(payload) + "\n").encode("ascii")
     tmp = journal_path.parent / f".{journal_path.name}.{secrets.token_hex(8)}.tmp"
@@ -355,34 +384,53 @@ def _write_atomic_journal(journal_path: Path, payload: dict[str, Any]) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(tmp, journal_path)
+        _fsync_dir(journal_path.parent)
     finally:
         tmp.unlink(missing_ok=True)
 
 
-def _read_jsonl_from_offset(path: Path, offset: int) -> tuple[list[tuple[int, bytes, Any]], tuple[int, str] | None]:
-    """Read nonblank strict JSONL records starting at byte offset, returning (start_offset, raw_line, obj)."""
+@dataclass
+class _LedgerPrefix:
+    offset: int = 0
+    digest: Any = field(default_factory=hashlib.sha256)
+
+    def extend(self, data: bytes) -> None:
+        self.offset += len(data)
+        self.digest.update(data)
+
+    def verify(self, stream: BinaryIO) -> _LedgerPrefix:
+        prefix = _LedgerPrefix()
+        while prefix.offset < self.offset:
+            chunk = stream.read(min(self.offset - prefix.offset, 1024 * 1024))
+            if not chunk:
+                raise ValueError("audit ledger shrank unexpectedly; failing closed")
+            prefix.extend(chunk)
+        if prefix.digest.digest() != self.digest.digest():
+            raise ValueError("audit ledger prefix changed; failing closed")
+        return prefix
+
+
+def _read_jsonl_suffix(path: Path, trusted: _LedgerPrefix) -> tuple[list[tuple[int, bytes, Any]], _LedgerPrefix]:
+    """Verify the trusted bytes and parse the remaining records from the same open file."""
     items: list[tuple[int, bytes, Any]] = []
     try:
         if not path.is_file():
-            return items, (1, f"audit file missing or not a regular file: {path}")
+            raise ValueError(f"audit file missing or not a regular file: {path}")
         with path.open("rb") as stream:
-            stream.seek(offset)
-            line_no = 0
-            while True:
-                line_start = stream.tell()
-                line = stream.readline(_MAX_JSONL_RECORD_BYTES + 1)
-                if not line:
-                    break
-                line_no += 1
+            prefix = trusted.verify(stream)
+
+            for line_no, line in enumerate(iter(lambda: stream.readline(_MAX_JSONL_RECORD_BYTES + 1), b""), 1):
+                line_start = prefix.offset
+                prefix.extend(line)
                 if len(line) > _MAX_JSONL_RECORD_BYTES or line.strip():
                     try:
                         obj = _strict_json_loads(line)
                     except ValueError as exc:
-                        return items, (len(items) + 1, f"invalid JSON on line {line_no} of {path}: {exc}")
+                        raise ValueError(f"invalid JSON on line {line_no} of {path}: {exc}") from exc
                     items.append((line_start, line, obj))
     except OSError as exc:
-        return items, (len(items) + 1, f"cannot read {path}: {exc}")
-    return items, None
+        raise ValueError(f"cannot read {path}: {exc}") from exc
+    return items, prefix
 
 
 class AuditChainWriter:
@@ -413,10 +461,8 @@ class AuditChainWriter:
         self._seq = 0
         self._head_hash = GENESIS_HASH
         self._halted_reason: str | None = None
-        self._events_size: int | None = None
-        self._chain_size: int | None = None
-        self._events_ino: int | None = None
-        self._chain_ino: int | None = None
+        self._events_prefix = _LedgerPrefix()
+        self._chain_prefix = _LedgerPrefix()
         self._checkpoint_callback = checkpoint_callback
         self._checkpoint_close = checkpoint_close
         self._checkpoint_interval = checkpoint_interval_events
@@ -432,33 +478,18 @@ class AuditChainWriter:
         with self._lock, interprocess_file_lock(self._lock_path):
             yield
 
-    def _sync_file_stats_locked(self) -> None:
-        if self.audit_path.exists():
-            est = self.audit_path.stat()
-            self._events_size = est.st_size
-            self._events_ino = est.st_ino
-        else:
-            self._events_size = 0
-            self._events_ino = None
-        if self.chain_path.exists():
-            cst = self.chain_path.stat()
-            self._chain_size = cst.st_size
-            self._chain_ino = cst.st_ino
-        else:
-            self._chain_size = 0
-            self._chain_ino = None
-
     def _recover_journal_locked(self) -> bool:
         if not self._journal_path.exists():
             return False
         try:
-            raw = self._journal_path.read_bytes()
+            with self._journal_path.open("rb") as stream:
+                raw = stream.read(_MAX_JOURNAL_BYTES + 1)
         except OSError as exc:
             raise ValueError(f"cannot read audit journal: {exc}") from None
         if len(raw) > _MAX_JOURNAL_BYTES:
             raise ValueError("audit journal exceeds maximum size; failing closed")
         try:
-            journal = _strict_json_loads(raw)
+            journal = _strict_json_loads(raw, max_bytes=_MAX_JOURNAL_BYTES)
         except ValueError as exc:
             raise ValueError(f"corrupt audit journal; failing closed: {exc}") from None
 
@@ -491,6 +522,8 @@ class AuditChainWriter:
             chain_line = base64.b64decode(chain_b64.encode("ascii"), validate=True)
         except (ValueError, UnicodeEncodeError):
             raise ValueError("corrupt audit journal payload; failing closed") from None
+        _check_jsonl_size(event_line)
+        _check_jsonl_size(chain_line)
 
         if (
             hashlib.sha256(event_line).hexdigest() != event_sha
@@ -517,6 +550,15 @@ class AuditChainWriter:
             if parsed_record.get("ts") != parsed_event.get("ts"):
                 raise ValueError("corrupt audit journal timestamp; failing closed")
 
+        for path, prefix, offset in (
+            (self.audit_path, self._events_prefix, e_off), (self.chain_path, self._chain_prefix, c_off),
+        ):
+            if offset < prefix.offset:
+                raise ValueError("audit journal overlaps a verified ledger prefix; failing closed")
+            if prefix.offset:
+                with path.open("rb") as stream:
+                    prefix.verify(stream)
+
         cur_events_size = self.audit_path.stat().st_size if self.audit_path.exists() else 0
         cur_chain_size = self.chain_path.stat().st_size if self.chain_path.exists() else 0
 
@@ -525,8 +567,8 @@ class AuditChainWriter:
                 raise ValueError("audit events modified outside recorded pending journal; failing closed")
             if not (c_off <= cur_chain_size <= c_off + len(chain_line)):
                 raise ValueError("audit chain modified outside recorded pending journal; failing closed")
-            tail_event = _read_slice(self.audit_path, e_off)
-            tail_chain = _read_slice(self.chain_path, c_off)
+            tail_event = _read_slice(self.audit_path, e_off, len(event_line) + 1)
+            tail_chain = _read_slice(self.chain_path, c_off, len(chain_line) + 1)
             if not event_line.startswith(tail_event) or not chain_line.startswith(tail_chain):
                 raise ValueError("audit files diverged from recorded pending journal; failing closed")
             if tail_event == event_line and tail_chain == chain_line:
@@ -545,42 +587,35 @@ class AuditChainWriter:
             if event_line:
                 if cur_events_size != e_off + len(event_line):
                     raise ValueError("audit events modified outside recorded pending journal; failing closed")
-                if _read_slice(self.audit_path, e_off, len(event_line)) != event_line:
+                if _read_slice(self.audit_path, e_off, len(event_line) + 1) != event_line:
                     raise ValueError("audit events diverged from recorded pending journal; failing closed")
             if not (c_off <= cur_chain_size <= c_off + len(chain_line)):
                 raise ValueError("audit chain modified outside recorded pending journal; failing closed")
-            tail_chain = _read_slice(self.chain_path, c_off)
+            tail_chain = _read_slice(self.chain_path, c_off, len(chain_line) + 1)
             if not chain_line.startswith(tail_chain):
                 raise ValueError("audit chain diverged from recorded pending journal; failing closed")
             if tail_chain != chain_line:
                 _truncate_and_append_fsync(self.chain_path, c_off, chain_line)
 
-        self._journal_path.unlink(missing_ok=True)
-        self._events_size = None
-        self._chain_size = None
+        for path in (self.audit_path, self.chain_path):
+            if path.exists():
+                _fsync_file(path)
+        _remove_journal(self._journal_path)
         return True
 
     def _initialize_from_existing(self, allow_backfill: bool) -> None:
         if self.chain_path.exists():
-            ok, info = verify_audit_chain(self.audit_path, self.chain_path)
-            if not ok:
-                raise ValueError(f"cannot append to invalid audit chain: {info['reason']}")
-            self._seq = int(info["verified_events"])
-            self._head_hash = str(info["head_hash"])
-            self._sync_file_stats_locked()
+            self._refresh_head_locked()
             return
 
         if not self.audit_path.exists():
-            self._sync_file_stats_locked()
             return
-        events, error = _read_jsonl(self.audit_path)
-        if error:
-            raise ValueError(f"cannot initialize audit chain: {error[1]}")
+        events, events_prefix = _read_jsonl_suffix(self.audit_path, self._events_prefix)
         if events and not allow_backfill:
             raise ValueError("cannot initialize audit chain for existing events without allow_backfill=True")
         previous = GENESIS_HASH
         lines: list[bytes] = []
-        for seq, event in enumerate(events, 1):
+        for seq, (_, _, event) in enumerate(events, 1):
             if not isinstance(event, dict):
                 raise ValueError(f"cannot initialize audit chain: event {seq} is not an object")
             current = compute_chain_hash(previous, event)
@@ -601,31 +636,30 @@ class AuditChainWriter:
                 os.fsync(stream.fileno())
         self._seq = len(lines)
         self._head_hash = previous
-        self._sync_file_stats_locked()
+        self._events_prefix = events_prefix
+        for line in lines:
+            self._chain_prefix.extend(line)
 
     def _verify_incremental_tail_locked(
         self,
-        events_offset: int,
-        chain_offset: int,
-        start_seq: int,
-        start_hash: str,
         *,
         allow_trailing_event: dict[str, Any] | None = None,
-    ) -> tuple[int, str, tuple[int, bytes] | None]:
-        new_events, e_err = _read_jsonl_from_offset(self.audit_path, events_offset)
-        if e_err:
-            raise ValueError(f"cannot append to invalid audit chain: {e_err[1]}")
-        if self.chain_path.exists():
-            new_records, c_err = _read_jsonl_from_offset(self.chain_path, chain_offset)
-            if c_err:
-                raise ValueError(f"cannot append to invalid audit chain: {c_err[1]}")
-        else:
-            new_records = []
+    ) -> tuple[int, bytes] | None:
+        try:
+            new_events, events_prefix = _read_jsonl_suffix(self.audit_path, self._events_prefix)
+            if self.chain_path.exists():
+                new_records, chain_prefix = _read_jsonl_suffix(self.chain_path, self._chain_prefix)
+            else:
+                new_records, chain_prefix = [], self._chain_prefix
+        except ValueError as exc:
+            raise ValueError(f"cannot append to invalid audit chain: {exc}") from exc
 
         trailing: tuple[int, bytes] | None = None
         if allow_trailing_event is None:
             if len(new_events) != len(new_records):
-                raise ValueError("audit events and companion chain out of sync; failing closed")
+                if len(new_events) > len(new_records):
+                    raise ValueError("audit chain record missing; failing closed")
+                raise ValueError("audit chain contains an extra record; failing closed")
         else:
             if len(new_events) == len(new_records) + 1:
                 t_off, t_line, t_obj = new_events[-1]
@@ -636,8 +670,8 @@ class AuditChainWriter:
             elif len(new_events) != len(new_records):
                 raise ValueError("audit events and companion chain out of sync; failing closed")
 
-        seq = start_seq
-        previous = start_hash
+        seq = self._seq
+        previous = self._head_hash
         for (_, _, event), (_, _, record) in zip(new_events, new_records, strict=True):
             seq += 1
             if not isinstance(event, dict):
@@ -654,7 +688,11 @@ class AuditChainWriter:
             if record.get("event_hash") != expected_hash:
                 raise ValueError(f"cannot append to invalid audit chain: event hash mismatch at sequence {seq}")
             previous = expected_hash
-        return seq, previous, trailing
+        self._seq = seq
+        self._head_hash = previous
+        self._events_prefix = events_prefix
+        self._chain_prefix = chain_prefix
+        return trailing
 
     def _refresh_head_locked(
         self, *, allow_trailing_event: dict[str, Any] | None = None
@@ -663,75 +701,20 @@ class AuditChainWriter:
         chain_exists = self.chain_path.exists()
 
         if not events_exists and not chain_exists:
-            if self._seq != 0:
+            if self._events_prefix.offset or self._chain_prefix.offset:
                 raise ValueError("audit ledger files missing; failing closed")
-            self._sync_file_stats_locked()
             return None
 
         if events_exists and not chain_exists:
-            if allow_trailing_event is not None and self._seq == 0:
-                seq, previous, trailing = self._verify_incremental_tail_locked(
-                    0, 0, 0, GENESIS_HASH, allow_trailing_event=allow_trailing_event
-                )
-                self._seq = seq
-                self._head_hash = previous
-                self._sync_file_stats_locked()
-                return trailing
-            if self._seq == 0 and self.audit_path.stat().st_size == 0:
-                self._sync_file_stats_locked()
-                return None
-            raise ValueError("audit chain missing while events log exists; failing closed")
+            if self._chain_prefix.offset or (
+                allow_trailing_event is None and self.audit_path.stat().st_size != 0
+            ):
+                raise ValueError("audit chain missing while events log exists; failing closed")
 
         if not events_exists and chain_exists:
             raise ValueError("audit events log missing while chain exists; failing closed")
 
-        e_stat = self.audit_path.stat()
-        c_stat = self.chain_path.stat()
-
-        if (
-            allow_trailing_event is None
-            and self._events_size is not None
-            and self._chain_size is not None
-            and e_stat.st_size == self._events_size
-            and c_stat.st_size == self._chain_size
-            and e_stat.st_ino == self._events_ino
-            and c_stat.st_ino == self._chain_ino
-        ):
-            return None
-
-        if (
-            self._events_size is not None
-            and self._chain_size is not None
-            and (e_stat.st_size < self._events_size or c_stat.st_size < self._chain_size)
-        ):
-            raise ValueError("audit ledger shrank unexpectedly; failing closed")
-
-        can_incremental = (
-            self._events_size is not None
-            and self._chain_size is not None
-            and (self._events_ino is None or e_stat.st_ino == self._events_ino)
-            and (self._chain_ino is None or c_stat.st_ino == self._chain_ino)
-        )
-        if can_incremental:
-            assert self._events_size is not None and self._chain_size is not None
-            seq, previous, trailing = self._verify_incremental_tail_locked(
-                self._events_size,
-                self._chain_size,
-                self._seq,
-                self._head_hash,
-                allow_trailing_event=allow_trailing_event,
-            )
-        else:
-            seq, previous, trailing = self._verify_incremental_tail_locked(
-                0, 0, 0, GENESIS_HASH, allow_trailing_event=allow_trailing_event
-            )
-        self._seq = seq
-        self._head_hash = previous
-        self._events_size = e_stat.st_size
-        self._chain_size = c_stat.st_size
-        self._events_ino = e_stat.st_ino
-        self._chain_ino = c_stat.st_ino
-        return trailing
+        return self._verify_incremental_tail_locked(allow_trailing_event=allow_trailing_event)
 
     def _validate_pre_write(self, event: dict[str, Any], event_line: bytes | None = None) -> None:
         if self._halted_reason is not None:
@@ -767,8 +750,8 @@ class AuditChainWriter:
             self._recover_journal_locked()
             self._refresh_head_locked()
             next_seq, event_hash, record, chain_line = self._build_chain_record_and_line(event)
-            events_offset = self.audit_path.stat().st_size if self.audit_path.exists() else 0
-            chain_offset = self.chain_path.stat().st_size if self.chain_path.exists() else 0
+            events_offset = self._events_prefix.offset
+            chain_offset = self._chain_prefix.offset
             journal_payload = {
                 "v": 1,
                 "mode": "pair",
@@ -786,13 +769,14 @@ class AuditChainWriter:
             try:
                 _append_fsync(self.audit_path, event_line)
                 _append_fsync(self.chain_path, chain_line)
+                _remove_journal(self._journal_path)
             except BaseException as exc:
                 self._halted_reason = f"audit chain writer halted after failed append: {exc}"
                 raise
-            self._journal_path.unlink(missing_ok=True)
             self._seq = next_seq
             self._head_hash = event_hash
-            self._sync_file_stats_locked()
+            self._events_prefix.extend(event_line)
+            self._chain_prefix.extend(chain_line)
             if self._checkpoint_callback is not None and (
                 self._seq - self._checkpoint_interval_start >= self._checkpoint_interval
             ):
@@ -806,37 +790,41 @@ class AuditChainWriter:
             if self._halted_reason is not None:
                 raise ValueError(self._halted_reason)
             self._recover_journal_locked()
-            trailing = self._refresh_head_locked(allow_trailing_event=event)
-            next_seq, event_hash, record, chain_line = self._build_chain_record_and_line(event)
-            if trailing is not None:
-                events_offset, event_line = trailing
-            else:
-                events_offset = self.audit_path.stat().st_size if self.audit_path.exists() else 0
-                event_line = b""
-            chain_offset = self.chain_path.stat().st_size if self.chain_path.exists() else 0
-            journal_payload = {
-                "v": 1,
-                "mode": "chain",
-                "seq": next_seq,
-                "prev_hash": self._head_hash,
-                "event_hash": event_hash,
-                "events_offset": events_offset,
-                "chain_offset": chain_offset,
-                "event_line_b64": base64.b64encode(event_line).decode("ascii"),
-                "chain_line_b64": base64.b64encode(chain_line).decode("ascii"),
-                "event_sha256": hashlib.sha256(event_line).hexdigest(),
-                "chain_sha256": hashlib.sha256(chain_line).hexdigest(),
-            }
-            _write_atomic_journal(self._journal_path, journal_payload)
+            trusted = self._seq, self._head_hash, self._events_prefix, self._chain_prefix
             try:
+                trailing = self._refresh_head_locked(allow_trailing_event=event)
+                if trailing is None:
+                    raise ValueError("no trailing audit event for sidecar append")
+                events_offset, event_line = trailing
+                chain_offset = self._chain_prefix.offset
+                next_seq, event_hash, record, chain_line = self._build_chain_record_and_line(event)
+                journal_payload = {
+                    "v": 1,
+                    "mode": "chain",
+                    "seq": next_seq,
+                    "prev_hash": self._head_hash,
+                    "event_hash": event_hash,
+                    "events_offset": events_offset,
+                    "chain_offset": chain_offset,
+                    "event_line_b64": base64.b64encode(event_line).decode("ascii"),
+                    "chain_line_b64": base64.b64encode(chain_line).decode("ascii"),
+                    "event_sha256": hashlib.sha256(event_line).hexdigest(),
+                    "chain_sha256": hashlib.sha256(chain_line).hexdigest(),
+                }
+                _write_atomic_journal(self._journal_path, journal_payload)
+            except BaseException:
+                self._seq, self._head_hash, self._events_prefix, self._chain_prefix = trusted
+                raise
+            try:
+                _fsync_file(self.audit_path)
                 _append_fsync(self.chain_path, chain_line)
+                _remove_journal(self._journal_path)
             except BaseException as exc:
                 self._halted_reason = f"audit chain writer halted after failed sidecar append: {exc}"
                 raise
-            self._journal_path.unlink(missing_ok=True)
             self._seq = next_seq
             self._head_hash = event_hash
-            self._sync_file_stats_locked()
+            self._chain_prefix.extend(chain_line)
             if self._checkpoint_callback is not None and (
                 self._seq - self._checkpoint_interval_start >= self._checkpoint_interval
             ):
@@ -851,8 +839,7 @@ class AuditChainWriter:
             if self._checkpoint_callback is None or self._seq <= self._last_checkpoint_seq:
                 return
             for path in (self.audit_path, self.chain_path):
-                with path.open("r+b") as stream:
-                    os.fsync(stream.fileno())
+                _fsync_file(path)
             self._checkpoint_callback(self.audit_path, self.chain_path)
             self._last_checkpoint_seq = self._seq
             self._checkpoint_interval_start = self._seq

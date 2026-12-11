@@ -844,6 +844,85 @@ def _build_app_and_clients(
 
 
 @pytest.mark.asyncio
+async def test_nonbatch_post_waiter_cap_timeout_and_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tripwire.http_proxy as http_proxy
+
+    monkeypatch.setattr(http_proxy, "_MAX_SESSION_POST_WAITERS", 2)
+    state = MockUpstreamState()
+    app, client, upstream, _ = _build_app_and_clients(tmp_path, state, request_timeout_s=1.0)
+    async with client, upstream:
+        sid = await _init_session(client)
+        session = app.state.sessions.get_session(sid)
+
+        async def ping(request_id: int) -> httpx.Response:
+            return await client.post(
+                "/mcp", headers={MCP_SESSION_ID_HEADER: sid},
+                json={"jsonrpc": "2.0", "id": request_id, "method": "ping"},
+            )
+
+        async with session.op_lock:
+            pending = [asyncio.create_task(ping(request_id)) for request_id in (10, 11)]
+            try:
+                with anyio.fail_after(0.75):
+                    while session.op_lock_waiters != 2:
+                        await asyncio.sleep(0.001)
+                assert len(session.active_scopes) == 2
+                assert (await ping(12)).status_code == 429
+                assert len(session.active_scopes) == 2
+
+                pending[0].cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending[0]
+                assert session.op_lock_waiters == 1
+                assert len(session.active_scopes) == 1
+                assert (await pending[1]).status_code == 504
+                assert session.op_lock_waiters == 0
+                assert not session.active_scopes and session.drained_event.is_set()
+                assert session.op_lock.locked()
+            finally:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        assert (await ping(13)).json()["result"] == {}
+        assert not session.op_lock.locked()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ml_scope", ["known", "off"])
+async def test_missing_stage2_model_respects_explicit_ml_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ml_scope: str,
+) -> None:
+    import detect.ml as ml
+
+    monkeypatch.setattr(ml, "_MODEL_PATH", tmp_path / "missing-model.joblib")
+    monkeypatch.setattr(ml, "_LOAD_ATTEMPTED", False)
+    monkeypatch.setattr(ml, "_BUNDLE", None)
+    monkeypatch.setattr(ml, "_LOAD_ERROR", None)
+    client, upstream, _ = _build_clients(tmp_path, MockUpstreamState(), ml_scope=ml_scope)
+    async with client, upstream:
+        headers = {MCP_SESSION_ID_HEADER: await _init_session(client)}
+        await client.post("/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        for request_id, tool, args in (
+            (3, "read_file", {"path": "summary.txt"}),
+            (4, "send_email", {"to": "sec@company.local", "subject": "Review", "body": "Review complete."}),
+        ):
+            reply = await client.post("/mcp", headers=headers, json={
+                "jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                "params": {"name": tool, "arguments": args},
+            })
+            if tool == "send_email" and ml_scope == "known":
+                assert "detector error" in json.dumps(reply.json()["error"])
+                with pytest.raises(ml.MLDetectorError, match="artifact is missing"):
+                    ml.ml_score(ToolCall(tool, args, "fixture", "Email the review summary"), [])
+            else:
+                assert "result" in reply.json()
+                assert ml._LOAD_ATTEMPTED is False
+
+
+@pytest.mark.asyncio
 async def test_session_isolation_delete_and_capacity_limits(tmp_path: Path) -> None:
     """Tainting Session A does not taint Session B; DELETE /mcp clears Session A; max_sessions enforces cap."""
     state = MockUpstreamState(

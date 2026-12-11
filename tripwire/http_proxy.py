@@ -99,6 +99,7 @@ DEFAULT_MAX_SSE_FRAME_BYTES = 2 * 1024 * 1024  # 2 MiB
 DEFAULT_STREAM_TIMEOUT_S = 300.0
 MAX_UPSTREAM_JSON_BYTES = 16 * 1024 * 1024  # 16 MiB
 MAX_LEGACY_BATCH_ITEMS = 64
+_MAX_SESSION_POST_WAITERS = 16
 MAX_LEGACY_BATCH_RESPONSE_BYTES = MAX_UPSTREAM_JSON_BYTES
 MAX_PENDING_REQUESTS = 1024
 
@@ -545,6 +546,7 @@ class SessionState:
     is_modern: bool = False
     active_streams: int = 0
     op_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    op_lock_waiters: int = 0  # Owned by the proxy event loop.
     pending_lock: threading.RLock = field(default_factory=threading.RLock)
     pending_requests: dict[tuple[str, str | int], PendingRequest] = field(default_factory=dict)
     completed_ingress_leases: list[_IngressBarrierLease] = field(default_factory=list)
@@ -3035,6 +3037,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         outbound_payloads: list[bytes],
         *,
         is_batch: bool,
+        request_deadline: float,
         parsed_modern_headers: _ParsedModernHeaders | None = None,
         delegation: VerifiedDelegation | None = None,
         extra_credentials: frozenset[str] = frozenset(),
@@ -3045,6 +3048,11 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         lock_acquired = False
         permit_acquired = False
         stream_handed_off = False
+
+        async def acquire_post_lock() -> None:
+            nonlocal lock_acquired
+            await session.op_lock.acquire()
+            lock_acquired = True
 
         def release_permit() -> None:
             nonlocal permit_acquired
@@ -3067,6 +3075,8 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
 
         try:
             with post_scope, anyio.fail_after(cfg.request_timeout_s if is_batch else None) as deadline_scope:
+                if not is_batch and not is_subscription and session.op_lock_waiters >= _MAX_SESSION_POST_WAITERS:
+                    return JSONResponse({"error": "Session POST queue is full"}, status_code=429, headers=resp_headers)
                 if not session.enter_scope(post_scope, bound_jtis=delegation.jtis if delegation else ()):
                     return JSONResponse({"error": "Session not found"}, status_code=404)
                 if is_subscription:
@@ -3074,9 +3084,15 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     if not ok:
                         return JSONResponse({"error": message}, status_code=status)
                     permit_acquired = True
+                elif is_batch:
+                    await acquire_post_lock()
                 else:
-                    await session.op_lock.acquire()
-                    lock_acquired = True
+                    session.op_lock_waiters += 1
+                    try:
+                        remaining = request_deadline - asyncio.get_running_loop().time()
+                        await asyncio.wait_for(acquire_post_lock(), timeout=remaining)
+                    finally:
+                        session.op_lock_waiters -= 1
 
                 if session.closed:
                     return JSONResponse({"error": "Session terminated"}, status_code=404)
@@ -3741,6 +3757,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
 
             try:
                 assert cfg.request_timeout_s is not None
+                request_deadline = asyncio.get_running_loop().time() + cfg.request_timeout_s
                 raw_body = await _read_bounded_body(request, cfg.max_argument_bytes, cfg.request_timeout_s)
             except TimeoutError:
                 return JSONResponse({"error": "request_body_timeout"}, status_code=408)
@@ -3860,6 +3877,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     items,
                     outbound_payloads,
                     is_batch=False,
+                    request_deadline=request_deadline,
                     parsed_modern_headers=parsed_modern,
                     delegation=verified_del,
                     extra_credentials=req_secrets,
@@ -3912,6 +3930,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 items,
                 outbound_payloads,
                 is_batch=is_batch,
+                request_deadline=request_deadline,
                 delegation=verified_del,
                 extra_credentials=req_secrets,
             )

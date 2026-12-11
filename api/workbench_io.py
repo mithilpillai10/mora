@@ -8,7 +8,6 @@ import errno
 from hashlib import sha256
 import os
 from pathlib import Path
-import tempfile
 from typing import BinaryIO
 
 from tripwire.audit_chain import _MAX_JSONL_RECORD_BYTES
@@ -22,11 +21,13 @@ _GENERATION_BYTES = 128
 @contextmanager
 def single_workbench_worker(log_path: Path) -> Iterator[None]:
     """Hold the ledger's Workbench lock for the lifetime of one server worker."""
-    # The inspected ledger can be on a read-only volume. Each worker for this
-    # installation shares the host's temporary directory with its peers.
-    identity = os.path.normcase(str(log_path.resolve()))
+    ledger = log_path.resolve()
+    runtime_setting = os.getenv("TRIPWIRE_RUNTIME_DIR")
+    runtime = Path(runtime_setting).resolve() if runtime_setting else ledger.parent
+    runtime.mkdir(parents=True, exist_ok=True)
+    identity = os.path.normcase(str(ledger))
     digest = sha256(os.fsencode(identity)).hexdigest()
-    path = Path(tempfile.gettempdir()) / f"mora-workbench-{digest}.lock"
+    path = runtime / f".mora_workbench-{digest}.lock"
     with path.open("a+b") as lock:
         fd = lock.fileno()
         try:
@@ -49,41 +50,48 @@ def single_workbench_worker(log_path: Path) -> Iterator[None]:
 
 def recent_records(path: Path, *, max_bytes: int, max_records: int) -> Iterator[bytes]:
     """Read newest records first and stop once the caller has enough, or bounds are met."""
-    if max_records <= 0 or max_bytes <= 0:
-        return
     try:
         with path.open("rb") as stream:
-            cursor = stream.seek(0, os.SEEK_END)
-            start = max(0, cursor - max_bytes)
-            count = 0
-            pieces: list[bytes] = []
-            length = 0
-            for _ in range((cursor - start + LOG_CHUNK_BYTES - 1) // LOG_CHUNK_BYTES):
-                end = cursor
-                cursor = max(start, end - LOG_CHUNK_BYTES)
-                stream.seek(cursor)
-                chunk = stream.read(end - cursor)
-                if len(chunk) != end - cursor:
-                    return
-                for index, part in enumerate(reversed(chunk.split(b"\n"))):
-                    if index:
-                        if 0 < length <= MAX_EVENT_RECORD_BYTES:
-                            yield b"".join(reversed(pieces))
-                        if length:
-                            count += 1
-                            if count >= max_records:
-                                return
-                        pieces.clear()
-                        length = 0
-                    length += len(part)
-                    if length <= MAX_EVENT_RECORD_BYTES:
-                        pieces.append(part)
-                    else:
-                        pieces.clear()
-            if start == 0 and 0 < length <= MAX_EVENT_RECORD_BYTES:
-                yield b"".join(reversed(pieces))
+            yield from recent_stream_records(stream, max_bytes=max_bytes, max_records=max_records)
     except OSError:
         return
+
+
+def recent_stream_records(
+    stream: BinaryIO, *, max_bytes: int, max_records: int, clipped: bool = False,
+) -> Iterator[bytes]:
+    """Read bounded recent records from a seekable stream or a captured tail."""
+    if max_records <= 0 or max_bytes <= 0:
+        return
+    cursor = stream.seek(0, os.SEEK_END)
+    start = max(0, cursor - max_bytes)
+    count = 0
+    pieces: list[bytes] = []
+    length = 0
+    for _ in range((cursor - start + LOG_CHUNK_BYTES - 1) // LOG_CHUNK_BYTES):
+        end = cursor
+        cursor = max(start, end - LOG_CHUNK_BYTES)
+        stream.seek(cursor)
+        chunk = stream.read(end - cursor)
+        if len(chunk) != end - cursor:
+            return
+        for index, part in enumerate(reversed(chunk.split(b"\n"))):
+            if index:
+                if 0 < length <= MAX_EVENT_RECORD_BYTES:
+                    yield b"".join(reversed(pieces))
+                if length:
+                    count += 1
+                    if count >= max_records:
+                        return
+                pieces.clear()
+                length = 0
+            length += len(part)
+            if length <= MAX_EVENT_RECORD_BYTES:
+                pieces.append(part)
+            else:
+                pieces.clear()
+    if start == 0 and not clipped and 0 < length <= MAX_EVENT_RECORD_BYTES:
+        yield b"".join(reversed(pieces))
 
 
 class EventLogTail:
