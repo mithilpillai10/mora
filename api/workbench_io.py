@@ -18,16 +18,55 @@ MAX_EVENT_RECORD_BYTES = _MAX_JSONL_RECORD_BYTES
 _GENERATION_BYTES = 128
 
 
+def _canonical_workbench_lock_dir() -> Path:
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        csidl_local_appdata = 0x001C
+        buf = ctypes.create_unicode_buffer(wintypes.MAX_PATH)
+        shell32 = ctypes.WinDLL("shell32")
+        shell32.SHGetFolderPathW.argtypes = [
+            wintypes.HWND,
+            ctypes.c_int,
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+        ]
+        shell32.SHGetFolderPathW.restype = ctypes.c_long
+        hr = shell32.SHGetFolderPathW(None, csidl_local_appdata, None, 0, buf)
+        if hr == 0 and buf.value:
+            lock_dir = Path(buf.value) / "mora" / "locks"
+        else:
+            lock_dir = Path.home() / ".mora" / "locks"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        return lock_dir
+
+    import pwd
+
+    try:
+        home_dir = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        home_dir = Path.home()
+    mora_dir = home_dir / ".mora"
+    mora_dir.mkdir(mode=0o700, exist_ok=True)
+    lock_dir = mora_dir / "locks"
+    lock_dir.mkdir(mode=0o700, exist_ok=True)
+    return lock_dir
+
+
+def _workbench_lock_path(log_path: Path) -> Path:
+    ledger = log_path.resolve()
+    runtime = _canonical_workbench_lock_dir()
+    identity = os.path.normcase(str(ledger))
+    digest = sha256(os.fsencode(identity)).hexdigest()
+    return runtime / f".mora_workbench-{digest}.lock"
+
+
 @contextmanager
 def single_workbench_worker(log_path: Path) -> Iterator[None]:
     """Hold the ledger's Workbench lock for the lifetime of one server worker."""
-    ledger = log_path.resolve()
-    runtime_setting = os.getenv("TRIPWIRE_RUNTIME_DIR")
-    runtime = Path(runtime_setting).resolve() if runtime_setting else ledger.parent
-    runtime.mkdir(parents=True, exist_ok=True)
-    identity = os.path.normcase(str(ledger))
-    digest = sha256(os.fsencode(identity)).hexdigest()
-    path = runtime / f".mora_workbench-{digest}.lock"
+    path = _workbench_lock_path(log_path)
     with path.open("a+b") as lock:
         fd = lock.fileno()
         try:

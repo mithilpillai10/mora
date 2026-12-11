@@ -10,7 +10,8 @@ from dataclasses import dataclass, field
 import hashlib
 import hmac
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import stat
 import threading
@@ -1234,29 +1235,58 @@ def audit_skill_manifest(payload: Any, policy: SkillsPolicy) -> list[dict[str, A
 
 
 def _read_regular_skill_fd(fd: int, limit: int) -> bytes:
-    with os.fdopen(fd, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+    owns_fd = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
             raise SkillIntegrityError("Expected a regular file inside the skill directory")
+        stream = os.fdopen(fd, "rb")
+        owns_fd = False
+    finally:
+        if owns_fd:
+            os.close(fd)
+    with stream:
         return stream.read(limit + 1)
 
 
 @contextmanager
 def _pin_posix_skill_directory(directory: Path) -> Iterator[Callable[[list[str], int], bytes]]:
-    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    root_fd = os.open(directory, directory_flags)
+    anchor_flags = os.O_RDONLY | os.O_DIRECTORY
+    directory_flags = anchor_flags | os.O_NOFOLLOW
+    if os.name != "nt":
+        parts = PurePosixPath(os.path.abspath(directory)).parts
+    elif isinstance(directory, PurePosixPath) and directory.is_absolute():
+        parts = PurePosixPath(posixpath.normpath(str(directory))).parts
+    else:
+        abs_path = Path(os.path.abspath(directory))
+        parts = ("/", *abs_path.parts[1:]) if abs_path.parts else ("/",)
+
+    anchor = parts[0] if parts else "/"
+    segments = parts[1:] if parts else ()
+    if any(seg in ("", ".", "..") for seg in segments):
+        raise SkillIntegrityError(f"Invalid skill directory path segment in {directory!r}")
+
+    cur_fd = os.open(anchor, anchor_flags)
     try:
-        def read(parts: list[str], limit: int) -> bytes:
+        for segment in segments:
+            next_fd = os.open(segment, directory_flags, dir_fd=cur_fd)
+            prev_fd = cur_fd
+            cur_fd = next_fd
+            os.close(prev_fd)
+        root_fd = cur_fd
+
+        def read(rel_parts: list[str], limit: int) -> bytes:
             with ExitStack() as stack:
                 parent = root_fd
-                for part in parts[:-1]:
+                for part in rel_parts[:-1]:
                     parent = os.open(part, directory_flags, dir_fd=parent)
                     stack.callback(os.close, parent)
-                fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+                fd = os.open(rel_parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
                 return _read_regular_skill_fd(fd, limit)
 
         yield read
     finally:
-        os.close(root_fd)
+        os.close(cur_fd)
 
 
 @contextmanager

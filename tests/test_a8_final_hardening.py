@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import stat
 import struct
 from unittest.mock import Mock, call
 
 import pytest
 
-from tripwire import audit_chain, downstream_env
+from tripwire import audit_chain, downstream_env, skills_integrity
 from tripwire.policy import SkillsPolicy
 from tripwire.skills_integrity import SkillIntegrityError, audit_skill_directory
 
@@ -53,7 +55,11 @@ def test_journal_directory_sync_brackets_durable_append(tmp_path: Path, monkeypa
 
     monkeypatch.setattr(audit_chain, "_fsync_dir", record_sync)
     _emit(writer, {"id": "record"})
-    assert calls == [(tmp_path, True, False, False), (tmp_path, False, True, True)]
+    assert calls == [
+        (tmp_path, True, False, False),
+        (tmp_path, True, True, True),
+        (tmp_path, False, True, True),
+    ]
 
 
 @pytest.mark.parametrize("use_sidecar", [False, True])
@@ -156,10 +162,92 @@ def test_posix_skill_reads_use_relative_descriptors_and_reject_fifo(
         patch.setattr(os, "open", capture_open)
         result = audit_skill_directory(skill, SkillsPolicy())[0]
     assert "regular file" in " ".join(result["findings"])
-    assert observed[0] == (skill, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, None)
-    assert [item[0] for item in observed[1:]] == ["SKILL.md", "notes", "summary.txt"]
-    assert all(item[2] is not None for item in observed[1:])
+    root_walk_len = len(skill.parts)
+    assert observed[0] == ("/", os.O_RDONLY | os.O_DIRECTORY, None)
+    assert [item[0] for item in observed[1:root_walk_len]] == list(skill.parts[1:])
+    assert all(
+        item[1] == (os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW) and item[2] is not None
+        for item in observed[1:root_walk_len]
+    )
+    assert [item[0] for item in observed[root_walk_len:]] == ["SKILL.md", "notes", "summary.txt"]
+    assert all(item[2] is not None for item in observed[root_walk_len:])
     assert observed[-1][1] & os.O_NONBLOCK
+
+
+def test_posix_component_walk_rejects_ancestor_symlink_and_closes_fds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    o_directory = getattr(os, "O_DIRECTORY", 0x10000)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0x20000)
+    o_nonblock = getattr(os, "O_NONBLOCK", 0x800)
+    monkeypatch.setattr(os, "O_DIRECTORY", o_directory, raising=False)
+    monkeypatch.setattr(os, "O_NOFOLLOW", o_nofollow, raising=False)
+    monkeypatch.setattr(os, "O_NONBLOCK", o_nonblock, raising=False)
+
+    opened: list[tuple[object, int, int | None, int]] = []
+    closed: list[int] = []
+    next_fd = 100
+
+    def fake_open(path: object, flags: int, *args: object, dir_fd: int | None = None) -> int:
+        nonlocal next_fd
+        if path == "writable":
+            raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+        fd = next_fd
+        next_fd += 1
+        opened.append((path, flags, dir_fd, fd))
+        return fd
+
+    def fake_close(fd: int) -> None:
+        closed.append(fd)
+
+    monkeypatch.setattr(os, "open", fake_open)
+    monkeypatch.setattr(os, "close", fake_close)
+
+    target = PurePosixPath("/srv/writable/skills/review")
+    with pytest.raises(OSError) as exc_info:
+        with skills_integrity._pin_posix_skill_directory(target):
+            pytest.fail("Component walk should fail on symlinked ancestor")
+    assert exc_info.value.errno == errno.ELOOP
+    assert opened == [
+        ("/", os.O_RDONLY | o_directory, None, 100),
+        ("srv", os.O_RDONLY | o_directory | o_nofollow, 100, 101),
+    ]
+    assert closed == [100, 101]
+
+
+def test_read_regular_skill_fd_rejects_directory_without_fdopen_or_fd_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    closed: list[int] = []
+
+    def fake_fstat(_fd: int) -> os.stat_result:
+        return os.stat_result((stat.S_IFDIR | 0o755, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+
+    def forbid_fdopen(*args: object, **kwargs: object) -> object:
+        pytest.fail("os.fdopen must not be called before verifying S_ISREG")
+
+    monkeypatch.setattr(os, "fstat", fake_fstat)
+    monkeypatch.setattr(os, "fdopen", forbid_fdopen)
+    monkeypatch.setattr(os, "close", closed.append)
+
+    with pytest.raises(SkillIntegrityError, match="regular file"):
+        skills_integrity._read_regular_skill_fd(42, 1024)
+    assert closed == [42]
+
+    closed.clear()
+    monkeypatch.setattr(
+        os,
+        "fstat",
+        lambda _fd: os.stat_result((stat.S_IFREG | 0o644, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+    )
+
+    def failing_fdopen(*args: object, **kwargs: object) -> object:
+        raise OSError("fdopen failed")
+
+    monkeypatch.setattr(os, "fdopen", failing_fdopen)
+    with pytest.raises(OSError, match="fdopen failed"):
+        skills_integrity._read_regular_skill_fd(43, 1024)
+    assert closed == [43]
 
 
 def test_skill_directory_rejects_linked_companion_directory(tmp_path: Path) -> None:

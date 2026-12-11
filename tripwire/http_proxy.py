@@ -3074,8 +3074,9 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             return None
 
         try:
-            with post_scope, anyio.fail_after(cfg.request_timeout_s if is_batch else None) as deadline_scope:
-                if not is_batch and not is_subscription and session.op_lock_waiters >= _MAX_SESSION_POST_WAITERS:
+            remaining_for_batch = max(0.0, request_deadline - asyncio.get_running_loop().time())
+            with post_scope, anyio.fail_after(remaining_for_batch if is_batch else None) as deadline_scope:
+                if not is_subscription and session.op_lock_waiters >= _MAX_SESSION_POST_WAITERS:
                     return JSONResponse({"error": "Session POST queue is full"}, status_code=429, headers=resp_headers)
                 if not session.enter_scope(post_scope, bound_jtis=delegation.jtis if delegation else ()):
                     return JSONResponse({"error": "Session not found"}, status_code=404)
@@ -3084,12 +3085,12 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     if not ok:
                         return JSONResponse({"error": message}, status_code=status)
                     permit_acquired = True
-                elif is_batch:
-                    await acquire_post_lock()
                 else:
                     session.op_lock_waiters += 1
                     try:
                         remaining = request_deadline - asyncio.get_running_loop().time()
+                        if remaining <= 0:
+                            raise TimeoutError("Request deadline exceeded")
                         await asyncio.wait_for(acquire_post_lock(), timeout=remaining)
                     finally:
                         session.op_lock_waiters -= 1

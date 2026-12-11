@@ -619,3 +619,101 @@ def test_h7w1_read_events_bounded_deque_and_strict_jsonl(
     with pytest.raises(ValueError):
         read_events(limit=2)
 
+
+def test_h7_final2_ledger_dir_fsync_before_journal_unlink_on_append_and_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tripwire.audit_chain as audit_chain_mod
+
+    events = tmp_path / "append_sync.jsonl"
+    writer = AuditChainWriter(events)
+    calls: list[tuple[Path, bool, bool, bool]] = []
+    real_fsync_dir = audit_chain_mod._fsync_dir
+
+    def record_sync(directory: Path) -> None:
+        calls.append(
+            (directory, writer._journal_path.exists(), writer.audit_path.exists(), writer.chain_path.exists())
+        )
+        real_fsync_dir(directory)
+
+    monkeypatch.setattr(audit_chain_mod, "_fsync_dir", record_sync)
+    ev = {"id": "app-1", "ts": "2026-12-10T00:00:00Z", "type": "task_start", "session_id": "sync"}
+    events.write_text(json.dumps(ev) + "\n", encoding="utf-8")
+    writer.append(ev)
+    assert calls == [
+        (tmp_path, True, True, False),
+        (tmp_path, True, True, True),
+        (tmp_path, False, True, True),
+    ]
+
+    # Crash during first pair append before chain_path creation -> recovery syncs ledger parent before unlink.
+    monkeypatch.undo()
+    rec_events = tmp_path / "recover_sync.jsonl"
+    rec_writer = AuditChainWriter(rec_events)
+    real_append = audit_chain_mod._append_fsync
+
+    def fail_chain_create(path: Path, data: bytes) -> None:
+        if path == rec_writer.chain_path:
+            raise OSError("crash before chain create")
+        real_append(path, data)
+
+    monkeypatch.setattr(audit_chain_mod, "_append_fsync", fail_chain_create)
+    with pytest.raises(OSError, match="crash before chain create"):
+        rec_writer.emit_event({"id": "r-1"}, b'{"id":"r-1"}\n')
+    assert rec_writer._journal_path.exists()
+    assert rec_writer.audit_path.exists()
+    assert not rec_writer.chain_path.exists()
+
+    monkeypatch.undo()
+    rec_calls: list[tuple[Path, bool, bool, bool]] = []
+
+    def record_recovery_sync(directory: Path) -> None:
+        rec_calls.append(
+            (directory, rec_writer._journal_path.exists(), rec_writer.audit_path.exists(), rec_writer.chain_path.exists())
+        )
+        real_fsync_dir(directory)
+
+    monkeypatch.setattr(audit_chain_mod, "_fsync_dir", record_recovery_sync)
+    AuditChainWriter(rec_events)
+    assert rec_calls == [
+        (tmp_path, True, True, True),
+        (tmp_path, False, True, True),
+    ]
+
+
+def test_h7_final2_active_ledger_byte_ceiling_fails_closed(tmp_path: Path) -> None:
+    from tripwire.audit_chain import AuditChainError
+
+    events = tmp_path / "bounded.jsonl"
+    writer = AuditChainWriter(events, max_active_ledger_bytes=220)
+    first_event = {"id": "b-1", "ts": "2026-12-10T00:00:00Z", "session_id": "s", "type": "task_start"}
+    first_line = (json.dumps(first_event) + "\n").encode("ascii")
+    writer.emit_event(first_event, first_line)
+
+    second_event = {
+        "id": "b-2",
+        "ts": "2026-12-10T00:00:01Z",
+        "session_id": "s",
+        "type": "task_end",
+        "payload": "x" * 160,
+    }
+    second_line = (json.dumps(second_event) + "\n").encode("ascii")
+    with pytest.raises(AuditChainError, match="rotation is required"):
+        writer.emit_event(second_event, second_line)
+    assert not writer._journal_path.exists()
+    ok, summary = verify_audit_chain(events)
+    assert ok is True and summary["verified_events"] == 1
+
+    # Also fail closed on sidecar append path when active ledger or sidecar would exceed the ceiling.
+    events2 = tmp_path / "bounded_append.jsonl"
+    writer2 = AuditChainWriter(events2, max_active_ledger_bytes=220)
+    ev_a1 = {"id": "a-1", "ts": "2026-12-10T00:00:00Z", "type": "task_start", "session_id": "s"}
+    events2.write_text(json.dumps(ev_a1) + "\n", encoding="utf-8")
+    writer2.append(ev_a1)
+    ev_a2 = {"id": "a-2", "ts": "2026-12-10T00:00:01Z", "type": "task_end", "session_id": "s", "payload": "y" * 160}
+    with events2.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(ev_a2) + "\n")
+    with pytest.raises(AuditChainError, match="rotation is required"):
+        writer2.append(ev_a2)
+    assert not writer2._journal_path.exists()
+

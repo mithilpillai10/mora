@@ -177,18 +177,30 @@ def test_incident_cache_reuses_index_and_chain_verification(monkeypatch: pytest.
     assert calls == {"index": 2, "verify": 2}
 
 
-def test_workbench_worker_lock_is_shared_across_temp_directories(
+def test_workbench_worker_lock_is_shared_across_temp_and_runtime_directories(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("TRIPWIRE_RUNTIME_DIR", raising=False)
     ledger = tmp_path / "ledger" / "events.jsonl"
     first_temp = tmp_path / "first-temp"
     second_temp = tmp_path / "second-temp"
-    first_temp.mkdir()
-    second_temp.mkdir()
+    first_runtime = tmp_path / "first-runtime"
+    second_runtime = tmp_path / "second-runtime"
+    for directory in (first_temp, second_temp, first_runtime, second_runtime):
+        directory.mkdir()
     for var in ("TMPDIR", "TEMP", "TMP"):
         monkeypatch.setenv(var, str(first_temp))
-    other_env = os.environ | dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(second_temp))
+    monkeypatch.setenv("TRIPWIRE_RUNTIME_DIR", str(first_runtime))
+
+    expected_lock = workbench_io._workbench_lock_path(ledger)
+    assert expected_lock.parent != ledger.parent
+    assert expected_lock.parent != first_runtime
+    assert expected_lock.parent != first_temp
+
+    other_env = (
+        os.environ
+        | dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(second_temp))
+        | {"TRIPWIRE_RUNTIME_DIR": str(second_runtime)}
+    )
     probe = [sys.executable, "-c", """
 from pathlib import Path
 import sys
@@ -197,11 +209,31 @@ with single_workbench_worker(Path(sys.argv[1])):
     print('lock acquired')
 """, str(ledger)]
     with workbench_io.single_workbench_worker(ledger):
+        assert expected_lock.exists()
+        assert not ledger.parent.exists()
         secondary = subprocess.run(probe, env=other_env, capture_output=True, text=True, timeout=20)
         assert "The Workbench requires one worker per event log" in secondary.stderr
-        assert len(list(ledger.parent.glob(".mora_workbench-*.lock"))) == 1
     secondary = subprocess.run(probe, env=other_env, capture_output=True, text=True, timeout=20, check=True)
     assert secondary.stdout.strip() == "lock acquired"
+    assert not ledger.parent.exists()
+
+
+def test_workbench_worker_lock_does_not_write_inside_readonly_ledger_dir(tmp_path: Path) -> None:
+    ro_dir = tmp_path / "readonly_ledger"
+    ro_dir.mkdir()
+    ledger = ro_dir / "events.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    if os.name != "nt":
+        ro_dir.chmod(0o555)
+    try:
+        with workbench_io.single_workbench_worker(ledger):
+            lock_path = workbench_io._workbench_lock_path(ledger)
+            assert lock_path.exists()
+            assert lock_path.parent != ro_dir
+            assert list(ro_dir.glob("*.lock")) == []
+    finally:
+        if os.name != "nt":
+            ro_dir.chmod(0o755)
 
 
 def test_workbench_refuses_second_worker_and_serializes_run_routes(monkeypatch: pytest.MonkeyPatch) -> None:

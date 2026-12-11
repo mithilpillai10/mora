@@ -5744,3 +5744,70 @@ async def test_http_extension_boundaries_reject_incomplete_cancel_and_nested_tas
                     assert response.status_code == 502 and response.json()["error"]["code"] == -32003
                 else:
                     assert response.status_code == 200 and response.json()["result"] == payload
+
+
+@pytest.mark.asyncio
+async def test_legacy_batch_post_waiter_cap_remaining_deadline_and_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tripwire.http_proxy as http_proxy
+
+    monkeypatch.setattr(http_proxy, "_MAX_SESSION_POST_WAITERS", 2)
+    state = MockUpstreamState()
+    app, client, upstream, _ = _build_app_and_clients(tmp_path, state, request_timeout_s=0.4)
+    async with client, upstream:
+        sid = await _init_session(client)
+        session = app.state.sessions.get_session(sid)
+
+        async def send_batch(request_id: int) -> httpx.Response:
+            return await client.post(
+                "/mcp",
+                headers={MCP_SESSION_ID_HEADER: sid},
+                json=[{"jsonrpc": "2.0", "id": request_id, "method": "ping"}],
+            )
+
+        async with session.op_lock:
+            pending = [asyncio.create_task(send_batch(request_id)) for request_id in (10, 11)]
+            try:
+                with anyio.fail_after(0.75):
+                    while session.op_lock_waiters != 2:
+                        await asyncio.sleep(0.001)
+                assert len(session.active_scopes) == 2
+                assert (await send_batch(12)).status_code == 429
+                assert len(session.active_scopes) == 2
+                assert session.op_lock_waiters == 2
+
+                pending[0].cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending[0]
+                assert session.op_lock_waiters == 1
+                assert len(session.active_scopes) == 1
+                assert (await pending[1]).status_code == 504
+                assert session.op_lock_waiters == 0
+                assert not session.active_scopes and session.drained_event.is_set()
+                assert session.op_lock.locked()
+            finally:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        # Remaining request deadline from request receipt applies across body read + upstream wait.
+        async def slow_batch_body():
+            yield b'[{"jsonrpc":"2.0","id":20,'
+            await asyncio.sleep(0.25)
+            yield b'"method":"ping"}]'
+
+        real_send = upstream.send
+
+        async def slow_upstream_send(*args: Any, **kwargs: Any) -> httpx.Response:
+            await asyncio.sleep(0.25)
+            return await real_send(*args, **kwargs)
+
+        monkeypatch.setattr(upstream, "send", slow_upstream_send)
+        delayed = await client.post(
+            "/mcp",
+            headers={MCP_SESSION_ID_HEADER: sid, "Content-Type": "application/json"},
+            content=slow_batch_body(),
+        )
+        assert delayed.status_code == 504
+        assert not session.op_lock.locked()

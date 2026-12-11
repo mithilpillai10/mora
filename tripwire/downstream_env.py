@@ -468,6 +468,7 @@ def is_windows_private_key_fd_secure(fd: int) -> bool:
             return False
         try:
             allowed_sids = {
+                current_user_sid,
                 owner_bytes,
                 _win_well_known_sid_bytes(_WIN_LOCAL_SYSTEM_SID),
                 _win_well_known_sid_bytes(_WIN_BUILTIN_ADMINISTRATORS_SID),

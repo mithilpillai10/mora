@@ -22,6 +22,7 @@ from weakref import WeakValueDictionary
 
 GENESIS_HASH = "0" * 64
 MAX_JSON_NESTING_DEPTH = 64
+DEFAULT_MAX_ACTIVE_LEDGER_BYTES = 32 * 1024 * 1024
 _MAX_JSONL_RECORD_BYTES = 8 * 1024 * 1024
 # Each of the two records expands to four bytes per three input bytes.
 _MAX_JOURNAL_BYTES = 2 * (4 * ((_MAX_JSONL_RECORD_BYTES + 2) // 3)) + 65536
@@ -100,6 +101,10 @@ def interprocess_file_lock(lock_path: Path, *, timeout: float = 10.0) -> Iterato
                 finally:
                     path_lock.depth = 0
                     fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+class AuditChainError(ValueError):
+    """Fail-closed audit chain integrity or capacity error."""
 
 
 class AuditReadLimitError(ValueError):
@@ -370,6 +375,15 @@ def _fsync_dir(directory: Path) -> None:
             os.close(fd)
 
 
+def _fsync_parent_dirs(*paths: Path) -> None:
+    seen: set[Path] = set()
+    for path in paths:
+        parent = path.parent
+        if parent not in seen:
+            seen.add(parent)
+            _fsync_dir(parent)
+
+
 def _remove_journal(journal_path: Path) -> None:
     journal_path.unlink()
     _fsync_dir(journal_path.parent)
@@ -448,15 +462,19 @@ class AuditChainWriter:
         checkpoint_callback: Callable[[Path, Path], object] | None = None,
         checkpoint_interval_events: int = 100,
         checkpoint_close: Callable[[], None] | None = None,
+        max_active_ledger_bytes: int = DEFAULT_MAX_ACTIVE_LEDGER_BYTES,
     ) -> None:
         if checkpoint_callback is not None and (
             type(checkpoint_interval_events) is not int or checkpoint_interval_events < 1
         ):
             raise ValueError("checkpoint interval must be a positive integer")
+        if type(max_active_ledger_bytes) is not int or max_active_ledger_bytes < 1:
+            raise ValueError("max_active_ledger_bytes must be a positive integer")
         self.audit_path = Path(audit_path)
         self.chain_path = companion_chain_path(self.audit_path)
         self._lock_path = Path(f"{self.audit_path}.lock")
         self._journal_path = Path(f"{self.audit_path}.journal")
+        self.max_active_ledger_bytes = max_active_ledger_bytes
         self._lock = threading.RLock()
         self._seq = 0
         self._head_hash = GENESIS_HASH
@@ -600,6 +618,7 @@ class AuditChainWriter:
         for path in (self.audit_path, self.chain_path):
             if path.exists():
                 _fsync_file(path)
+        _fsync_parent_dirs(self.audit_path, self.chain_path)
         _remove_journal(self._journal_path)
         return True
 
@@ -634,6 +653,7 @@ class AuditChainWriter:
                 stream.writelines(lines)
                 stream.flush()
                 os.fsync(stream.fileno())
+            _fsync_dir(self.chain_path.parent)
         self._seq = len(lines)
         self._head_hash = previous
         self._events_prefix = events_prefix
@@ -741,6 +761,25 @@ class AuditChainWriter:
         _check_jsonl_size(line)
         return next_seq, event_hash, record, line
 
+    def _check_active_ledger_bounds_locked(
+        self,
+        *,
+        extra_events_bytes: int = 0,
+        extra_chain_bytes: int = 0,
+    ) -> None:
+        events_size = self.audit_path.stat().st_size if self.audit_path.exists() else 0
+        if events_size + extra_events_bytes > self.max_active_ledger_bytes:
+            raise AuditChainError(
+                f"active audit ledger {self.audit_path} exceeds max_active_ledger_bytes "
+                f"({self.max_active_ledger_bytes}); rotation is required"
+            )
+        chain_size = self.chain_path.stat().st_size if self.chain_path.exists() else 0
+        if chain_size + extra_chain_bytes > self.max_active_ledger_bytes:
+            raise AuditChainError(
+                f"active audit sidecar {self.chain_path} exceeds max_active_ledger_bytes "
+                f"({self.max_active_ledger_bytes}); rotation is required"
+            )
+
     def emit_event(self, event: dict[str, Any], event_line: bytes) -> dict[str, Any]:
         """Atomically journal and append both the event JSONL line and its companion chain record."""
         self._validate_pre_write(event, event_line)
@@ -748,8 +787,13 @@ class AuditChainWriter:
             if self._halted_reason is not None:
                 raise ValueError(self._halted_reason)
             self._recover_journal_locked()
+            self._check_active_ledger_bounds_locked()
             self._refresh_head_locked()
             next_seq, event_hash, record, chain_line = self._build_chain_record_and_line(event)
+            self._check_active_ledger_bounds_locked(
+                extra_events_bytes=len(event_line),
+                extra_chain_bytes=len(chain_line),
+            )
             events_offset = self._events_prefix.offset
             chain_offset = self._chain_prefix.offset
             journal_payload = {
@@ -769,6 +813,7 @@ class AuditChainWriter:
             try:
                 _append_fsync(self.audit_path, event_line)
                 _append_fsync(self.chain_path, chain_line)
+                _fsync_parent_dirs(self.audit_path, self.chain_path)
                 _remove_journal(self._journal_path)
             except BaseException as exc:
                 self._halted_reason = f"audit chain writer halted after failed append: {exc}"
@@ -792,12 +837,14 @@ class AuditChainWriter:
             self._recover_journal_locked()
             trusted = self._seq, self._head_hash, self._events_prefix, self._chain_prefix
             try:
+                self._check_active_ledger_bounds_locked()
                 trailing = self._refresh_head_locked(allow_trailing_event=event)
                 if trailing is None:
                     raise ValueError("no trailing audit event for sidecar append")
                 events_offset, event_line = trailing
                 chain_offset = self._chain_prefix.offset
                 next_seq, event_hash, record, chain_line = self._build_chain_record_and_line(event)
+                self._check_active_ledger_bounds_locked(extra_chain_bytes=len(chain_line))
                 journal_payload = {
                     "v": 1,
                     "mode": "chain",
@@ -818,6 +865,7 @@ class AuditChainWriter:
             try:
                 _fsync_file(self.audit_path)
                 _append_fsync(self.chain_path, chain_line)
+                _fsync_parent_dirs(self.audit_path, self.chain_path)
                 _remove_journal(self._journal_path)
             except BaseException as exc:
                 self._halted_reason = f"audit chain writer halted after failed sidecar append: {exc}"
