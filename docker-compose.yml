@@ -18,6 +18,8 @@ services:
     init: true
 
   bench:
+    # This service overwrites reports in ./eval and writes events and outbox data in ./logs.
+    # Run it from a disposable checkout to preserve existing reports and logs.
     image: tripwire-mcp:local
     build: .
     command: ["python", "-m", "eval.run_eval", "--mode", "${BENCH_MODE:-scripted}"]

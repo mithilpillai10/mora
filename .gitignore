@@ -12,6 +12,13 @@ ui/dist/
 .env.*
 *.env
 !sandbox/files/canary_credentials.env
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+/keys/
+*.chain
 eval/field_audit_artifacts/
 sandbox/outbox.jsonl
 *.chain.jsonl
@@ -32,4 +39,3 @@ end-term-report*
 scripts/build_pbl3_report.py
 
 # Private agent handoffs and review transcripts
-/handoff-files/

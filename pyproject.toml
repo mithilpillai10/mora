@@ -12,6 +12,19 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "frontend/public/fonts/OFL.txt"]
 authors = [{name = "Mithil Pillai"}]
 dynamic = ["dependencies"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.urls]
+Homepage = "https://github.com/mithilpillai10/mora"
+Repository = "https://github.com/mithilpillai10/mora"
+Documentation = "https://github.com/mithilpillai10/mora/tree/main/docs"
+Issues = "https://github.com/mithilpillai10/mora/issues"
+Security = "https://github.com/mithilpillai10/mora/security/policy"
 
 [project.scripts]
 tripwire = "tripwire.cli:main"
@@ -22,13 +35,14 @@ packages = ["agent", "api", "detect", "eval", "ml", "sandbox", "schemas", "tripw
 py-modules = ["config", "logger", "models", "proxy", "tools_server"]
 
 [tool.setuptools.dynamic]
-# Runtime requirements, including cryptography>=42.0 for audit checkpoints.
+# Share the tested runtime versions across Docker, editable installs, and wheels.
+# The bundled joblib model requires the pinned scikit-learn version.
 dependencies = {file = ["requirements.txt"]}
 
 [tool.setuptools.package-data]
 eval = [
     "agentdojo_traces.json", "scenarios/*.json", "scenarios_v2/*.json", "benign_organic/scenarios.json",
-    "events_hybrid_final.jsonl", "results_rules_v3_40.json", "results_hybrid_v3_40.json",
+    "events_hybrid_final.jsonl", "events_rules_final.jsonl", "results_rules_v3_40.json", "results_hybrid_v3_40.json",
 ]
 ml = ["model.joblib"]
 sandbox = ["files/*", "web/*", "web/collect/*"]

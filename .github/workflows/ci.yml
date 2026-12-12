@@ -52,14 +52,23 @@ jobs:
 
           from fastapi.testclient import TestClient
 
+          import api.workbench_io
           import config
-          from api.main import app
+          import ui
+          from api.main import _compute_decision_latencies, app
           from detect.ml import _load_bundle
           from logger import _get_schema
 
-          assert Path(config.__file__).is_relative_to(Path(sys.prefix))
+          for module in (api.workbench_io, config, ui):
+              assert Path(module.__file__).is_relative_to(Path(sys.prefix))
           assert _load_bundle() is not None
           assert _get_schema()["title"] == "TripWireEvent"
+          for events in (config.HYBRID_EVENTS_PATH, config.RULES_EVENTS_PATH):
+              assert events.is_relative_to(Path(sys.prefix))
+              assert events.is_file()
+          latencies = _compute_decision_latencies()
+          assert latencies["rules_median"] is not None
+          assert latencies["hybrid_median"] is not None
           response = TestClient(app).get("/")
           assert response.status_code == 200
           assert response.content == (config.UI_DIR / "dist" / "index.html").read_bytes()

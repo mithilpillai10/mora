@@ -1,9 +1,9 @@
-# TripWire MCP Gateway Mode
+# Mora MCP Gateway Mode
 
-TripWire MCP Gateway is a zero-trust security proxy that sits between an LLM agent client and an arbitrary Model Context Protocol (MCP) tool server over standard I/O (stdio). It detects indirect prompt injection and data exfiltration through behavioral tripwires: honeypot decoy tools, canary token leak detection, default-deny egress controls, and machine-learning semantic inspection.
+Mora is a security proxy between an LLM agent client and a Model Context Protocol (MCP) tool server over standard I/O (stdio). It uses decoy tools, canary tokens, default-deny egress controls, and behavioral ML to detect indirect prompt injection and data exfiltration.
 
 ```
-Agent / MCP Client ──stdio──▷ [TripWire Gateway] ──stdio (subprocess)──▷ Real Downstream Server
+Agent / MCP Client ──stdio──▷ [Mora] ──stdio (subprocess)──▷ Downstream MCP Server
 ```
 
 ---
@@ -91,13 +91,19 @@ Set `TRIPWIRE_PASSTHROUGH_ENV` to a comma-separated list of environment variable
 
 ### Signed audit checkpoints
 
-Use `checkpoint-keygen` to create an Ed25519 key pair and `checkpoint-create` to verify the existing ledger and sign its head. Pass an independently retained checkpoint store and trusted public key to `verify-audit`. Pin `--log-id` in automated acceptance checks, and add `--require-zero-unanchored` when the latest checkpoint must cover the entire ledger.
+Set `audit_chain = true` under `[logging]` or pass `--audit-chain` when launching the gateway. Start with a new event path and process an MCP session to produce the JSONL ledger and its hash-chain sidecar. The examples below use `logs/gateway_events.jsonl` relative to your shell.
+
+Create the Ed25519 key pair outside the checkout. On Windows, a suitable location is `%LOCALAPPDATA%\mora\keys\` (PowerShell `Join-Path $env:LOCALAPPDATA 'mora\keys'`). Replace `/retained/mora-checkpoints.jsonl` with a path in an independently retained store. Provision its parent directory so the signer can create the checkpoint file. The signer must also be able to read, lock, and append to the file. Give verifiers read access to it and the trusted public key.
 
 ```sh
-mora checkpoint-keygen --private-key signer.pem --public-key verifier.pem
-mora checkpoint-create logs/gateway_events.jsonl --private-key signer.pem --store /retained/mora-checkpoints.jsonl --log-id production-gateway
-mora verify-audit logs/gateway_events.jsonl --checkpoint-store /retained/mora-checkpoints.jsonl --public-key verifier.pem --log-id production-gateway
+key_dir="$HOME/.mora/keys"
+mkdir -p "$key_dir"
+mora checkpoint-keygen --private-key "$key_dir/signer.pem" --public-key "$key_dir/verifier.pem"
+mora checkpoint-create logs/gateway_events.jsonl --private-key "$key_dir/signer.pem" --store /retained/mora-checkpoints.jsonl --log-id production-gateway
+mora verify-audit logs/gateway_events.jsonl --checkpoint-store /retained/mora-checkpoints.jsonl --public-key "$key_dir/verifier.pem" --log-id production-gateway
 ```
+
+Pin `--log-id` in automated acceptance checks. Add `--require-zero-unanchored` when the latest checkpoint must cover the entire ledger.
 
 The event and chain files use strict UTF-8 JSONL. Verification rejects duplicate keys, non-finite numbers, oversized records, and chain sequence fields that are not JSON integers. The limit is 8 MiB per line for both the ledger and checkpoint store.
 
@@ -130,30 +136,32 @@ Live mode checks a benign read, a blocked traversal or synthetic canary, and a b
 
 ## Multi-Agent Scoped Delegation (MCP02:2025)
 
-In v1.3.0, Mora verifies delegator-bound Ed25519 chains following the IETF WIMSE delegation model. The operator signs `DT_0`. The holder of each hop signs its child, binding it to the parent while preserving the accountable subject (`sub`). Each child can narrow the allowed tools, domains, path prefixes, call budget, and expiry. Dispatch checks apply ancestor call budgets, and taint follows the root chain. The configured audience must match the canonical resource identifier in `aud`. [RFC 8707, Resource Indicators for OAuth 2.0](https://www.rfc-editor.org/rfc/rfc8707.html)
+Mora introduced scoped delegation in v1.3.0. It verifies delegator-bound Ed25519 chains following the IETF WIMSE delegation model. The operator signs `DT_0`. The holder of each hop signs its child, binding it to the parent while preserving the accountable subject (`sub`). Each child can narrow the allowed tools, domains, path prefixes, call budget, and expiry. Dispatch checks apply ancestor call budgets, and taint follows the root chain. The configured audience must match the canonical resource identifier in `aud`. [RFC 8707, Resource Indicators for OAuth 2.0](https://www.rfc-editor.org/rfc/rfc8707.html)
 
 ```toml
 [delegation]
 enabled = true
 required = true
-root_public_key_path = "keys/delegation-root.pub.pem"
+root_public_key_path = "/path/to/mora/keys/delegation-root.pub.pem"
 audience = "https://gateway.example/mcp"
 max_depth = 3
 require_holder_proof = false
-# revocations_path = "keys/delegation-revocations.jsonl"
+# revocations_path = "/path/to/mora/keys/delegation-revocations.jsonl"
 ```
 
 Delegation is off by default. When enabled, set `root_public_key_path` and `audience`. `required` demands a valid chain even when a caller omits credentials. `require_holder_proof` requires proof of possession of the acting agent's key. Relative key and revocation paths resolve from the policy directory. `max_depth` counts tokens, including `DT_0`, and accepts 1–5 (default 5).
 
-Generate the operator and per-agent keys, mint a token for the planner, then attenuate it for a worker. These PowerShell commands use files to pass the chain between CLI calls.
+Generate the operator and per-agent keys outside the checkout, then point the policy at the generated root public key. These PowerShell commands store keys and chains under `%LOCALAPPDATA%\mora\keys\`. On POSIX, use a directory such as `$HOME/.mora/keys/`.
 
 ```powershell
-mora delegate-keygen --private-key keys/delegation-root.pem --public-key keys/delegation-root.pub.pem
-mora delegate-keygen --private-key keys/planner.pem --public-key keys/planner.pub.pem
-mora delegate-keygen --private-key keys/worker.pem --public-key keys/worker.pub.pem
-mora delegate-mint --sub release-operator --client-id planner --aud https://gateway.example/mcp --tools 'read_file,send_email' --domains company.local --path-prefixes reports --max-calls 5 --holder-public-key keys/planner.pub.pem --signing-key keys/delegation-root.pem --raw | Set-Content -Encoding ascii planner.chain
-mora delegate-attenuate --chain planner.chain --client-id worker --tools read_file --path-prefixes reports/release --max-calls 2 --holder-public-key keys/worker.pub.pem --signing-key keys/planner.pem --raw | Set-Content -Encoding ascii worker.chain
-mora delegate-verify --chain worker.chain --root-public-key keys/delegation-root.pub.pem --aud https://gateway.example/mcp --max-depth 3
+$keyDir = Join-Path $env:LOCALAPPDATA 'mora\keys'
+New-Item -ItemType Directory -Path $keyDir -Force | Out-Null
+mora delegate-keygen --private-key "$keyDir\delegation-root.pem" --public-key "$keyDir\delegation-root.pub.pem"
+mora delegate-keygen --private-key "$keyDir\planner.pem" --public-key "$keyDir\planner.pub.pem"
+mora delegate-keygen --private-key "$keyDir\worker.pem" --public-key "$keyDir\worker.pub.pem"
+mora delegate-mint --sub release-operator --client-id planner --aud https://gateway.example/mcp --tools 'read_file,send_email' --domains company.local --path-prefixes reports --max-calls 5 --holder-public-key "$keyDir\planner.pub.pem" --signing-key "$keyDir\delegation-root.pem" --raw | Set-Content -Encoding ascii "$keyDir\planner.chain"
+mora delegate-attenuate --chain "$keyDir\planner.chain" --client-id worker --tools read_file --path-prefixes reports/release --max-calls 2 --holder-public-key "$keyDir\worker.pub.pem" --signing-key "$keyDir\planner.pem" --raw | Set-Content -Encoding ascii "$keyDir\worker.chain"
+mora delegate-verify --chain "$keyDir\worker.chain" --root-public-key "$keyDir\delegation-root.pub.pem" --aud https://gateway.example/mcp --max-depth 3
 ```
 
 Send the chain in `X-Mora-Delegation` for Streamable HTTP or in `params._meta["io.mora/delegation"]` for stdio `tools/call`. The corresponding holder proof fields are `X-Mora-Delegation-Proof` and `params._meta["io.mora/delegationProof"]`. Event and incident responses expose audit attribution including subject, acting agent, ordered client IDs, depth, root and leaf token IDs, and inherited taint. The Interceptor renders these as a chain in the Frame & Taint Inspector.
@@ -168,7 +176,7 @@ The Markdown report and `--json` output include per-domain and overall p50 and p
 
 ## MCP 2026-07-28 Extensions Firewall
 
-Mora v1.4.0 applies the Skills and Tasks firewalls on stdio and Streamable HTTP.
+Mora introduced the Skills and Tasks firewalls on stdio and Streamable HTTP in v1.4.0.
 
 The Skills firewall (`io.modelcontextprotocol/skills`, SEP-2640) pins catalog metadata and declared `skill://` files. It quarantines poisoned or changed descriptors, verifies resource size and SHA-256, and compares parsed `SKILL.md` frontmatter with the pin. The content scan checks for covert directives, Unicode TAG characters, bidirectional controls, and zero-width characters. [MCP Skills specification](https://skills.extensions.modelcontextprotocol.io/specification/beta/skills)
 

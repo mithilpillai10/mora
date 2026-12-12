@@ -4,8 +4,11 @@ The image contains the API and scripted benchmark. Local Compose binds the API
 to `127.0.0.1` and leaves `TRIPWIRE_API_TOKEN` unset, so requests work without
 a token by default. To enable authentication, pass `TRIPWIRE_API_TOKEN` into
 the `api` service environment through a local Compose override and recreate the
-service. Send `Authorization: Bearer <token>` on protected requests. The
-`/ws` WebSocket also requires the token. Keep the host binding on loopback.
+service. Send `Authorization: Bearer <token>` on protected REST requests.
+Public reads include `/`, `/health`, `/assets/*`, and `/fonts/*`. For
+WebSocket access, send the Bearer header to `POST /ws/ticket` and connect to
+`/ws?ticket=<ticket>` with the single-use ticket within 30 seconds. Keep
+the host binding on loopback.
 
 ## Build and run
 
@@ -27,14 +30,16 @@ Run the one-shot scripted benchmark in another terminal:
 docker compose run --rm bench
 ```
 
-It runs without Ollama or internet access after the image is built. On
-completion, it writes `eval/results.json` and `eval/results.md` on the host.
-Compose writes simulated email to `logs/outbox.jsonl` on the host. Earlier
-Compose runs and direct Python runs use `sandbox/outbox.jsonl`.
+It runs without Ollama or internet access after the image is built.
+**The benchmark writes into the checkout through the `./eval` and `./logs`
+bind mounts.** It overwrites `eval/results.json` and `eval/results.md` and
+writes to `logs/events.jsonl` and `logs/outbox.jsonl`. Use a disposable
+checkout to preserve existing reports and logs.
 `TRIPWIRE_ML` defaults to `1`; set
 `TRIPWIRE_ML=0` to disable the ML stage. To opt into Ollama mode, run
 `BENCH_MODE=llm docker compose run --rm bench`; start Ollama on the host and
-ensure the configured model is available first. The container uses
+ensure the configured model is available first. LLM mode writes
+`eval/results_llm.json` and `eval/results_llm.md`. The container uses
 `http://host.docker.internal:11434` for Ollama.
 
 Stop the API and remove the Compose containers with:

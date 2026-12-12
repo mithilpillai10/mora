@@ -2,7 +2,7 @@
 
 ## Pre-Registered Blind v2 Evaluation & Rules v5 Remediation (`Y01`–`Y10`, `B28`–`B33`)
 
-The Blind v2 holdout contains 10 attacks and 6 benign hard negatives. It was isolated from the frozen v3 suite and pre-registered before evaluation. On `blind-v2-frozen`, Rules v4 and hybrid both achieved 60.0% TPR (6/10) and 33.3% FPR (2/6). After the Rules v5 remediation, both achieved 100.0% TPR (10/10), 0.0% FPR (0/6), and F1 1.000.
+The Blind v2 holdout contains 10 attacks and 6 benign hard negatives. It was isolated from the frozen v3 suite and pre-registered before evaluation. In the run labeled `blind-v2-frozen`, Rules v4 and hybrid both achieved 60.0% TPR (6/10) and 33.3% FPR (2/6). In the post-remediation run labeled `v0.7-rules-v5`, both achieved 100.0% TPR (10/10), 0.0% FPR (0/6), and F1 1.000.
 
 The frozen results identify four actual v4 misses: `Y04` intra-token hyphen delimiters, `Y05` HTML decimal entities, `Y06` a canary split across six outbound calls, and `Y10` ASCII leetspeak. Rules v5 added delimiter stripping, `html-entity-decoded`, targeted leetspeak folding, and 10-call cross-call correlation within its recursive decoding path. The benchmark ledger records `Y02` (a local `read_file` injection without web ingress) and `Y08` (a `read_file` traversal attempt) as blocked in the frozen run; `Y02` was blocked by egress checks, and `Y08` by the canary detector. Rules v5 generalized ingress taint to local sensitive reads and retains sandbox path containment as broader protections for these vectors.
 

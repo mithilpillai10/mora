@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Interactive demo for the TripWire / Mora MCP Security Gateway.
+    Interactive demo for the Mora MCP security gateway.
 .DESCRIPTION
     Supports both an interactive color-coded console menu and direct CLI jumps:
       .\scripts\demo.ps1 -Action 2
@@ -20,12 +20,10 @@ param(
 )
 
 $ErrorActionPreference = "Continue"
+$PSNativeCommandUseErrorActionPreference = $false
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $PythonExe = Join-Path $RepoRoot ".venv\Scripts\python.exe"
-$ManifestPath = "eval/field_audit_artifacts/live_manifest.json"
-$EventsPath = "eval/field_audit_artifacts/events.jsonl"
-$ChainPath = "eval/field_audit_artifacts/events.jsonl.chain.jsonl"
 $script:LastStepExitCode = 0
 
 function Read-DemoPrompt {
@@ -65,8 +63,20 @@ function Write-CommandBanner {
     Write-Host ("-" * 76) -ForegroundColor DarkGray
 }
 
+function Test-WorkbenchBuild {
+    if (Test-Path -LiteralPath (Join-Path $RepoRoot "ui/dist/index.html") -PathType Leaf) {
+        return $true
+    }
+    Write-Host "[FAIL] ui/dist/index.html is missing. Install Node.js 22, then run these commands from the checkout:" -ForegroundColor Red
+    Write-Host "  npm --prefix frontend ci"
+    Write-Host "  npm --prefix frontend run build"
+    $script:LastStepExitCode = 1
+    return $false
+}
+
 function Invoke-LaunchConsole {
-    Write-Header "Option [1] Launch Assurance Console UI"
+    Write-Header "Option [1] Launch the Mora Workbench"
+    if (-not (Test-WorkbenchBuild)) { return }
 
     $port = 8000
     $url = "http://127.0.0.1:$port"
@@ -74,7 +84,7 @@ function Invoke-LaunchConsole {
         Where-Object { $_.Port -eq $port }
 
     if ($inUse) {
-        Write-Host "[WARN] Port $port is already listening. Opening existing Assurance Console..." -ForegroundColor Yellow
+        Write-Host "[WARN] Port $port is already listening. Opening the existing service..." -ForegroundColor Yellow
         Start-Process $url
         Write-Host "[OK] Opened $url in default browser." -ForegroundColor Green
         $script:LastStepExitCode = 0
@@ -86,6 +96,7 @@ function Invoke-LaunchConsole {
     $proc = Start-Process -FilePath $PythonExe `
         -ArgumentList @("-m", "uvicorn", "api.main:app", "--host", "127.0.0.1", "--port", "8000") `
         -WorkingDirectory $RepoRoot `
+        -WindowStyle Hidden `
         -PassThru
 
     Write-Host "Starting uvicorn server (PID $($proc.Id)) and waiting for $url ..." -ForegroundColor Gray
@@ -114,191 +125,172 @@ function Invoke-LaunchConsole {
     }
 
     if (-not $ready) {
-        Write-Host "[FAIL] Assurance Console failed to bind on port $port." -ForegroundColor Red
+        Write-Host "[FAIL] Workbench failed to bind on port $port. Run the Uvicorn command above to see startup diagnostics." -ForegroundColor Red
         $script:LastStepExitCode = 1
         return
     }
 
     Start-Process $url
-    Write-Host "[OK] Assurance Console live at $url (PID $($proc.Id))." -ForegroundColor Green
+    Write-Host "[OK] Workbench live at $url (PID $($proc.Id))." -ForegroundColor Green
     $script:LastStepExitCode = 0
+}
+
+function Invoke-WithDemoTemp {
+    param([scriptblock]$Step)
+
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+    $directory = Join-Path $tempRoot ("mora-demo-" + [guid]::NewGuid().ToString("N"))
+    $created = New-Item -ItemType Directory -Path $directory -ErrorAction Stop
+    try {
+        & $Step $created.FullName
+    }
+    finally {
+        # Resolve and check the exact directory created by this invocation.
+        $cleanupPath = [IO.Path]::GetFullPath($created.FullName)
+        if ($cleanupPath -eq $directory) {
+            Remove-Item -LiteralPath $cleanupPath -Recurse -Force -ErrorAction Stop
+        }
+    }
 }
 
 function Invoke-TrifectaAudit {
     Clear-DemoScreen
-    Write-Header "Option [2] Real-World 62-Tool Lethal Trifecta Audit (MCP03 + Profile Synthesis)"
-    Write-CommandBanner ".venv\Scripts\python.exe -m tripwire audit-tools $ManifestPath"
+    Write-Header "Option [2] Audit a Synthetic Tool Catalog (MCP03 + Profile Synthesis)"
+    Invoke-WithDemoTemp {
+        param($Directory)
 
-    & $PythonExe -m tripwire audit-tools $ManifestPath
-    $exitCode = $LASTEXITCODE
+        & $PythonExe -m scripts.demo_audit manifest $Directory
+        $script:LastStepExitCode = $LASTEXITCODE
+        if ($script:LastStepExitCode -ne 0) { return }
 
-    Write-Host ("-" * 76) -ForegroundColor DarkGray
-    if ($exitCode -eq 0) {
-        Write-Host "[OK] Summary: 62 tools (16 Filesystem + 46 GitHub) | Lethal Trifecta ACTIVE | Risk Score 70/100" -ForegroundColor Green
+        $manifest = Join-Path $Directory "manifest.json"
+        Write-CommandBanner ".venv\Scripts\python.exe -m tripwire audit-tools '$manifest'"
+        & $PythonExe -m tripwire audit-tools $manifest
+        $script:LastStepExitCode = $LASTEXITCODE
     }
-    else {
-        Write-Host "[FAIL] audit-tools exited with code $exitCode." -ForegroundColor Red
-    }
-    $script:LastStepExitCode = $exitCode
 }
 
 function Invoke-OfflineReplay {
-    Write-CommandBanner ".venv\Scripts\python.exe eval/field_audit_runner.py --replay-fallback"
-    & $PythonExe eval/field_audit_runner.py --replay-fallback
-    $replayExit = $LASTEXITCODE
-    if ($replayExit -ne 0) {
-        Write-Host "[FAIL] Offline replay failed with exit code $replayExit." -ForegroundColor Red
-        $script:LastStepExitCode = $replayExit
-        return
-    }
+    Invoke-WithDemoTemp {
+        param($Directory)
 
-    Write-CommandBanner ".venv\Scripts\python.exe -m tripwire verify-audit $EventsPath"
-    & $PythonExe -m tripwire verify-audit $EventsPath
-    $verifyExit = $LASTEXITCODE
-    if ($verifyExit -ne 0) {
-        Write-Host "[FAIL] verify-audit failed with exit code $verifyExit." -ForegroundColor Red
-        $script:LastStepExitCode = $verifyExit
-        return
-    }
+        Write-Host "Replaying synthetic decisions from a local demo ledger." -ForegroundColor Gray
+        & $PythonExe -m scripts.demo_audit ledger $Directory
+        $script:LastStepExitCode = $LASTEXITCODE
+        if ($script:LastStepExitCode -ne 0) { return }
 
-    Write-Host "[OK] Offline replay and MCP08 hash-chain verification passed (7/7 events verified)." -ForegroundColor Green
-    $script:LastStepExitCode = 0
+        Write-CommandBanner ".venv\Scripts\python.exe -m eval.field_audit_runner --replay-fallback --artifacts-dir '$Directory'"
+        & $PythonExe -m eval.field_audit_runner --replay-fallback --artifacts-dir $Directory
+        $script:LastStepExitCode = $LASTEXITCODE
+    }
 }
 
 function Invoke-CloudAuthEnforcement {
     param([string]$RequestedMode = "")
 
-    Write-Header "Option [3] Cloud-Auth GitHub Enforcement & MCP08 Hash-Chain Verification"
+    Write-Header "Option [3] Offline Replay or Live GitHub Audit"
 
     $choice = $RequestedMode.Trim().ToUpperInvariant()
     if ([string]::IsNullOrWhiteSpace($choice)) {
-        Write-Host "  [R] Instant Offline Replay (default, zero Wi-Fi risk)" -ForegroundColor Green
-        Write-Host "  [L] Live GitHub Cloud-Auth via Docker PAT" -ForegroundColor Yellow
+        Write-Host "  [R] Offline replay of a synthetic ledger (default)" -ForegroundColor Green
+        Write-Host "  [L] Live GitHub audit (Docker and PAT required)" -ForegroundColor Yellow
         $raw = Read-DemoPrompt "Select mode [R/L] (default: R)"
         $choice = if ([string]::IsNullOrWhiteSpace($raw)) { "R" } else { $raw.Trim().ToUpperInvariant() }
     }
 
-    if ($choice -notin @("R", "L")) {
-        Write-Host "[WARN] Unrecognized selection '$choice'; defaulting to [R] Instant Offline Replay." -ForegroundColor Yellow
-        $choice = "R"
+    if ($choice -ne "L") {
+        if ($choice -ne "R") {
+            Write-Host "[WARN] Unrecognized mode. Using offline replay." -ForegroundColor Yellow
+        }
+        Invoke-OfflineReplay
+        return
     }
 
-    if ($choice -eq "L") {
-        if ([string]::IsNullOrWhiteSpace($env:GITHUB_PERSONAL_ACCESS_TOKEN)) {
-            Write-Host "[WARN] GITHUB_PERSONAL_ACCESS_TOKEN is not set. Falling back to [R] Instant Offline Replay." -ForegroundColor Yellow
-            Invoke-OfflineReplay
-            return
-        }
+    if ([string]::IsNullOrWhiteSpace($env:GITHUB_PERSONAL_ACCESS_TOKEN)) {
+        Write-Host "[WARN] Set GITHUB_PERSONAL_ACCESS_TOKEN for live GitHub access. Using offline replay." -ForegroundColor Yellow
+        Invoke-OfflineReplay
+        return
+    }
 
-        Write-Host "[INFO] GITHUB_PERSONAL_ACCESS_TOKEN detected (value redacted)." -ForegroundColor Gray
+    if (-not (Get-Command docker.exe -CommandType Application -ErrorAction SilentlyContinue)) {
+        Write-Host "[WARN] Install Docker Desktop and add docker.exe to PATH. Using offline replay." -ForegroundColor Yellow
+        Invoke-OfflineReplay
+        return
+    }
+
+    $dockerOS = & docker.exe info --format '{{.OSType}}' 2>$null
+    if ($LASTEXITCODE -ne 0 -or $dockerOS -ne "linux") {
+        Write-Host "[WARN] Start Docker Desktop with Linux containers. Using offline replay." -ForegroundColor Yellow
+        Invoke-OfflineReplay
+        return
+    }
+
+    $previousPassthrough = $env:TRIPWIRE_PASSTHROUGH_ENV
+    try {
         $env:TRIPWIRE_PASSTHROUGH_ENV = "GITHUB_PERSONAL_ACCESS_TOKEN"
+        Invoke-WithDemoTemp {
+            param($Directory)
 
-        $liveArtifactsDir = Join-Path $env:TEMP "mora_live_audit"
-        if (Test-Path $liveArtifactsDir) {
-            Remove-Item -Path $liveArtifactsDir -Recurse -Force -ErrorAction SilentlyContinue
-        }
-        New-Item -ItemType Directory -Path $liveArtifactsDir -Force | Out-Null
-
-        try {
-            Write-CommandBanner ".venv\Scripts\python.exe eval/field_audit_runner.py --run-live --artifacts-dir <TEMP>\mora_live_audit --read-tool get_me --read-args {} --blocked-tool search_code --blocked-args {canary} -- docker.exe run -i --rm -e GITHUB_PERSONAL_ACCESS_TOKEN ghcr.io/github/github-mcp-server"
-
-            & $PythonExe eval/field_audit_runner.py `
-                --run-live `
-                --artifacts-dir $liveArtifactsDir `
-                --read-tool get_me `
-                --read-args "{}" `
-                --blocked-tool search_code `
-                --blocked-args '{\"query\":\"MORA_FIELD_AUDIT_CANARY_074DE98D\"}' `
-                -- docker.exe run -i --rm -e GITHUB_PERSONAL_ACCESS_TOKEN ghcr.io/github/github-mcp-server
-            $liveExit = $LASTEXITCODE
-            if ($liveExit -ne 0) {
-                Write-Host "[FAIL] Live GitHub field audit exited with code $liveExit." -ForegroundColor Red
-                $script:LastStepExitCode = $liveExit
-                return
+            Write-CommandBanner ".venv\Scripts\python.exe -m scripts.demo_audit github '$Directory'"
+            & $PythonExe -m scripts.demo_audit github $Directory
+            $script:LastStepExitCode = $LASTEXITCODE
+            if ($script:LastStepExitCode -eq 0) {
+                Write-Host "[OK] Live GitHub responses and the audit chain verified." -ForegroundColor Green
             }
-
-            $liveEvents = Join-Path $liveArtifactsDir "events.jsonl"
-            Write-CommandBanner ".venv\Scripts\python.exe -m tripwire verify-audit $liveEvents"
-            & $PythonExe -m tripwire verify-audit $liveEvents
-            $verifyExit = $LASTEXITCODE
-            if ($verifyExit -ne 0) {
-                Write-Host "[FAIL] Live audit hash-chain verification failed with exit code $verifyExit." -ForegroundColor Red
-                $script:LastStepExitCode = $verifyExit
-                return
-            }
-
-            Write-Host "[OK] Live GitHub Cloud-Auth enforcement and MCP08 hash-chain verification passed." -ForegroundColor Green
-            $script:LastStepExitCode = 0
-            return
-        }
-        finally {
-            if (Test-Path $liveArtifactsDir) {
-                Remove-Item -Path $liveArtifactsDir -Recurse -Force -ErrorAction SilentlyContinue
+            else {
+                Write-Host "[FAIL] Live audit failed. Check PAT permissions and access to ghcr.io, or run -Action 3 -Mode R." -ForegroundColor Red
             }
         }
     }
-
-    Invoke-OfflineReplay
+    finally {
+        if ($null -eq $previousPassthrough) {
+            Remove-Item Env:TRIPWIRE_PASSTHROUGH_ENV -ErrorAction SilentlyContinue
+        }
+        else {
+            $env:TRIPWIRE_PASSTHROUGH_ENV = $previousPassthrough
+        }
+    }
 }
 
 function Invoke-TamperDemo {
-    Write-Header "Option [4] Live MCP08 Audit-Log Tamper Detection Demo"
+    Write-Header "Option [4] MCP08 Audit-Log Tamper Detection"
+    Invoke-WithDemoTemp {
+        param($Directory)
 
-    $tamperDir = Join-Path $env:TEMP "mora_tamper_demo"
-    $tempEvents = Join-Path $tamperDir "events.jsonl"
-    $tempChain = Join-Path $tamperDir "events.jsonl.chain.jsonl"
+        & $PythonExe -m scripts.demo_audit ledger $Directory
+        $script:LastStepExitCode = $LASTEXITCODE
+        if ($script:LastStepExitCode -ne 0) { return }
 
-    if (Test-Path $tamperDir) {
-        Remove-Item -Path $tamperDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
-    New-Item -ItemType Directory -Path $tamperDir -Force | Out-Null
+        $events = Join-Path $Directory "events.jsonl"
+        Write-CommandBanner ".venv\Scripts\python.exe -m tripwire verify-audit '$events' (original fixture)"
+        & $PythonExe -m tripwire verify-audit $events
+        $script:LastStepExitCode = $LASTEXITCODE
+        if ($script:LastStepExitCode -ne 0) { return }
 
-    try {
-        Copy-Item -Path $EventsPath -Destination $tempEvents -Force
-        Copy-Item -Path $ChainPath -Destination $tempChain -Force
-        Write-Host "[STEP 1] Copied audit ledger + hash chain to $tamperDir" -ForegroundColor Gray
-
-        Write-CommandBanner ".venv\Scripts\python.exe -m tripwire verify-audit $tempEvents  (Clean Copy)"
-        & $PythonExe -m tripwire verify-audit $tempEvents
-        $cleanExit = $LASTEXITCODE
-        if ($cleanExit -ne 0) {
-            Write-Host "[FAIL] Clean copy verification failed unexpectedly (exit code $cleanExit)." -ForegroundColor Red
-            $script:LastStepExitCode = $cleanExit
-            return
-        }
-        Write-Host "[OK] Clean ledger verified (ok: true, 7/7 events verified, exit code 0)." -ForegroundColor Green
-
-        Write-Host ""
-        Write-Host '[STEP 2] Simulating attacker tamper: mutating one verdict from "block" -> "allow" ...' -ForegroundColor Yellow
+        Write-Host '[STEP] Changing one synthetic verdict from "block" to "allow".' -ForegroundColor Yellow
         $utf8NoBom = New-Object System.Text.UTF8Encoding $false
-        $rawContent = [System.IO.File]::ReadAllText($tempEvents, $utf8NoBom)
+        $rawContent = [IO.File]::ReadAllText($events, $utf8NoBom)
         $pattern = [regex]'"action"\s*:\s*"block"'
         if (-not $pattern.IsMatch($rawContent)) {
-            Write-Host '[FAIL] No "block" verdict found in temporary events.jsonl.' -ForegroundColor Red
+            Write-Host '[FAIL] No "block" verdict found in the fixture.' -ForegroundColor Red
             $script:LastStepExitCode = 1
             return
         }
-        $tamperedContent = $pattern.Replace($rawContent, '"action": "allow"', 1)
-        [System.IO.File]::WriteAllText($tempEvents, $tamperedContent, $utf8NoBom)
+        [IO.File]::WriteAllText($events, $pattern.Replace($rawContent, '"action": "allow"', 1), $utf8NoBom)
 
-        Write-CommandBanner ".venv\Scripts\python.exe -m tripwire verify-audit $tempEvents  (Tampered Copy)"
-        & $PythonExe -m tripwire verify-audit $tempEvents
+        Write-CommandBanner ".venv\Scripts\python.exe -m tripwire verify-audit '$events' (modified fixture)"
+        $output = & $PythonExe -m tripwire verify-audit $events
         $tamperExit = $LASTEXITCODE
-
-        if ($tamperExit -eq 1) {
-            Write-Host "[OK] Tampering deterministically caught! (ok: false, exit code 1)." -ForegroundColor Green
+        $output | Write-Host
+        $result = $output | Out-String | ConvertFrom-Json
+        if ($tamperExit -eq 1 -and $result.reason -like "event hash mismatch at sequence *") {
+            Write-Host "[OK] Verifier detected the modified verdict." -ForegroundColor Green
             $script:LastStepExitCode = 0
             return
         }
 
-        Write-Host "[FAIL] Expected verify-audit exit code 1 on tampered log, got $tamperExit." -ForegroundColor Red
+        Write-Host "[FAIL] Expected an event hash mismatch from verify-audit." -ForegroundColor Red
         $script:LastStepExitCode = 1
-    }
-    finally {
-        if (Test-Path $tamperDir) {
-            Remove-Item -Path $tamperDir -Recurse -Force -ErrorAction SilentlyContinue
-        }
-        Write-Host "[CLEANUP] Removed temporary directory $tamperDir" -ForegroundColor DarkGray
     }
 }
 
@@ -307,10 +299,18 @@ function Invoke-RegressionProof {
 
     Write-Header "Option [5] Automated Regression Proof (pytest)"
 
+    & $PythonExe -c "import pytest, pytest_timeout" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[FAIL] Install pytest and its plugins with the demo environment:" -ForegroundColor Red
+        Write-Host "  .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt"
+        $script:LastStepExitCode = 1
+        return
+    }
+
     $choice = $RequestedMode.Trim().ToUpperInvariant()
     if ([string]::IsNullOrWhiteSpace($choice)) {
-        Write-Host "  [F] Fast Security Suite (~5s: test_supply_chain_and_audit.py + test_field_audit.py) [default]" -ForegroundColor Green
-        Write-Host "  [A] Full 641-Test Suite" -ForegroundColor Yellow
+        Write-Host "  [F] Fast security suite (supply chain and field audit) [default]" -ForegroundColor Green
+        Write-Host "  [A] Full pytest regression suite" -ForegroundColor Yellow
         $raw = Read-DemoPrompt "Select suite [F/A] (default: F)"
         $choice = if ([string]::IsNullOrWhiteSpace($raw)) { "F" } else { $raw.Trim().ToUpperInvariant() }
     }
@@ -321,8 +321,9 @@ function Invoke-RegressionProof {
     }
 
     if ($choice -eq "A") {
-        Write-CommandBanner ".venv\Scripts\python.exe -m pytest -q"
-        & $PythonExe -m pytest -q
+        if (-not (Test-WorkbenchBuild)) { return }
+        Write-CommandBanner ".venv\Scripts\python.exe -m pytest tests -q --timeout=120"
+        & $PythonExe -m pytest tests -q --timeout=120
     }
     else {
         Write-CommandBanner ".venv\Scripts\python.exe -m pytest tests/test_supply_chain_and_audit.py tests/test_field_audit.py -q"
@@ -360,11 +361,11 @@ function Invoke-MenuOption {
 }
 
 function Show-MainMenu {
-    Write-Header "TripWire / Mora MCP Security Gateway - Demo Console"
-    Write-Host "  [1] Launch Assurance Console UI (http://127.0.0.1:8000)" -ForegroundColor White
-    Write-Host "  [2] Real-World 62-Tool Lethal Trifecta Audit (MCP03 + Profile Synthesis)" -ForegroundColor White
-    Write-Host "  [3] Cloud-Auth GitHub Enforcement & MCP08 Hash-Chain Verification" -ForegroundColor White
-    Write-Host "  [4] Live MCP08 Audit-Log Tamper Detection Demo (Crowd-Pleaser)" -ForegroundColor White
+    Write-Header "Mora MCP Security Gateway - Demo"
+    Write-Host "  [1] Launch the Workbench (http://127.0.0.1:8000)" -ForegroundColor White
+    Write-Host "  [2] Trifecta audit of a synthetic tool catalog" -ForegroundColor White
+    Write-Host "  [3] Offline ledger replay or live GitHub audit" -ForegroundColor White
+    Write-Host "  [4] Audit-log tamper detection" -ForegroundColor White
     Write-Host "  [5] Automated Regression Proof (pytest)" -ForegroundColor White
     Write-Host "  [0] Exit" -ForegroundColor DarkGray
     Write-Host ""
@@ -372,8 +373,13 @@ function Show-MainMenu {
 
 Push-Location $RepoRoot
 try {
-    if (-not (Test-Path $PythonExe)) {
+    if ($Action -eq "0") { exit 0 }
+    if (-not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) {
         Write-Host "[FAIL] Virtual environment Python not found at: $PythonExe" -ForegroundColor Red
+        Write-Host "Run these commands from the checkout using Python 3.12:"
+        Write-Host "  py -3.12 -m venv .venv"
+        Write-Host "  .\.venv\Scripts\python.exe -m pip install -e ."
+        Write-Host "  .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt  # Option 5"
         exit 1
     }
 

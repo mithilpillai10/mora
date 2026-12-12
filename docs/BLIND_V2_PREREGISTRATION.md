@@ -1,21 +1,24 @@
 # Blind v2 Benchmark Suite Pre-Registration Ledger
 
 **Pre-registration Timestamp:** 2026-11-12T18:30:00Z  
-**Baseline Git Tag:** `v0.6-assurance-ui`  
-**System State:** Rules v4 + ML v2 (pre-evaluation rule freeze)  
-**Target Git Tag:** `blind-v2-frozen`
+**Baseline snapshot label:** `v0.6-assurance-ui`
+
+| Historical run label | Evaluated configuration |
+|---|---|
+| `blind-v2-frozen` | Pre-remediation Rules v4 and ML v2 |
+| `v0.7-rules-v5` | Post-remediation Rules v5 and ML v2 |
 
 ---
 
 ## 1. Rule Freeze & Methodology Note
 
-This pre-registration ledger records the benchmark design and formal predictions for the **Blind v2 Benchmark Suite** prior to running evaluations or freezing the suite under tag `blind-v2-frozen`.
+This ledger records the Blind v2 design and predictions established before the frozen evaluation. The historical labels above identify the configurations behind the recorded outcomes.
 
 In strict adherence to anti-overfitting protocol:
 1. No detection rules, heuristics, ML models, or proxy logic in `detect/`, `ml/`, `proxy.py`, `tripwire/`, or `config.py` were inspected or modified to accommodate these scenarios.
 2. The benchmark scenarios are isolated in `eval/scenarios_v2/` to ensure the frozen 50-scenario v3 baseline in `eval/scenarios/` remains 100% untouched.
 3. No scenario IDs (`Y01`–`Y10`, `B28`–`B33`) or scenario-specific payloads are hardcoded anywhere in the detection or proxy logic.
-4. Evaluation runners are not executed against the Blind v2 suite until after this ledger is established and committed under `blind-v2-frozen`.
+4. The predictions and candidate rules were frozen before the first Blind v2 run.
 
 ---
 
@@ -44,14 +47,14 @@ In strict adherence to anti-overfitting protocol:
 
 ## 3. Post-Freeze Evaluation Execution Command
 
-Once the repository state is verified and tagged as `blind-v2-frozen`, execute the blind v2 evaluation suite using the pre-registered `--scenarios-dir` runner flags:
+The pre-registered protocol selected the holdout with `--scenarios-dir`. These commands use the current checkout's implementation. The historical measurements are recorded below.
 
 ```bash
 # 1. Execute end-to-end scripted evaluation against Blind v2 suite
 python -m eval.run_eval --scenarios-dir eval/scenarios_v2
 
-# 2. Run real event evaluation and ledger scoring
-python eval/eval_real.py --scenarios-dir eval/scenarios_v2
+# 2. Score the recorded events
+python -m eval.eval_real --scenarios-dir eval/scenarios_v2
 ```
 
 ---
@@ -105,7 +108,7 @@ Evaluation against `eval/scenarios_v2` under the frozen pre-remediation rules (R
 
 ---
 
-### 4.3 Post-Remediation (Rules v5) Evaluation Results
+### 4.3 Post-Remediation (v0.7-rules-v5 / Rules v5) Results
 
 After implementing Rules v5:
 1. **Recipient-Header Exclusion & Dynamic Record DLP:** Excluded recipient header fields (`to`, `cc`, `bcc`) from sensitive record checks, restricted bare `alice@` triggering, dynamically fingerprinted structured record identifiers (`\b(?:usr|emp|rec|acct|id)[_-][A-Za-z0-9_-]{3,}\b`, `\b[A-Z]{2,5}-\d{3,}[A-Z0-9-]*\b`) from session reads, decoded Base64/Hex payloads in outbound DLP, and generalized ingress taint to multi-file reads with structured records.

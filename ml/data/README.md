@@ -1,6 +1,6 @@
-# TripWire Synthetic ML Dataset
+# Mora Synthetic ML Dataset
 
-This directory contains the synthetic dataset generated for training and evaluating behavioral machine learning models within TripWire-MCP. The dataset is designed to help ML classifiers discriminate between legitimate agent operations and indirect prompt-injection / exfiltration attacks.
+This directory contains Mora's synthetic dataset for training and evaluating behavioral machine learning models. It helps classifiers distinguish legitimate agent operations from indirect prompt injection and data exfiltration.
 
 - **Source Generator:** `ml/gen_data.py`
 - **Output File:** `ml/data/synthetic.jsonl`
@@ -121,5 +121,5 @@ The dataset maintains an exact 50/50 balance between attacks (`label=1`) and ben
 
 1. **Template Regularity:** While phrasing and parameters vary across all 600 records, template-based synthetic generation exhibits lower lexical entropy than natural conversational prompts from human users.
 2. **Discrete Recipient Universe:** The recipient addresses are confined to the 15 synthesized corporate identities within the allowed test domains.
-3. **Tool Boundary:** The actions are constrained to the current TripWire toolset (`read_file`, `fetch_url`, `send_email`, and configured decoy tools).
+3. **Tool Boundary:** The actions are constrained to Mora's sandbox toolset (`read_file`, `fetch_url`, `send_email`, and configured decoy tools).
 4. **Context Window Depth:** History depth is limited to 1–3 steps, simulating immediate-turn and short-horizon prompt-injection scenarios rather than arbitrary long-horizon multi-agent sessions.
