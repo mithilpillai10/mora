@@ -13,6 +13,7 @@ import api.main as api_main
 import config
 
 TOKEN = "tw-secret-test-token"
+FONT_PATH = "/fonts/InterVariable.woff2"
 
 
 @pytest.fixture
@@ -49,7 +50,7 @@ def test_default_policy_reports_auth_not_required(client: TestClient) -> None:
 def test_health_root_and_font_are_public_when_auth_enabled(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     """Health and static dashboard assets stay public while API auth is enabled."""
     _enable_auth(monkeypatch)
-    for path in ("/health", "/", "/fonts/Poppins-Regular.ttf"):
+    for path in ("/health", "/", FONT_PATH):
         assert client.get(path).status_code == 200, path
 
 
@@ -71,9 +72,13 @@ def test_split_dashboard_assets_are_public_reads(
         assert head_resp.status_code == 200 and head_resp.content == b"", path
         assert client.post(path).status_code == 401, path
 
-    font_head = client.head("/fonts/Poppins-Regular.ttf")
+    font_response = client.get(FONT_PATH)
+    assert font_response.status_code == 200 and font_response.content.startswith(b"wOF2")
+    assert font_response.headers["content-type"] == "font/woff2"
+    font_head = client.head(FONT_PATH)
     assert font_head.status_code == 200 and font_head.content == b""
-    assert client.post("/fonts/Poppins-Regular.ttf").status_code == 401
+    assert font_head.headers["content-type"] == "font/woff2"
+    assert client.post(FONT_PATH).status_code == 401
 
     assert client.get("/assets-private/index.js").status_code == 401
     assert client.get("/assets/%2e%2e/index.html").status_code == 401
@@ -185,7 +190,7 @@ def test_websocket_ticket_store_expires_and_evicts(client: TestClient, monkeypat
     assert tuple(api_main._WS_TICKETS) == (fresh,)
 
 
-@pytest.mark.parametrize("path", ["/", "/policy", "/fonts/Poppins-Regular.ttf"])
+@pytest.mark.parametrize("path", ["/", "/policy", FONT_PATH])
 def test_workbench_security_headers(client: TestClient, path: str) -> None:
     response = client.get(path)
     assert response.status_code == 200
