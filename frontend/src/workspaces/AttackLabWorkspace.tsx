@@ -12,6 +12,7 @@ declare module "react" {
   }
 }
 import { apiFetch } from "../api/client";
+import { CodeViewer } from "../components/CodeViewer";
 import { Chip, Facts } from "../components/Primitives";
 import { SplitPane } from "../components/SplitPane";
 import type {
@@ -26,7 +27,7 @@ import type {
   ScenarioSummary,
   WorkspaceId,
 } from "../types/api";
-import { pretty, useSegmentedIndicator } from "../utils/workbench";
+import { actionTone, canaryEvidence, pretty } from "../utils/workbench";
 
 type LabSource = "Templates" | "Scenario Library" | "Custom payload";
 
@@ -103,12 +104,8 @@ function LiveSideView({
       <ol className="steps">
         {steps.map((step, index) => {
           const decision = outcomes[index];
-          const tone =
-            decision === "block" || decision === "error"
-              ? "bad"
-              : decision === "alert"
-                ? "warn"
-                : "";
+          const tone = decision === "error" ? "bad" : actionTone(decision);
+          const canary = canaryEvidence(step.reason ?? "")?.[1];
           const details = (
             [
               ["Arguments", step.args ?? step.args_summary],
@@ -121,7 +118,7 @@ function LiveSideView({
           return (
             <li key={`${step.step ?? index}-${step.tool ?? ""}`}>
               <div className="step-head">
-                <span className="muted">{String(index + 1)}</span>
+                <span className="step-number mono">{String(index + 1).padStart(2, "0")}</span>
                 <strong className="mono">{step.tool || "Step"}</strong>
                 <Chip tone={tone}>{decision}</Chip>
               </div>
@@ -131,7 +128,12 @@ function LiveSideView({
                   {details.map(([label, value]) => (
                     <div key={label}>
                       <strong>{label}</strong>
-                      <pre>{typeof value === "string" ? value : pretty(value)}</pre>
+                      <CodeViewer
+                        label={`Step ${index + 1} ${label.toLowerCase()}`}
+                        language={typeof value === "string" ? "auto" : "json"}
+                        text={typeof value === "string" ? value : pretty(value)}
+                        match={canary ? { value: canary, tone: tone === "bad" ? "bad" : "warn" } : undefined}
+                      />
                     </div>
                   ))}
                 </details>
@@ -143,7 +145,7 @@ function LiveSideView({
       {finalText ? (
         <details>
           <summary>Agent output</summary>
-          <pre>{String(finalText)}</pre>
+          <CodeViewer text={String(finalText)} label="Agent output" />
         </details>
       ) : null}
       <button type="button" onClick={() => onOpenDrawer(result)}>
@@ -222,7 +224,6 @@ export function AttackLabWorkspace({
   onToast,
   launchRequest,
 }: AttackLabWorkspaceProps) {
-  const tabsRef = useRef<HTMLDivElement>(null);
   const loadPromiseRef = useRef<Promise<{
     library: ScenarioSummary[];
     templates: LabTemplate[];
@@ -248,8 +249,6 @@ export function AttackLabWorkspace({
 
   const [leftPanel, setLeftPanel] = useState<SidePanelState>({ kind: "awaiting" });
   const [rightPanel, setRightPanel] = useState<SidePanelState>({ kind: "awaiting" });
-
-  useSegmentedIndicator(tabsRef, `${source}:${library.length}`);
 
   const isCustom = source === "Custom payload";
   const hasCapturedResults = capturedOpen && Boolean(capturedText.trim());
@@ -536,7 +535,6 @@ export function AttackLabWorkspace({
     >
       <section className="toolbar lab-toolbar" aria-label="Comparison controls">
         <div
-          ref={tabsRef}
           className="segments"
           id="lab-tabs"
           role="group"
@@ -729,16 +727,16 @@ export function AttackLabWorkspace({
         minRightPx={260}
         ariaLabel="Resize Unprotected Agent and Mora Protected panels"
         left={
-          <section className="card stack">
-            <h2>Unprotected Agent</h2>
+          <section className="card stack lab-side">
+            <h2><span className="signal warn" aria-hidden="true" />Unprotected Agent</h2>
             <div className="stack" id="unprotected">
               <SidePanelView panel={leftPanel} onOpenDrawer={onOpenDrawer} />
             </div>
           </section>
         }
         right={
-          <section className="card stack">
-            <h2>Mora Protected</h2>
+          <section className="card stack lab-side">
+            <h2><span className="signal info" aria-hidden="true" />Mora Protected</h2>
             <div className="stack" id="protected">
               <SidePanelView panel={rightPanel} onOpenDrawer={onOpenDrawer} />
             </div>

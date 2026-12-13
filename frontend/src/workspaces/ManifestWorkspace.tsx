@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch } from "../api/client";
+import { CodeViewer } from "../components/CodeViewer";
 import { Chip } from "../components/Primitives";
 import { SplitPane } from "../components/SplitPane";
 import { TrifectaFlowGraph } from "../components/TrifectaFlowGraph";
 import type { TrifectaLeg } from "../components/TrifectaFlowGraph";
 import type { ManifestAuditResponse, WorkspaceId } from "../types/api";
-import { useSegmentedIndicator } from "../utils/workbench";
 
 const SAMPLE_CATALOG = {
   tools: [
@@ -42,7 +42,6 @@ export function ManifestWorkspace({
 }: ManifestWorkspaceProps) {
   const revisionRef = useRef(0);
   const visitedRef = useRef(false);
-  const formatSegmentsRef = useRef<HTMLDivElement>(null);
 
   const [catalogText, setCatalogText] = useState("");
   const [catalogSource, setCatalogSource] = useState("");
@@ -51,7 +50,6 @@ export function ManifestWorkspace({
   const [profileFormat, setProfileFormat] = useState<"TOML" | "JSON">("TOML");
   const [selectedLeg, setSelectedLeg] = useState<TrifectaLeg | null>(null);
 
-  useSegmentedIndicator(formatSegmentsRef, `${profileFormat}:${Boolean(auditResult)}`);
 
   const invalidate = useCallback(() => {
     revisionRef.current += 1;
@@ -155,7 +153,7 @@ export function ManifestWorkspace({
       await navigator.clipboard.writeText(profileText);
       onToast("Profile copied.");
     } catch {
-      onToast("Clipboard unavailable. Select and copy the TOML below.");
+      onToast(`Clipboard unavailable. Select and copy the ${profileFormat} below.`);
     }
   };
 
@@ -316,7 +314,14 @@ export function ManifestWorkspace({
                                 <Chip tone="warn">Warning</Chip>
                               </td>
                               <td className="mono col-tool">{row.tool}</td>
-                              <td className="mono col-path">{row.path}</td>
+                              <td className="mono col-path">
+                                {row.path.split(/(?<=\.)/).map((segment, index) => (
+                                  <Fragment key={index}>
+                                    {index > 0 && <wbr />}
+                                    {segment}
+                                  </Fragment>
+                                ))}
+                              </td>
                               <td className="col-finding">{row.message}</td>
                             </tr>
                           ))}
@@ -343,8 +348,8 @@ export function ManifestWorkspace({
                     </div>
                   </div>
                   <div
-                    ref={formatSegmentsRef}
                     className="segments"
+                    role="group"
                     aria-label="Profile format"
                   >
                     {(["TOML", "JSON"] as const).map((format) => (
@@ -358,7 +363,11 @@ export function ManifestWorkspace({
                       </button>
                     ))}
                   </div>
-                  <pre>{profileText}</pre>
+                  <CodeViewer
+                    text={profileText}
+                    language={profileFormat === "TOML" ? "toml" : "json"}
+                    label={`Suggested profile ${profileFormat}`}
+                  />
                 </section>
               </>
             )}
