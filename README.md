@@ -341,7 +341,7 @@ The v1.5.0 test suite covers stdio and Streamable HTTP enforcement, delegation a
 
 ## Credits
 
-The Mora command UI visual design credits Behance reference [#207407217](https://www.behance.net/gallery/207407217/). The Poppins font is distributed under the SIL Open Font License.
+The Mora command UI visual design credits Behance reference [#207407217](https://www.behance.net/gallery/207407217/). The Inter font is distributed under the SIL Open Font License.
 
 ## How this was built
 

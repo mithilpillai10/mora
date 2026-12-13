@@ -17,6 +17,7 @@ import inspect
 from io import BytesIO
 import json
 import logging
+import mimetypes
 import os
 from pathlib import Path
 import posixpath
@@ -2766,4 +2767,6 @@ async def serve_index() -> Response:
     return FileResponse(index_file)
 
 
+# Python's MIME database may omit WOFF2 on Windows.
+mimetypes.add_type("font/woff2", ".woff2")
 app.mount("/", StaticFiles(directory=str(_UI_DIST_DIR), html=True, check_dir=False), name="ui")

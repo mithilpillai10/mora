@@ -140,14 +140,25 @@ assert.equal(badge(true, null), 'MCP08 · verified · unanchored');
 
 def test_built_ui_dist_assets_and_zero_cdn_urls():
     index_html = UI_DIST / "index.html"
-    font_file = UI_DIST / "fonts" / "Poppins-Regular.ttf"
+    font_names = (
+        "InterVariable.woff2",
+        "InterVariable-Italic.woff2",
+        "JetBrainsMono-Regular.woff2",
+        "JetBrainsMono-Medium.woff2",
+        "JetBrainsMono-SemiBold.woff2",
+    )
     js_assets = list((UI_DIST / "assets").glob("*.js"))
     css_assets = list((UI_DIST / "assets").glob("*.css"))
 
     assert index_html.is_file(), "ui/dist/index.html missing (run npm --prefix frontend run build)"
-    assert font_file.is_file(), "ui/dist/fonts/Poppins-Regular.ttf missing"
     assert js_assets, "ui/dist/assets/*.js missing"
     assert css_assets, "ui/dist/assets/*.css missing"
+    built_css = "\n".join(path.read_text(encoding="utf-8") for path in css_assets)
+    for name in font_names:
+        font_file = UI_DIST / "fonts" / name
+        assert font_file.is_file(), f"{font_file} missing"
+        assert font_file.read_bytes().startswith(b"wOF2"), font_file
+        assert f"/fonts/{name}" in built_css, name
 
     allowed_js_urls = {
         "http://www.w3.org/2000/svg",
@@ -157,12 +168,12 @@ def test_built_ui_dist_assets_and_zero_cdn_urls():
         "https://react.dev/errors/",
     }
     allowed_ofl_urls = {
-        "https://github.com/itfoundry/Poppins",
+        "https://github.com/JetBrains/JetBrainsMono",
         "https://openfontlicense.org",
     }
 
     for path in UI_DIST.rglob("*"):
-        if not path.is_file() or path.suffix == ".ttf":
+        if not path.is_file() or path.suffix == ".woff2":
             continue
         urls = set(URL_PATTERN.findall(path.read_text(encoding="utf-8")))
         if path.name == "OFL.txt":
