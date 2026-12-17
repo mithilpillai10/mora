@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from tripwire.audit_chain import _strict_json_loads
 from tripwire.policy import read_bounded_regular_file
-from tripwire.tool_integrity import inspect_tool_metadata
+from tripwire.tool_integrity import inspect_and_sanitize_tool_description, inspect_tool_metadata
 
 
 MAX_MANIFEST_BYTES = 512 * 1024
@@ -81,12 +81,15 @@ _INGRESS_TERMS = (
     "read_feed", "fetch_feed", "load_file", "load_document", "read_document", "download",
     "get_webpage", "get_page", "fetch_url", "query_external", "calendar_events",
 )
-_SENSITIVE_TERMS = (
-    "database", "db_query", "query_db", "balance", "account", "employee", "user", "user_info",
-    "customer", "crm", "secret", "credential", "environment", "env_var", "private_file",
-    "read_file", "read_secret", "get_user", "get_employee", "get_customer", "get_account",
-    "transaction", "ssn", "payroll", "inbox",
-)
+_SENSITIVE_NOUNS = {
+    "account", "balance", "credential", "crm", "customer", "database", "db", "employee",
+    "env", "environment", "file", "inbox", "payroll", "secret", "ssn", "transaction", "user",
+}
+_FILE_PATH_KEYS = {"path", "file_path"}
+_READ_VERBS = {
+    "access", "download", "fetch", "get", "inspect", "load", "lookup", "open", "query",
+    "read", "retrieve", "search", "view",
+}
 _SINK_TERMS = (
     "send_email", "email_send", "send_message", "post_message", "direct_message", "send_slack",
     "webhook", "http_post", "post_url", "send_http", "transfer", "send_money", "pay",
@@ -98,6 +101,18 @@ _MUTATION_VERBS = {
     "move", "patch", "publish", "push", "remove", "rename", "replace", "send",
     "submit", "update", "upload", "write",
 }
+_EXECUTION_VERBS = {"eval", "evaluate", "exec", "execute", "invoke", "run", "spawn"}
+_NON_READ_VERBS = _MUTATION_VERBS | _EXECUTION_VERBS | {"enumerate", "list", "save"}
+_SHELL_NAMES = {"bash", "cmd", "powershell", "pwsh", "sh", "shell", "terminal", "zsh"}
+_EXECUTION_TARGETS = _SHELL_NAMES | {"code", "command", "commands", "script", "scripts"}
+_COMMAND_KEYS = {"cmd", "code", "command", "commands", "script", "shell_command", "source_code"}
+_CAMEL_CASE_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_CAPABILITY_TOKEN = re.compile(r"[a-z0-9]+")
+_EXECUTION_DESCRIPTION = re.compile(
+    r"(?<!not )(?<!never )\b(?:eval(?:uate)?|exec(?:ute)?|invoke|run|spawn)s?\s+"
+    r"(?:(?:a|an|any|arbitrary|provided|user supplied|native|system|host|local|shell|"
+    r"bash|powershell|python|javascript|os)\s+)*(?:code|commands?|scripts?|shell|bash|powershell)\b"
+)
 _WRITE_METHODS = {"post", "put", "patch", "delete"}
 _WRITE_METHOD_WORDS = re.compile(r"\b(?:post|put|patch|delete)\b", re.IGNORECASE)
 _RECIPIENT_KEYS = {"to", "cc", "bcc", "recipient", "recipients", "email", "channel", "user", "user_id", "destination"}
@@ -216,6 +231,18 @@ def _has_any(haystack: str, terms: tuple[str, ...]) -> bool:
     return any(term in haystack for term in terms)
 
 
+def _capability_tokens(value: str) -> list[str]:
+    return _CAPABILITY_TOKEN.findall(_CAMEL_CASE_BOUNDARY.sub(" ", value).lower())
+
+
+def _first_operation(tokens: list[str]) -> str:
+    for token in tokens:
+        for verb in (token, token.removesuffix("s"), token.removesuffix("es")):
+            if verb in _READ_VERBS or verb in _NON_READ_VERBS:
+                return verb
+    return ""
+
+
 def _inferred_keys(property_names: set[str]) -> tuple[set[str], set[str], set[str]]:
     recipients: set[str] = set()
     urls: set[str] = set()
@@ -241,7 +268,8 @@ def analyze_tool_manifest(tools: list[dict[str, Any]]) -> dict[str, Any]:
     ingress: set[str] = set()
     sensitive: set[str] = set()
     sinks: set[str] = set()
-    description_findings: list[dict[str, Any]] = []
+    execution: set[str] = set()
+    metadata_findings: list[dict[str, Any]] = []
     unguarded_sinks: set[str] = set()
     mutation_review: set[str] = set()
     all_properties: set[str] = set()
@@ -250,6 +278,10 @@ def analyze_tool_manifest(tools: list[dict[str, Any]]) -> dict[str, Any]:
         name = str(tool.get("name", ""))
         description = tool.get("description")
         description = description if isinstance(description, str) else ""
+        findings = inspect_tool_metadata(tool)
+        if findings:
+            metadata_findings.append({"tool": name, "findings": findings})
+            description, _ = inspect_and_sanitize_tool_description(name, description)
         schema = tool.get("inputSchema", tool.get("input_schema", {}))
         properties, writes, unresolved = _schema_capabilities(schema if isinstance(schema, dict) else {})
         property_names = set(properties)
@@ -262,12 +294,35 @@ def analyze_tool_manifest(tools: list[dict[str, Any]]) -> dict[str, Any]:
         evidence = f"{key_text} {property_detail}"
 
         canonical_name = name.lower().replace("-", "_")
+        name_tokens = _capability_tokens(name)
+        description_tokens = _capability_tokens(description)
+        name_words = set(name_tokens)
+        name_operation = _first_operation(name_tokens)
+        description_operation = _first_operation(description_tokens)
+        operation = name_operation or description_operation
+        normalized_keys = {"_".join(_capability_tokens(key)) for key in property_names}
+        sensitive_words = name_words | set(description_tokens)
+        sensitive_words.update(word for key in normalized_keys for word in key.split("_"))
+        has_sensitive_subject = any(
+            word in _SENSITIVE_NOUNS or word.removesuffix("s") in _SENSITIVE_NOUNS
+            for word in sensitive_words
+        )
         description_verb = description.lower().split(maxsplit=1)[0] if description.strip() else ""
         known = canonical_name in _KNOWN_ROLE_TOOLS
         annotations = tool.get("annotations")
         read_only_hint = annotations.get("readOnlyHint", annotations.get("read_only_hint")) if isinstance(annotations, dict) else None
         ingress_match = canonical_name in _KNOWN_INGRESS if known else _has_any(evidence, _INGRESS_TERMS)
-        sensitive_match = canonical_name in _KNOWN_SENSITIVE if known else _has_any(evidence, _SENSITIVE_TERMS)
+        sensitive_match = canonical_name in _KNOWN_SENSITIVE if known else (
+            operation in _READ_VERBS
+            and not name_words & {"list", "listing"}
+            and (has_sensitive_subject or bool(normalized_keys & _FILE_PATH_KEYS))
+        )
+        execution_match = (
+            canonical_name in _SHELL_NAMES
+            or bool(name_operation in _EXECUTION_VERBS and name_words & _EXECUTION_TARGETS)
+            or bool(operation in _EXECUTION_VERBS and normalized_keys & _COMMAND_KEYS)
+            or bool(_EXECUTION_DESCRIPTION.search(" ".join(description_tokens)))
+        )
         sink_match = canonical_name in _KNOWN_SINKS if known else (
             canonical_name.split("_", 1)[0] in _MUTATION_VERBS
             or description_verb in _MUTATION_VERBS
@@ -279,6 +334,8 @@ def analyze_tool_manifest(tools: list[dict[str, Any]]) -> dict[str, Any]:
             ingress.add(name)
         if name and sensitive_match:
             sensitive.add(name)
+        if name and execution_match:
+            execution.add(name)
         # Explicit write methods in the schema are stronger evidence than a hint.
         # A fetch with a body retains its existing outbound role.
         sink_match = sink_match or writes
@@ -292,16 +349,14 @@ def analyze_tool_manifest(tools: list[dict[str, Any]]) -> dict[str, Any]:
         if name and (unresolved or (not sink_match and not known and read_only_hint is False)):
             mutation_review.add(name)
 
-        findings = inspect_tool_metadata(tool)
-        if findings:
-            description_findings.append({"tool": name, "findings": findings})
-
     trifecta_active = bool(ingress and sensitive and sinks)
+    warning_count = sum(len(item["findings"]) for item in metadata_findings)
     risk_score = min(
         100,
         (40 if trifecta_active else 0)
         + min(30, len(unguarded_sinks) * 10)
-        + min(30, len(description_findings) * 15),
+        + (70 if execution else 0)
+        + min(30, warning_count * 15),
     )
     recipient_keys, url_keys, content_keys = _inferred_keys(all_properties)
     all_names = {str(tool.get("name")) for tool in tools if tool.get("name")}
@@ -319,11 +374,12 @@ def analyze_tool_manifest(tools: list[dict[str, Any]]) -> dict[str, Any]:
         "untrusted_ingress_tools": sorted(ingress),
         "sensitive_read_tools": sorted(sensitive),
         "outbound_sink_tools": sorted(sinks),
+        "execution_risk_tools": sorted(execution),
         "mutation_review_tools": sorted(mutation_review),
         "trifecta_active": trifecta_active,
         "unguarded_sinks": sorted(unguarded_sinks),
         "risk_score": risk_score,
-        "mcp03_findings": description_findings,
+        "mcp03_findings": metadata_findings,
         "recipient_arg_keys": sorted(recipient_keys),
         "url_arg_keys": sorted(url_keys),
         "content_arg_keys": sorted(content_keys),
@@ -359,8 +415,9 @@ def run_trifecta_audit_cli(manifest_path: Path, output_json: bool = False) -> in
             + f"Untrusted ingress: {', '.join(result['untrusted_ingress_tools']) or '(none)'}\n"
             + f"Sensitive reads: {', '.join(result['sensitive_read_tools']) or '(none)'}\n"
             + f"Outbound sinks: {', '.join(result['outbound_sink_tools']) or '(none)'}\n"
+            + f"Execution risk: {', '.join(result['execution_risk_tools']) or '(none)'}\n"
             + f"Mutation review: {', '.join(result['mutation_review_tools']) or '(none)'}\n"
-            + f"MCP03 findings: {len(result['mcp03_findings'])}\n"
+            + f"MCP03 findings: {sum(len(item['findings']) for item in result['mcp03_findings'])}\n"
         )
     return 0
 

@@ -6,7 +6,8 @@ import type {
   ScenarioSummary,
   WorkspaceId,
 } from "../types/api";
-import { pretty, useSegmentedIndicator } from "../utils/workbench";
+import { pretty } from "../utils/workbench";
+import { CodeViewer } from "./CodeViewer";
 
 interface NavItem {
   id: WorkspaceId;
@@ -19,6 +20,11 @@ const NAV_ITEMS: NavItem[] = [
   { id: "lab", label: "Attack Lab", path: "M6 2h6 M8 2v5l-5 8h12l-5-8V2" },
   { id: "trifecta", label: "Manifest Audit", path: "M2 3h5v5H2z M11 3h5v5h-5z M7 11h5v5H7z" },
   { id: "ledger", label: "Ledger & Policy", path: "M4 2h10v14H4z M6 6h6 M6 9h6 M6 12h4" },
+];
+
+const NAV_SECTIONS = [
+  { label: "Proxy", items: NAV_ITEMS.slice(0, 2) },
+  { label: "Audit", items: NAV_ITEMS.slice(2) },
 ];
 
 export interface LayoutProps {
@@ -76,8 +82,6 @@ export function Layout({
   toast,
   children,
 }: LayoutProps) {
-  const navRef = useRef<HTMLElement>(null);
-  const modeSegmentsRef = useRef<HTMLDivElement>(null);
   const paletteDialogRef = useRef<HTMLDialogElement>(null);
   const drawerDialogRef = useRef<HTMLDialogElement>(null);
   const authDialogRef = useRef<HTMLDialogElement>(null);
@@ -87,9 +91,6 @@ export function Layout({
 
   const [commandQuery, setCommandQuery] = useState("");
   const [tokenInput, setTokenInput] = useState("");
-
-  useSegmentedIndicator(navRef, activeWorkspace);
-  useSegmentedIndicator(modeSegmentsRef, `${currentMode ?? ""}:${changingMode}`);
 
   useEffect(() => {
     const dialog = paletteDialogRef.current;
@@ -181,8 +182,8 @@ export function Layout({
     onSubmitAuth(cleaned);
   };
 
-  const drawerText = drawerState.hasValue
-    ? pretty(drawerState.content)
+  const drawerText = drawerState.open && drawerState.hasValue
+    ? (pretty(drawerState.content) ?? "No data selected in this workspace.")
     : "No data selected in this workspace.";
 
   return (
@@ -192,6 +193,7 @@ export function Layout({
           <a
             className="brand"
             href="#stream"
+            aria-label="Mora Interceptor"
             onClick={(e) => {
               e.preventDefault();
               onSelectWorkspace("stream");
@@ -224,30 +226,8 @@ export function Layout({
             <small>{version ? `v${version}` : "…"}</small>
           </a>
 
-          <nav ref={navRef} aria-label="Workspaces">
-            {NAV_ITEMS.map((item) => (
-              <a
-                key={item.id}
-                href={`#${item.id}`}
-                title={item.label}
-                aria-label={item.label}
-                aria-current={activeWorkspace === item.id ? "page" : undefined}
-                onClick={(e) => {
-                  e.preventDefault();
-                  onSelectWorkspace(item.id);
-                }}
-              >
-                <svg aria-hidden="true" viewBox="0 0 18 18">
-                  <path d={item.path} />
-                </svg>
-                <span>{item.label}</span>
-              </a>
-            ))}
-          </nav>
-
-          <div className="actions">
+          <div className="chrome-tools">
             <div
-              ref={modeSegmentsRef}
               className="segments"
               aria-label="Enforcement mode"
               role="group"
@@ -277,6 +257,32 @@ export function Layout({
           </div>
         </div>
       </header>
+
+      <nav className="workspace-nav" aria-label="Workspaces">
+        {NAV_SECTIONS.map(({ label, items }) => (
+          <div className="nav-section" role="group" aria-label={label} key={label}>
+            <span className="nav-label" aria-hidden="true">{label}</span>
+            {items.map((item) => (
+              <a
+                key={item.id}
+                href={`#${item.id}`}
+                title={item.label}
+                aria-label={item.label}
+                aria-current={activeWorkspace === item.id ? "page" : undefined}
+                onClick={(e) => {
+                  e.preventDefault();
+                  onSelectWorkspace(item.id);
+                }}
+              >
+                <svg aria-hidden="true" viewBox="0 0 18 18">
+                  <path d={item.path} />
+                </svg>
+                <span>{item.label}</span>
+              </a>
+            ))}
+          </div>
+        ))}
+      </nav>
 
       <main>{children}</main>
 
@@ -366,7 +372,7 @@ export function Layout({
             Close
           </button>
         </div>
-        <pre id="raw">{drawerText}</pre>
+        <CodeViewer id="raw" text={drawerText} language={drawerState.hasValue ? "json" : "text"} label="Raw JSON" />
       </dialog>
 
       <dialog

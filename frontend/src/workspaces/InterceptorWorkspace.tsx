@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch } from "../api/client";
+import { CodeViewer } from "../components/CodeViewer";
 import { DelegationTreeGraph } from "../components/DelegationTreeGraph";
 import { Chip, Facts } from "../components/Primitives";
 import type { FactEntry } from "../components/Primitives";
@@ -16,11 +17,11 @@ import type {
 import {
   actionOf,
   actionTone,
+  canaryEvidence,
   classifyFrameStage,
   downloadFile,
   pretty,
   reasonOf,
-  useSegmentedIndicator,
 } from "../utils/workbench";
 
 type FrameFilter = "all" | "allow" | "alert" | "block";
@@ -32,6 +33,7 @@ const OVERSCAN = 12;
 const HEAD_HEIGHT = 28;
 const MAX_LIVE_EVENTS = 10000;
 const MAX_ROLE_AUDITS = 64;
+const INSPECTOR_VIEWS = ["Summary", "Payload", "Taint & Flow", "Raw JSON"] as const;
 
 const STAGE_FILTERS: Array<{ key: StageFilter; label: string }> = [
   { key: "all", label: "All Stages" },
@@ -44,6 +46,10 @@ const STAGE_FILTERS: Array<{ key: StageFilter; label: string }> = [
 
 function shortSessionId(id: string): string {
   return id.length > 14 ? `${id.slice(0, 12)}…` : id;
+}
+
+function formatMs(value: number | null | undefined): string {
+  return typeof value === "number" && Number.isFinite(value) ? `${value.toFixed(2)} ms` : "—";
 }
 
 function inferLocalRibbonAudit(names: string[]): ManifestAuditResponse {
@@ -159,7 +165,6 @@ export function InterceptorWorkspace({
   const listRef = useRef<HTMLDivElement>(null);
   const filterInputRef = useRef<HTMLInputElement>(null);
   const inspectorRef = useRef<HTMLElement>(null);
-  const sourceSegmentsRef = useRef<HTMLDivElement>(null);
 
   const selectionVersionRef = useRef(0);
   const recordingVersionRef = useRef(0);
@@ -187,6 +192,7 @@ export function InterceptorWorkspace({
   const [selectedVerdictId, setSelectedVerdictId] = useState<string | undefined>(undefined);
   const [inspectedDetail, setInspectedDetail] = useState<EventFrame | IncidentDetail | null>(null);
   const [inspectedFrame, setInspectedFrame] = useState<EventFrame | null>(null);
+  const [inspectorView, setInspectorView] = useState<(typeof INSPECTOR_VIEWS)[number]>("Summary");
   const [emptyHint, setEmptyHint] = useState(
     "Select a frame to inspect its session and evidence.",
   );
@@ -196,8 +202,6 @@ export function InterceptorWorkspace({
     data?: ManifestAuditResponse;
     message?: string;
   }>({ status: "empty" });
-
-  useSegmentedIndicator(sourceSegmentsRef, source);
 
   const storeFrame = useCallback((frame: EventFrame) => {
     if (!frame.id || !frame.type || !["verdict", "tool_call"].includes(frame.type)) return;
@@ -292,11 +296,6 @@ export function InterceptorWorkspace({
       return haystack.includes(query);
     });
   }, [allRows, filter, searchQuery, sessionFilter, stageFilter]);
-
-  const maxLatency = useMemo(
-    () => Math.max(1, ...allRows.map((frame) => frame.latency || 0)),
-    [allRows],
-  );
 
   const sessionCount = useMemo(
     () => new Set(allRows.map((f) => f.session_id)).size,
@@ -618,7 +617,9 @@ export function InterceptorWorkspace({
       action,
     });
     const evidence = detail.evidence || {};
-    const args = frame.args || evidence.args || {};
+    const payload = frame.args ?? detail.args ?? evidence.args;
+    const args = payload ?? {};
+    let canary: string | undefined;
 
     let title = detail.title || frame.tool || "Unknown tool";
     let fields: FactEntry[] = [];
@@ -638,11 +639,10 @@ export function InterceptorWorkspace({
       title = `Tool integrity decision on ${frame.tool || ""}`.trim();
       fields = [["Pin / metadata check", reason]];
     } else if (detector === "canary") {
-      const match = reason.match(
-        /Canary token detected in args:\s*([^\s(]+)(?:\s*\((.*?)-decoded\))?/i,
-      );
+      const match = canaryEvidence(reason);
+      canary = evidence.matched || match?.[1];
       fields = [
-        ["Canary match", evidence.matched || match?.[1]],
+        ["Canary match", canary],
         [
           "Encoding chain",
           evidence.encoding ||
@@ -714,82 +714,96 @@ export function InterceptorWorkspace({
 
     return (
       <>
-        <div>
-          <h3>{title}</h3>
-          <small>
-            {detail.source === "benchmark" ? "Recorded benchmark" : "Live gateway"}
-          </small>
+        <header className="inspector-header stack">
+          <div className="inspector-event">
+            <Chip tone={actionTone(action)}>{action || "Pending"}</Chip>
+            <h3 className="mono" title={title}>{title}</h3>
+          </div>
+          <div className="inspector-navigation">
+            <small>{detail.source === "benchmark" ? "Recorded benchmark" : "Live gateway"}</small>
+            <div className="segments" role="group" aria-label="Frame inspector view">
+              {INSPECTOR_VIEWS.map((view) => (
+                <button
+                  key={view}
+                  type="button"
+                  aria-pressed={inspectorView === view}
+                  onClick={() => setInspectorView(view)}
+                >
+                  {view}
+                </button>
+              ))}
+            </div>
+          </div>
+        </header>
+        <div className="inspector-body stack" key={inspectorView}>
+          {inspectorView === "Summary" && (
+            <>
+              <div className="chips">
+                <Chip tone={actionTone(chain)}>{`MCP08 · ${chain}`}</Chip>
+                {stage ? <Chip>{`Stage ${stage} · ${detector}`}</Chip> : null}
+              </div>
+              <Facts entries={baseFacts} />
+              {fields.length > 0 && <Facts entries={fields} />}
+            </>
+          )}
+          {(inspectorView === "Payload" || inspectorView === "Raw JSON") && (
+            <CodeViewer
+              language={inspectorView === "Raw JSON" || payload ? "json" : "text"}
+              label={inspectorView === "Raw JSON" ? "Raw frame JSON" : "Frame arguments"}
+              text={inspectorView === "Raw JSON" ? pretty(detail) : payload ? pretty(payload) : "No arguments recorded."}
+              match={canary ? { value: canary, tone: action === "block" ? "bad" : "warn" } : undefined}
+            />
+          )}
+          {inspectorView === "Taint & Flow" && (
+            <>
+              <DelegationTreeGraph delegation={detail.delegation ?? frame.delegation} />
+              <h3>Session Taint Ribbon</h3>
+              <div className="ribbon">
+                {ribbonAudit.status === "empty" && "No observed tool calls."}
+                {ribbonAudit.status === "loading" && "Classifying observed tools…"}
+                {ribbonAudit.status === "error" && ribbonAudit.message}
+                {ribbonAudit.status === "ready" &&
+                  ribbonRoles.map(([label, observed], idx) => (
+                    <Fragment key={label}>
+                      {idx > 0 ? " → " : null}
+                      <Chip tone={observed.length ? "info" : ""} title={observed.join(", ")}>
+                        {`${label} · ${observed.length ? "seen" : "unseen"}`}
+                      </Chip>
+                    </Fragment>
+                  ))}
+              </div>
+              <small>
+                Highlighted roles are inferred from tool names seen through this step,
+                including blocked attempts.
+              </small>
+              <h3>Timeline</h3>
+              <ol className="timeline">
+                {timeline.map((item, idx) => (
+                  <li key={`${item.step ?? idx}-${item.tool ?? ""}`}>
+                    <strong className={item.is_incident ? "warn" : undefined}>
+                      {item.tool || "Unknown tool"}
+                    </strong>
+                    {" · "}
+                    {item.verdict || "tools/call"}
+                    <small>{item.args_summary || ""}</small>
+                  </li>
+                ))}
+              </ol>
+            </>
+          )}
         </div>
-
-        <div className="chips">
-          <Chip tone={actionTone(chain)}>{`MCP08 · ${chain}`}</Chip>
-          {stage ? <Chip>{`Stage ${stage} · ${detector}`}</Chip> : null}
-        </div>
-
         <div className="inspector-tools actions">
-          <button type="button" onClick={() => onOpenDrawer(detail)}>
-            Raw JSON
-          </button>
-          <button
-            type="button"
-            onClick={() =>
-              downloadFile(`${entry}.json`, pretty(detail), "application/json")
-            }
-          >
+          <button type="button" onClick={() => onOpenDrawer(detail)}>Open JSON drawer</button>
+          <button type="button" onClick={() => downloadFile(`${entry}.json`, pretty(detail), "application/json")}>
             Export JSON
           </button>
-          <button type="button" onClick={() => void exportMarkdown()}>
-            Export MD
-          </button>
+          <button type="button" onClick={() => void exportMarkdown()}>Export MD</button>
         </div>
-
-        <Facts entries={baseFacts} />
-        {fields.length > 0 && <Facts entries={fields} />}
-        <DelegationTreeGraph delegation={detail.delegation ?? frame.delegation} />
-
-        <h3>Session Taint Ribbon</h3>
-        <div className="ribbon">
-          {ribbonAudit.status === "empty" && "No observed tool calls."}
-          {ribbonAudit.status === "loading" && "Classifying observed tools…"}
-          {ribbonAudit.status === "error" && ribbonAudit.message}
-          {ribbonAudit.status === "ready" &&
-            ribbonRoles.map(([label, observed], idx) => (
-              <Fragment key={label}>
-                {idx > 0 ? " → " : null}
-                <Chip
-                  tone={observed.length ? "info" : ""}
-                  title={observed.join(", ")}
-                >
-                  {`${label} · ${observed.length ? "seen" : "unseen"}`}
-                </Chip>
-              </Fragment>
-            ))}
-        </div>
-        <small>
-          Highlighted roles are inferred from tool names seen through this step,
-          including blocked attempts.
-        </small>
-
-        <h3>Timeline</h3>
-        <ol className="timeline">
-          {timeline.map((item, idx) => (
-            <li key={`${item.step ?? idx}-${item.tool ?? ""}`}>
-              <strong className={item.is_incident ? "warn" : undefined}>
-                {item.tool || "Unknown tool"}
-              </strong>
-              {" · "}
-              {item.verdict || "tools/call"}
-              <small>{item.args_summary || ""}</small>
-            </li>
-          ))}
-        </ol>
       </>
     );
   };
 
   const lat = overview?.latency_ms;
-  const formatMs = (value: number | null | undefined) =>
-    value == null ? "—" : `${value} ms`;
   const detectorCounts = Object.entries(overview?.by_detector ?? {}).filter(
     ([, count]) => count > 0,
   );
@@ -814,7 +828,7 @@ export function InterceptorWorkspace({
     >
       <div className="toolbar">
         <h1 id="stream-title">Interceptor</h1>
-        <div id="kpis" className="filters">
+        <div id="kpis" className="segments" role="group" aria-label="Verdict filter">
           {(["all", "allow", "alert", "block"] as FrameFilter[]).map((key) => {
             const count =
               key === "all"
@@ -832,9 +846,8 @@ export function InterceptorWorkspace({
               </button>
             );
           })}
-          <small>{`Sessions: ${sessionCount}`}</small>
         </div>
-        <div className="filters stage-filters" role="group" aria-label="Stage filter">
+        <div className="segments" role="group" aria-label="Stage filter">
           {STAGE_FILTERS.map((item) => (
             <button
               key={item.key}
@@ -854,7 +867,8 @@ export function InterceptorWorkspace({
             title={`Clear session filter (${sessionFilter})`}
             onClick={() => setSessionFilter(null)}
           >
-            {`Session: ${shortSessionId(sessionFilter)} ×`}
+            <span>{`Session: ${sessionFilter}`}</span>
+            <span aria-hidden="true">×</span>
           </button>
         )}
         <input
@@ -866,7 +880,7 @@ export function InterceptorWorkspace({
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
         />
-        <div ref={sourceSegmentsRef} className="segments">
+        <div className="segments" role="group" aria-label="Traffic source">
           <button
             id="live-source"
             type="button"
@@ -965,7 +979,7 @@ export function InterceptorWorkspace({
                     <span>Time</span>
                     <span>Tool</span>
                     <span>Stage / Detector</span>
-                    <span>Latency</span>
+                    <span className="latency-heading">Latency</span>
                     <span>Verdict</span>
                     <span>Session</span>
                   </div>
@@ -992,10 +1006,7 @@ export function InterceptorWorkspace({
                         const toolStr = frame.tool || "Unknown tool";
                         const sessionId = frame.session_id || "";
                         const sessionStr = sessionId || "—";
-                        const hasLatency = Number.isFinite(frame.latency);
-                        const barWidth = hasLatency
-                          ? (32 * (frame.latency as number)) / maxLatency
-                          : 0;
+                        const latency = formatMs(frame.latency);
 
                         return (
                           <div
@@ -1003,6 +1014,7 @@ export function InterceptorWorkspace({
                             role="button"
                             tabIndex={0}
                             className="frame frame-columns"
+                            data-stripe={rowIndex % 2}
                             data-id={frame.id}
                             aria-pressed={selectedId === frame.id}
                             onClick={() => {
@@ -1016,6 +1028,7 @@ export function InterceptorWorkspace({
                               void inspect(frame);
                             }}
                             onKeyDown={(e) => {
+                              if (e.target !== e.currentTarget) return;
                               if (e.key === "Enter" || e.key === " ") {
                                 e.preventDefault();
                                 userPinnedOlderRef.current = rowIndex > 0;
@@ -1030,17 +1043,12 @@ export function InterceptorWorkspace({
                             ) : (
                               <span title={stageLabel}>{stageLabel}</span>
                             )}
-                            <span className="waterfall">
-                              {hasLatency ? (
-                                <i style={{ width: `${barWidth}px` }} />
-                              ) : null}
-                              {hasLatency ? `${frame.latency} ms` : "—"}
-                            </span>
+                            <span className="frame-latency" title={latency}>{latency}</span>
                             <Chip tone={actionTone(action)}>{action}</Chip>
                             {sessionId ? (
                               <button
                                 type="button"
-                                className="chip session-pill"
+                                className="session-id"
                                 title={`Filter session ${sessionStr}`}
                                 aria-pressed={sessionFilter === sessionId}
                                 onClick={(e) => {
@@ -1072,7 +1080,7 @@ export function InterceptorWorkspace({
             className="card inspector stack"
             aria-labelledby="inspector-title"
           >
-            <h2 id="inspector-title">Frame &amp; Taint Inspector</h2>
+            <h2 id="inspector-title">Frame inspector</h2>
             <div id="inspection" className="stack">
               {renderInspectorContent()}
             </div>
@@ -1082,16 +1090,19 @@ export function InterceptorWorkspace({
 
       <details className="telemetry-line">
         <summary>Decision telemetry</summary>
-        <span id="latency">
-          {`Median ${formatMs(lat?.median)}  ·  p95 ${formatMs(lat?.p95)}  ·  ${
-            lat?.n ?? "—"
-          } paired`}
-        </span>
-        <span id="detectors">
-          {detectorCounts.length
-            ? detectorCounts.map(([name, count]) => `${name} ${count}`).join("  ·  ")
-            : "No detector hits"}
-        </span>
+        <div className="details-body telemetry-metrics">
+          <span>{`${sessionCount} sessions`}</span>
+          <span id="latency">
+            {`Median ${formatMs(lat?.median)}  ·  p95 ${formatMs(lat?.p95)}  ·  ${
+              lat?.n ?? "—"
+            } paired`}
+          </span>
+          <span id="detectors">
+            {detectorCounts.length
+              ? detectorCounts.map(([name, count]) => `${name} ${count}`).join("  ·  ")
+              : "No detector hits"}
+          </span>
+        </div>
       </details>
     </section>
   );

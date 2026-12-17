@@ -52,10 +52,10 @@ export function DelegationTreeGraph({ delegation }: { delegation?: DelegationAtt
                   width={NODE_WIDTH}
                   height={NODE_HEIGHT}
                   rx={6}
-                  fill={active ? "var(--surface-3)" : "var(--surface-2)"}
-                  stroke={active ? "var(--blue)" : "var(--border)"}
+                  fill={active ? "var(--bg-selected)" : "var(--bg-panel)"}
+                  stroke={active ? "var(--active)" : "var(--border)"}
                 />
-                <text x={8} y={17} fill={active ? "var(--blue)" : "var(--muted)"} fontSize={9}>
+                <text x={8} y={17} fill={active ? "var(--active)" : "var(--muted)"} fontSize={9}>
                   {`DT_${index}${active ? " · acting" : ""}`}
                 </text>
                 <text x={8} y={34} fill="var(--text)" fontSize={11}>

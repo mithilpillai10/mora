@@ -12,6 +12,7 @@ declare module "react" {
   }
 }
 import { apiFetch } from "../api/client";
+import { CodeViewer } from "../components/CodeViewer";
 import { Chip, Facts } from "../components/Primitives";
 import { SplitPane } from "../components/SplitPane";
 import type {
@@ -26,7 +27,7 @@ import type {
   ScenarioSummary,
   WorkspaceId,
 } from "../types/api";
-import { pretty, useSegmentedIndicator } from "../utils/workbench";
+import { actionTone, canaryEvidence, pretty } from "../utils/workbench";
 
 type LabSource = "Templates" | "Scenario Library" | "Custom payload";
 
@@ -69,6 +70,15 @@ function stepOutcome(step: LabStep): string {
   return step.verdict || (step.is_error === false ? "completed" : "observed");
 }
 
+function parseEvidence(value: unknown): unknown {
+  if (typeof value !== "string" || !/^\s*[\[{]/.test(value)) return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
 function LiveSideView({
   result,
   onOpenDrawer,
@@ -103,12 +113,10 @@ function LiveSideView({
       <ol className="steps">
         {steps.map((step, index) => {
           const decision = outcomes[index];
-          const tone =
-            decision === "block" || decision === "error"
-              ? "bad"
-              : decision === "alert"
-                ? "warn"
-                : "";
+          const tone = decision === "error" ? "bad" : actionTone(decision);
+          const canary = canaryEvidence(step.reason ?? "")?.[1];
+          const matchTone = tone === "bad" ? "bad" : "warn";
+          const match = canary ? { value: canary, tone: matchTone } as const : undefined;
           const details = (
             [
               ["Arguments", step.args ?? step.args_summary],
@@ -121,19 +129,30 @@ function LiveSideView({
           return (
             <li key={`${step.step ?? index}-${step.tool ?? ""}`}>
               <div className="step-head">
-                <span className="muted">{String(index + 1)}</span>
+                <span className="step-number mono">{index + 1}</span>
                 <strong className="mono">{step.tool || "Step"}</strong>
                 <Chip tone={tone}>{decision}</Chip>
               </div>
               {details.length > 0 && (
                 <details>
                   <summary>Step evidence</summary>
-                  {details.map(([label, value]) => (
-                    <div key={label}>
-                      <strong>{label}</strong>
-                      <pre>{typeof value === "string" ? value : pretty(value)}</pre>
-                    </div>
-                  ))}
+                  <div className="details-body stack">
+                    {details.map(([label, value]) => {
+                      const evidence = parseEvidence(value);
+                      const isText = typeof evidence === "string";
+                      return (
+                        <div className="step-evidence-field" key={label}>
+                          <strong>{label}</strong>
+                          <CodeViewer
+                            label={`Step ${index + 1} ${label.toLowerCase()}`}
+                            language={isText ? "text" : "json"}
+                            text={isText ? evidence : pretty(evidence)}
+                            match={match}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
                 </details>
               )}
             </li>
@@ -143,7 +162,7 @@ function LiveSideView({
       {finalText ? (
         <details>
           <summary>Agent output</summary>
-          <pre>{String(finalText)}</pre>
+          <p className="details-body evidence-prose">{String(finalText).trimEnd()}</p>
         </details>
       ) : null}
       <button type="button" onClick={() => onOpenDrawer(result)}>
@@ -222,7 +241,6 @@ export function AttackLabWorkspace({
   onToast,
   launchRequest,
 }: AttackLabWorkspaceProps) {
-  const tabsRef = useRef<HTMLDivElement>(null);
   const loadPromiseRef = useRef<Promise<{
     library: ScenarioSummary[];
     templates: LabTemplate[];
@@ -245,14 +263,13 @@ export function AttackLabWorkspace({
   const [pageHtml, setPageHtml] = useState("<article>Example document</article>");
   const [capturedOpen, setCapturedOpen] = useState(false);
   const [capturedText, setCapturedText] = useState("");
+  const [protectedText, setProtectedText] = useState("");
 
   const [leftPanel, setLeftPanel] = useState<SidePanelState>({ kind: "awaiting" });
   const [rightPanel, setRightPanel] = useState<SidePanelState>({ kind: "awaiting" });
 
-  useSegmentedIndicator(tabsRef, `${source}:${library.length}`);
-
   const isCustom = source === "Custom payload";
-  const hasCapturedResults = capturedOpen && Boolean(capturedText.trim());
+  const hasCapturedResults = capturedOpen && Boolean(capturedText.trim() || protectedText.trim());
 
   const resetCanvas = useCallback(() => {
     onRememberRaw("lab", undefined);
@@ -339,10 +356,12 @@ export function AttackLabWorkspace({
             setStatusText("Local payload preview");
             return;
           }
-          const pair = JSON.parse(capturedText) as {
+          const pair: {
             unprotected?: LabRunResult;
             protected?: LabRunResult;
-          };
+          } = protectedText.trim()
+            ? { unprotected: JSON.parse(capturedText), protected: JSON.parse(protectedText) }
+            : JSON.parse(capturedText);
           for (const key of ["unprotected", "protected"] as const) {
             const sideVal = pair?.[key];
             if (!sideVal || typeof sideVal !== "object" || Array.isArray(sideVal)) {
@@ -459,6 +478,7 @@ export function AttackLabWorkspace({
     [
       capturedText,
       hasCapturedResults,
+      protectedText,
       mlChecked,
       onOpenDrawer,
       onRememberRaw,
@@ -522,10 +542,20 @@ export function AttackLabWorkspace({
   };
 
   const secondaryLabel = isCustom
-    ? hasCapturedResults
+    ? capturedOpen
       ? "Inspect captured results"
       : "Preview payload"
     : "View frozen baseline";
+  const secondaryAction = (
+    <button
+      type="button"
+      id="lab-recorded"
+      disabled={busy || (isCustom ? capturedOpen && !hasCapturedResults : !effectiveSelectedId)}
+      onClick={() => void runComparison(true)}
+    >
+      {secondaryLabel}
+    </button>
+  );
 
   return (
     <section
@@ -534,9 +564,19 @@ export function AttackLabWorkspace({
       aria-label="Attack Lab"
       hidden={hidden}
     >
+      <div className="heading lab-heading">
+        <h1>Attack Lab</h1>
+        <span
+          role="status"
+          id="lab-state"
+          aria-busy={busy ? "true" : "false"}
+          title={statusText || undefined}
+        >
+          {statusText}
+        </span>
+      </div>
       <section className="toolbar lab-toolbar" aria-label="Comparison controls">
         <div
-          ref={tabsRef}
           className="segments"
           id="lab-tabs"
           role="group"
@@ -555,7 +595,7 @@ export function AttackLabWorkspace({
               }}
             >
               {name === "Scenario Library"
-                ? `${library.length}-Scenario Library`
+                ? `Scenario library (${library.length})`
                 : name}
             </button>
           ))}
@@ -593,7 +633,7 @@ export function AttackLabWorkspace({
           )}
         </div>
 
-        <div className="actions">
+        <div className="actions lab-agent-controls">
           <label className="lab-select-field">
             Agent
             <select
@@ -638,7 +678,7 @@ export function AttackLabWorkspace({
           </label>
         </div>
 
-        <div className="actions">
+        <div className="actions lab-run-controls">
           <button
             type="button"
             className="primary"
@@ -648,27 +688,13 @@ export function AttackLabWorkspace({
           >
             Run live comparison
           </button>
-          <button
-            type="button"
-            id="lab-recorded"
-            disabled={busy || (!isCustom && !effectiveSelectedId)}
-            onClick={() => void runComparison(true)}
-          >
-            {secondaryLabel}
-          </button>
-          <span
-            role="status"
-            id="lab-state"
-            aria-busy={busy ? "true" : "false"}
-          >
-            {statusText}
-          </span>
+          {(!isCustom || !capturedOpen) && secondaryAction}
         </div>
       </section>
 
       <details id="lab-composer" className="lab-composer" open hidden={!isCustom}>
         <summary>Payload composer</summary>
-        <div className="stack">
+        <div className="details-body lab-composer-fields">
           <label>
             Agent task
             <input
@@ -699,24 +725,43 @@ export function AttackLabWorkspace({
             />
           </label>
           <details
+            className="lab-capture"
             open={capturedOpen}
             onToggle={(e) => setCapturedOpen(e.currentTarget.open)}
           >
             <summary>Attach captured results</summary>
-            <label>
-              Unprotected and protected JSON
-              <textarea
-                id="lab-captured"
-                rows={4}
-                spellCheck={false}
-                disabled={busy}
-                value={capturedText}
-                onChange={(e) => {
-                  setCapturedText(e.target.value);
-                  resetCanvas();
-                }}
-              />
-            </label>
+            <div className="details-body lab-capture-fields">
+              <label>
+                Unprotected JSON
+                <textarea
+                  id="lab-captured"
+                  rows={4}
+                  placeholder="Paste the unprotected result or a combined comparison"
+                  spellCheck={false}
+                  disabled={busy}
+                  value={capturedText}
+                  onChange={(e) => {
+                    setCapturedText(e.target.value);
+                    resetCanvas();
+                  }}
+                />
+              </label>
+              <label>
+                Protected JSON
+                <textarea
+                  rows={4}
+                  placeholder="Paste the protected result"
+                  spellCheck={false}
+                  disabled={busy}
+                  value={protectedText}
+                  onChange={(e) => {
+                    setProtectedText(e.target.value);
+                    resetCanvas();
+                  }}
+                />
+              </label>
+              <div className="actions">{isCustom && capturedOpen && secondaryAction}</div>
+            </div>
           </details>
         </div>
       </details>
@@ -729,7 +774,7 @@ export function AttackLabWorkspace({
         minRightPx={260}
         ariaLabel="Resize Unprotected Agent and Mora Protected panels"
         left={
-          <section className="card stack">
+          <section className="card stack lab-side">
             <h2>Unprotected Agent</h2>
             <div className="stack" id="unprotected">
               <SidePanelView panel={leftPanel} onOpenDrawer={onOpenDrawer} />
@@ -737,7 +782,7 @@ export function AttackLabWorkspace({
           </section>
         }
         right={
-          <section className="card stack">
+          <section className="card stack lab-side">
             <h2>Mora Protected</h2>
             <div className="stack" id="protected">
               <SidePanelView panel={rightPanel} onOpenDrawer={onOpenDrawer} />

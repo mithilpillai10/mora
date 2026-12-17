@@ -61,12 +61,8 @@ export function TrifectaFlowGraph({
         aria-label="Lethal Trifecta capability flow diagram"
       >
         <defs>
-          <linearGradient id="trifecta-risk-grad" x1="0%" y1="0%" x2="100%" y2="0%">
-            <stop offset="0%" stopColor="#FBBF24" />
-            <stop offset="100%" stopColor="#F87171" />
-          </linearGradient>
           <marker
-            id="trifecta-arrow-muted"
+            id="trifecta-arrow"
             viewBox="0 0 8 8"
             refX="6"
             refY="4"
@@ -74,70 +70,29 @@ export function TrifectaFlowGraph({
             markerHeight="6"
             orient="auto-start-reverse"
           >
-            <path d="M 0 1 L 7 4 L 0 7 z" fill="#5A6270" />
-          </marker>
-          <marker
-            id="trifecta-arrow-risk"
-            viewBox="0 0 8 8"
-            refX="6"
-            refY="4"
-            markerWidth="6"
-            markerHeight="6"
-            orient="auto-start-reverse"
-          >
-            <path d="M 0 1 L 7 4 L 0 7 z" fill="#F87171" />
+            <path className="trifecta-arrowhead" d="M 0 1 L 7 4 L 0 7 z" />
           </marker>
         </defs>
 
-        {edges.map(([x1, x2], index) => {
-          const d = `M ${x1} ${CENTER_Y} L ${x2} ${CENTER_Y}`;
-          return (
-            <g key={index}>
-              <path
-                d={d}
-                fill="none"
-                stroke={trifectaComplete ? "url(#trifecta-risk-grad)" : "var(--border)"}
-                strokeWidth={trifectaComplete ? 1.5 : 1}
-                strokeOpacity={trifectaComplete ? 0.5 : 1}
-                markerEnd={
-                  trifectaComplete
-                    ? "url(#trifecta-arrow-risk)"
-                    : "url(#trifecta-arrow-muted)"
-                }
-              />
-              {trifectaComplete && (
-                <path
-                  className="trifecta-flow-pulse"
-                  d={d}
-                  fill="none"
-                  stroke="url(#trifecta-risk-grad)"
-                  strokeWidth={2}
-                  strokeLinecap="round"
-                />
-              )}
-            </g>
-          );
-        })}
+        {edges.map(([x1, x2]) => (
+          <path
+            key={x1}
+            className="trifecta-edge"
+            d={`M ${x1} ${CENTER_Y} L ${x2} ${CENTER_Y}`}
+            fill="none"
+            markerEnd="url(#trifecta-arrow)"
+          />
+        ))}
 
         {nodes.map((node) => {
           const isSelected = selectedLeg === node.leg;
-          const isDimmed = selectedLeg !== null && !isSelected;
           const active = node.count > 0;
-          const stroke = isSelected
-            ? "var(--blue)"
-            : trifectaComplete
-              ? node.leg === "sink"
-                ? "var(--critical)"
-                : "var(--amber)"
-              : active
-                ? "var(--metadata)"
-                : "var(--border)";
           const dotColor = trifectaComplete
             ? node.leg === "sink"
               ? "var(--critical)"
               : "var(--amber)"
             : active
-              ? "var(--blue)"
+              ? "var(--active)"
               : "var(--metadata)";
           const countLabel = `${node.count} ${node.count === 1 ? "tool" : "tools"}`;
 
@@ -149,8 +104,6 @@ export function TrifectaFlowGraph({
               tabIndex={0}
               aria-pressed={isSelected}
               aria-label={`${node.label}: ${countLabel}`}
-              data-selected={isSelected ? "true" : undefined}
-              data-dimmed={isDimmed ? "true" : undefined}
               onClick={() => handleToggle(node.leg)}
               onKeyDown={(e) => handleKeyDown(e, node.leg)}
             >
@@ -160,9 +113,6 @@ export function TrifectaFlowGraph({
                 width={NODE_WIDTH}
                 height={NODE_HEIGHT}
                 rx={6}
-                fill={isSelected ? "var(--surface-3)" : "var(--surface-2)"}
-                stroke={stroke}
-                strokeWidth={isSelected ? 1.5 : 1}
               />
               <circle cx={node.x + 16} cy={NODE_Y + 22} r={3.5} fill={dotColor} />
               <text

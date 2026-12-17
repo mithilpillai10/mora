@@ -1,5 +1,3 @@
-import { useEffect } from "react";
-import type { RefObject } from "react";
 import type { EventFrame, LedgerResponse } from "../types/api";
 
 export function ledgerStatus({ chain_status, checkpoint }: LedgerResponse): string {
@@ -45,6 +43,10 @@ export function actionOf(frame: EventFrame): string | undefined {
 
 export function reasonOf(frame: EventFrame): string {
   return frame.verdict?.reason || frame.reason || "";
+}
+
+export function canaryEvidence(reason: string) {
+  return reason.match(/Canary token detected in args:\s*([^\s(]+)(?:\s*\((.*?)-decoded\))?/i);
 }
 
 export function classifyFrameStage(frame: EventFrame): [string, string] {
@@ -95,37 +97,4 @@ export function classifyFrameStage(frame: EventFrame): [string, string] {
     return ["2", "ML"];
   }
   return ["", detector && detector !== "none" ? detector : "—"];
-}
-
-export function useSegmentedIndicator(
-  groupRef: RefObject<HTMLElement | null>,
-  depKey: unknown,
-): void {
-  useEffect(() => {
-    const group = groupRef.current;
-    if (!group) return;
-
-    const align = () => {
-      const active = group.querySelector<HTMLElement>(
-        '[aria-current="page"], [aria-pressed="true"]',
-      );
-      if (!active || !active.offsetWidth) return;
-      group.style.setProperty("--indicator-x", `${active.offsetLeft}px`);
-      group.style.setProperty("--indicator-w", `${active.offsetWidth}px`);
-      group.style.setProperty("--indicator-h", `${active.offsetHeight}px`);
-    };
-
-    align();
-    const ro = new ResizeObserver(align);
-    ro.observe(group);
-    let cancelled = false;
-    document.fonts?.ready?.then(() => {
-      if (!cancelled) align();
-    });
-
-    return () => {
-      cancelled = true;
-      ro.disconnect();
-    };
-  }, [groupRef, depKey]);
 }

