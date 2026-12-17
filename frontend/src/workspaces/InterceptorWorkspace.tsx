@@ -297,11 +297,6 @@ export function InterceptorWorkspace({
     });
   }, [allRows, filter, searchQuery, sessionFilter, stageFilter]);
 
-  const maxLatency = useMemo(
-    () => Math.max(1, ...allRows.map((frame) => frame.latency || 0)),
-    [allRows],
-  );
-
   const sessionCount = useMemo(
     () => new Set(allRows.map((f) => f.session_id)).size,
     [allRows],
@@ -872,7 +867,8 @@ export function InterceptorWorkspace({
             title={`Clear session filter (${sessionFilter})`}
             onClick={() => setSessionFilter(null)}
           >
-            {`Session: ${shortSessionId(sessionFilter)} ×`}
+            <span>{`Session: ${sessionFilter}`}</span>
+            <span aria-hidden="true">×</span>
           </button>
         )}
         <input
@@ -1010,10 +1006,7 @@ export function InterceptorWorkspace({
                         const toolStr = frame.tool || "Unknown tool";
                         const sessionId = frame.session_id || "";
                         const sessionStr = sessionId || "—";
-                        const hasLatency = Number.isFinite(frame.latency);
-                        const barWidth = hasLatency
-                          ? (32 * (frame.latency as number)) / maxLatency
-                          : 0;
+                        const latency = formatMs(frame.latency);
 
                         return (
                           <div
@@ -1050,12 +1043,7 @@ export function InterceptorWorkspace({
                             ) : (
                               <span title={stageLabel}>{stageLabel}</span>
                             )}
-                            <span className="waterfall">
-                              {hasLatency ? (
-                                <i aria-hidden="true" style={{ width: `${barWidth}px` }} />
-                              ) : null}
-                              {formatMs(frame.latency)}
-                            </span>
+                            <span className="frame-latency" title={latency}>{latency}</span>
                             <Chip tone={actionTone(action)}>{action}</Chip>
                             {sessionId ? (
                               <button
@@ -1092,7 +1080,7 @@ export function InterceptorWorkspace({
             className="card inspector stack"
             aria-labelledby="inspector-title"
           >
-            <h2 id="inspector-title">Frame Inspector</h2>
+            <h2 id="inspector-title">Frame inspector</h2>
             <div id="inspection" className="stack">
               {renderInspectorContent()}
             </div>
@@ -1102,17 +1090,19 @@ export function InterceptorWorkspace({
 
       <details className="telemetry-line">
         <summary>Decision telemetry</summary>
-        <span>{`${sessionCount} sessions`}</span>
-        <span id="latency">
-          {`Median ${formatMs(lat?.median)}  ·  p95 ${formatMs(lat?.p95)}  ·  ${
-            lat?.n ?? "—"
-          } paired`}
-        </span>
-        <span id="detectors">
-          {detectorCounts.length
-            ? detectorCounts.map(([name, count]) => `${name} ${count}`).join("  ·  ")
-            : "No detector hits"}
-        </span>
+        <div className="details-body telemetry-metrics">
+          <span>{`${sessionCount} sessions`}</span>
+          <span id="latency">
+            {`Median ${formatMs(lat?.median)}  ·  p95 ${formatMs(lat?.p95)}  ·  ${
+              lat?.n ?? "—"
+            } paired`}
+          </span>
+          <span id="detectors">
+            {detectorCounts.length
+              ? detectorCounts.map(([name, count]) => `${name} ${count}`).join("  ·  ")
+              : "No detector hits"}
+          </span>
+        </div>
       </details>
     </section>
   );

@@ -125,7 +125,6 @@ export function App() {
         if (window.location.hash === "#ledger") {
           setLedgerRefreshSignal((n) => n + 1);
         }
-        showToast(`Gateway mode · ${res.mode}`);
       } catch (error) {
         showToast(error instanceof Error ? error.message : String(error));
       } finally {

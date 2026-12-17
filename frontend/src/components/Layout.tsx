@@ -226,34 +226,7 @@ export function Layout({
             <small>{version ? `v${version}` : "…"}</small>
           </a>
 
-          <nav aria-label="Workspaces">
-            {NAV_SECTIONS.map(({ label, items }) => (
-              <div className="nav-section" role="group" aria-label={label} key={label}>
-                <span className="nav-label" aria-hidden="true">{label}</span>
-                {items.map((item) => (
-                  <a
-                    key={item.id}
-                    href={`#${item.id}`}
-                    title={item.label}
-                    aria-label={item.label}
-                    aria-current={activeWorkspace === item.id ? "page" : undefined}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      onSelectWorkspace(item.id);
-                    }}
-                  >
-                    <svg aria-hidden="true" viewBox="0 0 18 18">
-                      <path d={item.path} />
-                    </svg>
-                    <span>{item.label}</span>
-                  </a>
-                ))}
-              </div>
-            ))}
-          </nav>
-
-          <div className="sidebar-tools">
-            <span className="nav-label" aria-hidden="true">System</span>
+          <div className="chrome-tools">
             <div
               className="segments"
               aria-label="Enforcement mode"
@@ -284,6 +257,32 @@ export function Layout({
           </div>
         </div>
       </header>
+
+      <nav className="workspace-nav" aria-label="Workspaces">
+        {NAV_SECTIONS.map(({ label, items }) => (
+          <div className="nav-section" role="group" aria-label={label} key={label}>
+            <span className="nav-label" aria-hidden="true">{label}</span>
+            {items.map((item) => (
+              <a
+                key={item.id}
+                href={`#${item.id}`}
+                title={item.label}
+                aria-label={item.label}
+                aria-current={activeWorkspace === item.id ? "page" : undefined}
+                onClick={(e) => {
+                  e.preventDefault();
+                  onSelectWorkspace(item.id);
+                }}
+              >
+                <svg aria-hidden="true" viewBox="0 0 18 18">
+                  <path d={item.path} />
+                </svg>
+                <span>{item.label}</span>
+              </a>
+            ))}
+          </div>
+        ))}
+      </nav>
 
       <main>{children}</main>
 

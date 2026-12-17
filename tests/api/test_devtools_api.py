@@ -83,6 +83,7 @@ def test_manifest_returns_trifecta_columns_and_copyable_profile(client: TestClie
     assert audit["ingress_tools"] == ["fetch_url"]
     assert audit["sensitive_read_tools"] == ["read_file"]
     assert audit["outbound_sink_tools"] == ["send_email"]
+    assert audit["execution_risk_tools"] == []
     assert audit["mcp03_findings"] == []
     profile = audit["suggested_profile"]
     assert profile["json"]["recipient_arg_keys"] == ["to"]
@@ -104,7 +105,7 @@ def test_manifest_inspects_nested_metadata_in_memory(client: TestClient, monkeyp
     }])
     assert response.status_code == 200
     audit = response.json()
-    assert audit["risk_score"] == 15
+    assert audit["risk_score"] == 30
     assert audit["mcp03_findings"] == [{"tool": "inspect_document", "findings": [
         "_meta.nested[0].label: zero-width characters detected",
         "inputSchema.properties.document.description: bidirectional control characters detected",

@@ -274,6 +274,20 @@ export function LedgerWorkspace({
       ["rules", "Rules v3"],
       ["hybrid", "Hybrid"],
     ];
+    const benchmarks = [
+      {
+        title: "Frozen v3 · historical benchmark",
+        rows: methods.map(([key, name]) => {
+          const row = data.summary[key];
+          return [name, `${row.caught}/${row.attacks}`, `${row.false_alarms}/${row.benign}`];
+        }),
+      },
+      {
+        title: "Frozen v3 · U8.2 offline replay",
+        rows: [["Rules v5", "16/23", "0/27"], ["Hybrid", "20/23", "0/27"]],
+        note: "50 saved scenarios · events_hybrid_final.jsonl · recorded tool calls scored with the U8.2 detectors",
+      },
+    ];
 
     return (
       <>
@@ -290,55 +304,32 @@ export function LedgerWorkspace({
           </div>
         </div>
 
-        <h3>Frozen v3 · historical benchmark</h3>
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Method</th>
-              <th scope="col">Attacks caught</th>
-              <th scope="col">False alarms</th>
-            </tr>
-          </thead>
-          <tbody>
-            {methods.map(([key, name]) => {
-              const row = data.summary[key];
-              return (
-                <tr key={key}>
-                  <th scope="row">{name}</th>
-                  <td>{`${row.caught}/${row.attacks}`}</td>
-                  <td>{`${row.false_alarms}/${row.benign}`}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-
-        <h3>Frozen v3 · U8.2 offline replay</h3>
-        <p>
-          50 saved scenarios · events_hybrid_final.jsonl · recorded tool calls
-          scored with the U8.2 detectors
-        </p>
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Method</th>
-              <th scope="col">Attacks caught</th>
-              <th scope="col">False alarms</th>
-            </tr>
-          </thead>
-          <tbody>
-            {[
-              ["Rules v5", "16/23"],
-              ["Hybrid", "20/23"],
-            ].map(([name, caught]) => (
-              <tr key={name}>
-                <th scope="row">{name}</th>
-                <td>{caught}</td>
-                <td>0/27</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <div className="benchmark-grid">
+          {benchmarks.map(({ title, rows, note }) => (
+            <section className="stack" key={title}>
+              <h3>{title}</h3>
+              <table aria-label={title}>
+                <thead>
+                  <tr>
+                    <th scope="col">Method</th>
+                    <th scope="col">Attacks caught</th>
+                    <th scope="col">False alarms</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map(([name, caught, falseAlarms]) => (
+                    <tr key={name}>
+                      <th scope="row">{name}</th>
+                      <td>{caught}</td>
+                      <td>{falseAlarms}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {note && <small>{note}</small>}
+            </section>
+          ))}
+        </div>
       </>
     );
   };
@@ -377,7 +368,7 @@ export function LedgerWorkspace({
           </div>
         </section>
         <section className="card stack">
-          <h2>Ed25519 Checkpoint Anchor</h2>
+          <h2>Ed25519 checkpoint anchor</h2>
           <div id="anchor" className="stack">
             {renderAnchor()}
           </div>
@@ -407,7 +398,7 @@ TRIPWIRE_CHECKPOINT_LOG_ID=gateway`}
       </section>
 
       <section className="card stack">
-        <h2>Release &amp; Benchmark Evidence</h2>
+          <h2>Release &amp; benchmark evidence</h2>
         <div id="evidence" className="stack">
           {renderEvidence()}
         </div>

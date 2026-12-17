@@ -79,6 +79,7 @@ export function ManifestWorkspace({
         if (revisionRef.current !== ticket) return;
         onRememberRaw("trifecta", report);
         setAuditResult(report);
+        setSelectedLeg(null);
         setProfileFormat("TOML");
         setStatusText("Audit complete");
       } catch (error) {
@@ -137,6 +138,8 @@ export function ManifestWorkspace({
   const visibleFindings = activeTools
     ? findings.filter((row) => activeTools.has(row.tool))
     : findings;
+  const hiddenFindingCount = findings.length - visibleFindings.length;
+  const executionTools = auditResult?.execution_risk_tools ?? [];
 
   const profileText = auditResult
     ? profileFormat === "TOML"
@@ -184,36 +187,40 @@ export function ManifestWorkspace({
         ariaLabel="Resize catalog editor and Trifecta findings"
         left={
           <section className="card stack">
-            <div className="card-head">
-              <label htmlFor="catalog">
-                <strong>tools/list JSON</strong>
-              </label>
-              <button type="button" id="sample" onClick={loadSample}>
-                Load sample
-              </button>
+            <div className="catalog-editor stack">
+              <div className="card-head">
+                <label htmlFor="catalog">
+                  <strong>tools/list JSON</strong>
+                </label>
+                <div className="actions">
+                  <button type="button" id="sample" onClick={loadSample}>
+                    Load sample
+                  </button>
+                  <button
+                    type="button"
+                    className="primary"
+                    id="audit"
+                    onClick={() => void auditCatalog()}
+                  >
+                    Audit manifest
+                  </button>
+                </div>
+              </div>
+              <textarea
+                id="catalog"
+                rows={6}
+                spellCheck={false}
+                placeholder='{"tools": []}'
+                value={catalogText}
+                onChange={(e) => {
+                  setCatalogSource("Edited catalog");
+                  setCatalogText(e.target.value);
+                  invalidate();
+                }}
+              />
             </div>
-            <small id="catalog-source">{catalogSource}</small>
-            <textarea
-              id="catalog"
-              rows={6}
-              spellCheck={false}
-              placeholder='{"tools": []}'
-              value={catalogText}
-              onChange={(e) => {
-                setCatalogSource("Edited catalog");
-                setCatalogText(e.target.value);
-                invalidate();
-              }}
-            />
-            <div className="actions">
-              <button
-                type="button"
-                className="primary"
-                id="audit"
-                onClick={() => void auditCatalog()}
-              >
-                Audit manifest
-              </button>
+            <div className="catalog-status">
+              <small id="catalog-source">{catalogSource}</small>
               <span id="audit-state" role="status">
                 {statusText}
               </span>
@@ -225,7 +232,7 @@ export function ManifestWorkspace({
             {auditResult && (
               <>
                 <section className="card stack">
-                  <div className="card-head">
+                  <div className="card-head trifecta-card-head">
                     <div>
                       <h2>Lethal Trifecta</h2>
                       <p>
@@ -236,17 +243,18 @@ export function ManifestWorkspace({
                         }`}
                       </p>
                     </div>
-                    <div className="actions">
+                    <div className="trifecta-header-actions">
                       {activeGroup && (
                         <button
                           type="button"
                           className="chip info"
+                          aria-label={`Clear filter: ${activeGroup.title}`}
                           onClick={() => setSelectedLeg(null)}
                         >
                           {`${activeGroup.title} ×`}
                         </button>
                       )}
-                      <Chip tone={auditResult.trifecta_complete ? "warn" : "info"}>
+                      <Chip tone={auditResult.trifecta_complete || executionTools.length ? "warn" : "info"}>
                         {`Heuristic risk ${auditResult.risk_score}/100`}
                       </Chip>
                     </div>
@@ -287,15 +295,33 @@ export function ManifestWorkspace({
                       );
                     })}
                   </div>
+                  {executionTools.length > 0 && (
+                    <div className="role-group">
+                      <h3>Execution risk</h3>
+                      <ul>
+                        {executionTools.map((name) => (
+                          <li key={name} className="mono">{name}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </section>
 
                 <section className="card stack">
                   <div className="card-head">
                     <h2>MCP03 metadata findings</h2>
-                    {activeGroup && (
-                      <small>{`Filtered to ${activeGroup.title}`}</small>
-                    )}
                   </div>
+                  {activeGroup && (
+                    <div className="actions">
+                      <small role="status">
+                        {`${visibleFindings.length} ${visibleFindings.length === 1 ? "warning" : "warnings"} for ${activeGroup.title}`}
+                        {hiddenFindingCount > 0 && ` (${hiddenFindingCount} hidden by filter)`}
+                      </small>
+                      {hiddenFindingCount > 0 && (
+                        <button type="button" onClick={() => setSelectedLeg(null)}>Show all</button>
+                      )}
+                    </div>
+                  )}
                   {visibleFindings.length ? (
                     <div className="findings-wrap">
                       <table className="findings">
@@ -328,9 +354,7 @@ export function ManifestWorkspace({
                         </tbody>
                       </table>
                     </div>
-                  ) : activeGroup && findings.length ? (
-                    <p>{`No metadata poisoning warnings for ${activeGroup.title}.`}</p>
-                  ) : (
+                  ) : !activeGroup && (
                     <p>No metadata poisoning warnings.</p>
                   )}
                 </section>
@@ -364,7 +388,7 @@ export function ManifestWorkspace({
                     ))}
                   </div>
                   <CodeViewer
-                    text={profileText}
+                    text={profileText.trimEnd()}
                     language={profileFormat === "TOML" ? "toml" : "json"}
                     label={`Suggested profile ${profileFormat}`}
                   />
