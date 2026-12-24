@@ -310,16 +310,27 @@ def test_ci_workflow_preserved_and_dockerfile_has_oci_and_notices() -> None:
     assert all(re.search(r"@sha256:[0-9a-f]{64}\b", line) for line in dockerfile.splitlines() if line.startswith("FROM "))
 
 
-def test_distribution_docs_distinguish_pending_from_available() -> None:
+def test_distribution_docs_link_published_artifacts_and_install_commands() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     docker_doc = (ROOT / "docs" / "DOCKER.md").read_text(encoding="utf-8")
     releasing_doc = (ROOT / "docs" / "RELEASING.md").read_text(encoding="utf-8")
 
-    assert "uvx --from tripwire-mcp mora ui --app" in readme
-    assert "pipx install tripwire-mcp" in readme
-    assert "ghcr.io/mithilpillai10/mora" in readme
-    assert "Not yet published" in readme
-    assert "Currently available" in readme
+    # The last published version can differ from the next version under development.
+    release = re.search(r"https://github\.com/mithilpillai10/mora/releases/tag/v(\d+\.\d+\.\d+)\)", readme)
+    assert release is not None
+    version = release.group(1)
+    for doc in (readme, docker_doc, releasing_doc):
+        assert release.group(0) in doc
+        assert "https://github.com/mithilpillai10/mora/pkgs/container/mora" in doc
+        for stale in ("not yet published", "pending publication", "pending first tagged release", "once published"):
+            assert stale not in doc.lower()
+    for doc in (readme, releasing_doc):
+        assert f"https://pypi.org/project/tripwire-mcp/{version}/" in doc
+    for doc in (readme, docker_doc):
+        assert f"docker run --rm -p 127.0.0.1:8000:8000 ghcr.io/mithilpillai10/mora:{version}" in doc
+    assert f"python -m pip install tripwire-mcp=={version}" in readme
+    assert f"uvx --from tripwire-mcp=={version} mora ui --app" in readme
+    assert f"pipx install tripwire-mcp=={version}" in readme
     assert "release-ready" not in readme.lower()
     assert "without writable `site-packages`, override writable runtime paths" not in readme
     assert "config.ensure_directories()" in readme
@@ -327,10 +338,8 @@ def test_distribution_docs_distinguish_pending_from_available() -> None:
     assert "writable package installation directory" in readme
     assert "pwd.getpwuid(os.getuid()).pw_dir/.mora/locks" in readme
 
-    assert "Not yet published" in docker_doc
-    assert "currently available" in docker_doc
-    assert "ghcr.io/mithilpillai10/mora" in docker_doc
-    assert "127.0.0.1:8000:8000" in docker_doc
+    assert f"docker pull ghcr.io/mithilpillai10/mora:{version}" in docker_doc
+    assert re.search(r"ghcr\.io/mithilpillai10/mora@sha256:[0-9a-f]{64}\b", docker_doc)
 
     assert "PyPI Trusted Publisher" in releasing_doc
     assert "tripwire-mcp" in releasing_doc

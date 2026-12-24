@@ -1,45 +1,54 @@
 # Mora v1.6.0 — Behavior-Based Security Gateway for MCP Agents
 
-Mora is the product name. `tripwire-mcp` is the Python distribution that installs the `mora` and `tripwire` commands. [Apache-2.0 license](LICENSE)
+Mora is an [Apache-2.0 licensed](LICENSE) security gateway between an MCP agent and its tool servers. It inspects calls before they reach downstream tools. Decoy tools and canary values expose suspicious behavior. Rules, session taint tracking and a behavioral model help Mora decide when to allow, flag or block a call.
 
-Mora v1.6.0 adds a unified multi-server MCP 2026-07-28 stdio gateway over mixed stdio and Streamable HTTP upstreams, cross-server behavioral enforcement and Trifecta analysis, server-aware Workbench monitoring and offline aggregate manifest auditing, the `mora ui --app` launcher, and configured packaging/CI distribution workflows (PyPI/GHCR publication remains pending independent review, maintainer setup, and the first tagged release). Single-server stdio (`--policy`) and `mora proxy-http` modes remain available.
-
-Mora is a security gateway between an MCP agent and its tool servers. It evaluates tool behavior at the MCP boundary, where calls can be inspected before they reach downstream tools. Decoy tools and canary values expose suspicious behavior; deterministic rules, session taint tracking, and a multi-feature model can allow, alert on, or block calls.
+[Mora v1.6.0](https://github.com/mithilpillai10/mora/releases/tag/v1.6.0) connects one MCP 2026-07-28 stdio client to multiple stdio and Streamable HTTP servers. It adds cross-server behavioral checks and Trifecta analysis, server-aware Workbench monitoring, offline manifest auditing, and the `mora ui --app` launcher. Single-server stdio (`--policy`) and `mora proxy-http` remain available.
 
 ## Quick Start
 
-### Currently available installs
+### Install from PyPI
 
-Clone the repository and enter the checkout, or build the local Docker image below.
-
-```sh
-git clone https://github.com/mithilpillai10/mora.git && cd mora
-```
-
-### Planned package and container installs (pending publication)
-
-> **Not yet published.** PyPI (`tripwire-mcp`) and GHCR (`ghcr.io/mithilpillai10/mora`) distribution workflows are configured, pending independent review, maintainer setup, and the first tagged release. Use the local source or Docker Compose instructions below until the first stable tag (`vX.Y.Z`) is published.
-
-Once published, both CLI aliases (`mora` primary, `tripwire` compatibility alias, and `python -m tripwire`) will share the same entry point from the `tripwire-mcp` distribution:
+With Python 3.12 or later, install [`tripwire-mcp` 1.6.0](https://pypi.org/project/tripwire-mcp/1.6.0/) in a writable virtual environment. The package includes the built Workbench.
 
 ```sh
-# Ephemeral run via uv (requires uv and Python 3.12+)
-uvx --from tripwire-mcp mora ui --app
-
-# Persistent isolated install via pipx (requires pipx and Python 3.12+)
-pipx install tripwire-mcp
+python -m pip install tripwire-mcp==1.6.0
 mora ui --app
-# Compatibility alias:
-tripwire --help
-
-# Prebuilt container image from GHCR (loopback bind recommended)
-docker pull ghcr.io/mithilpillai10/mora:latest
-docker run --rm -p 127.0.0.1:8000:8000 ghcr.io/mithilpillai10/mora:latest
 ```
+
+Open [the Workbench](http://127.0.0.1:8000/) if the browser does not open automatically. Press Ctrl+C in the terminal to stop the server. The `mora`, `tripwire` and `python -m tripwire` commands share the same entry point.
+
+Alternatively, use `uvx` for a one-off run or `pipx` for a persistent isolated installation.
+
+```sh
+uvx --from tripwire-mcp==1.6.0 mora ui --app
+```
+
+```sh
+pipx install tripwire-mcp==1.6.0
+mora ui --app
+```
+
+### Run the prebuilt container
+
+The [public GHCR image](https://github.com/mithilpillai10/mora/pkgs/container/mora) serves the Workbench at [http://127.0.0.1:8000/](http://127.0.0.1:8000/). Run it with the host port bound to loopback.
+
+```sh
+docker run --rm -p 127.0.0.1:8000:8000 ghcr.io/mithilpillai10/mora:1.6.0
+```
+
+See the [Docker guide](https://github.com/mithilpillai10/mora/blob/main/docs/DOCKER.md) for the image digest, health check and local Compose setup.
+
+### Runtime files
 
 When relocating runtime data files, set `EVENTS_LOG_PATH`, `API_EVENTS_PATH`, `OUTBOX_PATH`, `SANDBOX_FILES_DIR`, or `SANDBOX_HTML_DIR`. Note that `config.ensure_directories()` still unconditionally creates `BASE_DIR/logs` (and `BASE_DIR/sandbox`, `files`, `web`, and `OUTBOX_PATH.parent`), so write-heavy operations (gateway/proxy runs, `logger.emit()`, Attack Lab, scenario runs, and `tools_server.py`) require a writable package installation directory such as a user virtual environment, `pipx`/`uvx` environment, or the container image where `/app/logs` and `/app/sandbox` are writable. Workbench locks are stored outside `site-packages`: under `%LOCALAPPDATA%\mora\locks` on Windows, and under the account's `pwd.getpwuid(os.getuid()).pw_dir/.mora/locks` on POSIX (independent of `HOME`). See the [release guide](docs/RELEASING.md) for maintainer setup and publication gates.
 
 ### Local setup
+
+To build from source, clone the repository and enter the checkout.
+
+```sh
+git clone https://github.com/mithilpillai10/mora.git && cd mora
+```
 
 Use Python 3.12 or later. Create and activate a virtual environment from the checkout root.
 
