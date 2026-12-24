@@ -1,18 +1,43 @@
-# Mora v1.5.0 — Behavior-Based Security Gateway for MCP Agents
+# Mora v1.6.0 — Behavior-Based Security Gateway for MCP Agents
 
 Mora is the product name. `tripwire-mcp` is the Python distribution that installs the `mora` and `tripwire` commands. [Apache-2.0 license](LICENSE)
 
-Mora v1.5.0 is a hardening-only release following the full five-slice security and reliability audit. It strengthens transport limits, ledger verification and recovery, credential handling, and Workbench isolation.
+Mora v1.6.0 adds a unified multi-server MCP 2026-07-28 stdio gateway over mixed stdio and Streamable HTTP upstreams, cross-server behavioral enforcement and Trifecta analysis, server-aware Workbench monitoring and offline aggregate manifest auditing, the `mora ui --app` launcher, and configured packaging/CI distribution workflows (PyPI/GHCR publication remains pending independent review, maintainer setup, and the first tagged release). Single-server stdio (`--policy`) and `mora proxy-http` modes remain available.
 
 Mora is a security gateway between an MCP agent and its tool servers. It evaluates tool behavior at the MCP boundary, where calls can be inspected before they reach downstream tools. Decoy tools and canary values expose suspicious behavior; deterministic rules, session taint tracking, and a multi-feature model can allow, alert on, or block calls.
 
 ## Quick Start
 
-Clone the repository and enter the checkout.
+### Currently available installs
+
+Clone the repository and enter the checkout, or build the local Docker image below.
 
 ```sh
 git clone https://github.com/mithilpillai10/mora.git && cd mora
 ```
+
+### Planned package and container installs (pending publication)
+
+> **Not yet published.** PyPI (`tripwire-mcp`) and GHCR (`ghcr.io/mithilpillai10/mora`) distribution workflows are configured, pending independent review, maintainer setup, and the first tagged release. Use the local source or Docker Compose instructions below until the first stable tag (`vX.Y.Z`) is published.
+
+Once published, both CLI aliases (`mora` primary, `tripwire` compatibility alias, and `python -m tripwire`) will share the same entry point from the `tripwire-mcp` distribution:
+
+```sh
+# Ephemeral run via uv (requires uv and Python 3.12+)
+uvx --from tripwire-mcp mora ui --app
+
+# Persistent isolated install via pipx (requires pipx and Python 3.12+)
+pipx install tripwire-mcp
+mora ui --app
+# Compatibility alias:
+tripwire --help
+
+# Prebuilt container image from GHCR (loopback bind recommended)
+docker pull ghcr.io/mithilpillai10/mora:latest
+docker run --rm -p 127.0.0.1:8000:8000 ghcr.io/mithilpillai10/mora:latest
+```
+
+When relocating runtime data files, set `EVENTS_LOG_PATH`, `API_EVENTS_PATH`, `OUTBOX_PATH`, `SANDBOX_FILES_DIR`, or `SANDBOX_HTML_DIR`. Note that `config.ensure_directories()` still unconditionally creates `BASE_DIR/logs` (and `BASE_DIR/sandbox`, `files`, `web`, and `OUTBOX_PATH.parent`), so write-heavy operations (gateway/proxy runs, `logger.emit()`, Attack Lab, scenario runs, and `tools_server.py`) require a writable package installation directory such as a user virtual environment, `pipx`/`uvx` environment, or the container image where `/app/logs` and `/app/sandbox` are writable. Workbench locks are stored outside `site-packages`: under `%LOCALAPPDATA%\mora\locks` on Windows, and under the account's `pwd.getpwuid(os.getuid()).pw_dir/.mora/locks` on POSIX (independent of `HOME`). See the [release guide](docs/RELEASING.md) for maintainer setup and publication gates.
 
 ### Local setup
 
@@ -40,15 +65,32 @@ mora --help
 tripwire --help
 ```
 
-The Workbench requires Node.js 22. Install the locked frontend dependencies and build before starting Uvicorn.
+The Workbench requires Node.js 22. Install the locked frontend dependencies and build before starting the UI launcher or Uvicorn.
 
 ```sh
 npm --prefix frontend ci
 npm --prefix frontend run build
+```
+
+Launch the local Workbench on `http://127.0.0.1:8000/` with `mora ui` (also available as `tripwire ui` or `python -m tripwire ui`). It runs a single foreground Uvicorn worker with reload disabled and checks that `ui/dist/index.html` exists before starting; if the build is missing, it exits nonzero with build instructions and does not install or build automatically.
+
+```powershell
+# Serve only (no browser launched)
+mora ui
+
+# Serve and open in a desktop-style app window
+mora ui --app
+```
+
+In `--app` mode on Windows, Mora searches standard install paths for Edge and then Chrome and launches the first executable found with `--app=http://127.0.0.1:8000/` using your existing browser profile (no custom `--user-data-dir`, remote debugging, or security-disabling flags). If neither browser is available or spawning fails, or on non-Windows platforms, Mora falls back to Python's `webbrowser.open()` and prints the manual URL while continuing to serve if that also fails. Press `Ctrl+C` to stop the server cleanly and release port `8000` and the worker lock; stopping the server never closes your browser, and closing the browser window does not stop the server. Limitations: fixed `127.0.0.1:8000` bind (no host/port/reload options), no native executable/installer, and no credentials are ever passed in browser arguments or URLs (when `TRIPWIRE_API_TOKEN` is set, API authentication still requires `Authorization: Bearer <token>` and single-use WebSocket tickets).
+
+You can still run Uvicorn directly if preferred:
+
+```sh
 python -m uvicorn api.main:app --host 127.0.0.1 --port 8000
 ```
 
-Check that the build created `ui/dist/index.html` before launching. Without that file, `GET /` returns HTTP 503. Build the frontend before packaging a wheel that serves the Workbench. [Open the local Workbench](http://localhost:8000)
+Check that the build created `ui/dist/index.html` before launching. Without that file, `GET /` returns HTTP 503. Build the frontend before packaging a wheel that serves the Workbench. [Open the local Workbench](http://127.0.0.1:8000)
 
 ### PowerShell demo and tests
 
@@ -97,6 +139,37 @@ python -m tripwire --policy docs/examples/policy.toml
 ```
 
 The policy supports `[gateway]`, `[downstream]`, `[canaries]`, `[egress]`, `[[decoys]]`, `[tools]`, `[logging]`, `[limits]`, `[delegation]`, `[skills]`, and `[tasks]`. The gateway resolves the downstream executable explicitly and inherits only a minimal environment. Its deterministic outbound tool schema classifier is implemented in `tripwire/classifier.py`. Serialized tool arguments are capped at 256 KiB (`MAX_ARGUMENT_BYTES = 262144`); calls over the cap fail closed even in monitor mode. The configurable downstream handshake timeout is `startup_timeout_s`, from 1 to 120 seconds, with a default of 15 seconds. See the [Gateway Mode guide](docs/gateway.md) for the complete policy schema and setup details.
+
+## Multi-server Gateway (stdio)
+
+Mora can present several stdio and Streamable HTTP upstreams as one MCP 2026-07-28 stdio endpoint. The aggregate tools list is sorted by virtual name. For example, `local__read_file` and `http__read_file` resolve to the same native name on different upstreams. The existing single-server stdio command above and `mora proxy-http` remain available for individual wrapping.
+
+From the checkout root with the virtual environment active, start the demo's loopback upstream in a separate terminal.
+
+```sh
+python -c "from tools_server import mcp; mcp.run(transport='streamable-http', host='127.0.0.1', port=8765)"
+```
+
+Configure the trusted MCP host to launch this command from the checkout root.
+
+```sh
+python -m tripwire --aggregator docs/examples/aggregator-local.toml --dedicated-workflow
+```
+
+The host must authorize the selected configuration and environment, dedicate the subprocess and its private pipes to one principal and one workflow, and close the process when that workflow ends. Use a separate process for each unrelated conversation or principal. A host that shares one configured MCP subprocess across conversations cannot use this mode. Client-supplied identities, delegation claims, and lifecycle metadata convey no authority.
+
+Use `server/discover` to learn capabilities, then `tools/list` before invoking a virtual tool. Follow `nextCursor` to finish listing. A stale cursor or route requires a fresh listing. A zero-TTL listing permits one immediate dispatch across the complete generation. Resubmit a call only if the host can establish it is safe to retry.
+
+Validate the configuration offline with `--check --aggregator FILE`. The [credentialed template](docs/examples/aggregator.toml) references environment variables per upstream. Choose `--policy` for behavioral policy settings and `--events` for an isolated event file.
+
+Current scope and limitations:
+- Client-facing multi-server aggregation is **stdio only**; `mora proxy-http` remains single-upstream.
+- The trusted host must enforce `--dedicated-workflow` (one process and private pipe pair per principal and workflow); Mora cannot infer conversation boundaries on a reused pipe.
+- Verified cross-server delegation is an **internal** process-local API; client-facing aggregate stdio refuses delegation-enabled policies.
+- Public aggregate clients do not supply trusted task-text authorization, so recipient-bearing outbound calls after untrusted ingress may be denied conservatively.
+- Operations handed off to a transport may produce side effects despite a lost reply or cancellation.
+
+See the [v1.6 architecture](docs/dev/V1_6_ARCHITECTURE.md#client-facing-aggregate-stdio-v16-client) for ownership, cache, and cancellation details.
 
 ## Multi-Agent Scoped Delegation (`MCP02:2025`)
 
@@ -231,7 +304,7 @@ Untrusted downstream servers require signer isolation under a separate OS identi
 
 ## Workbench and API Authentication
 
-The React and TypeScript Workbench includes Interceptor, Attack Lab, Manifest Audit, and Ledger & Policy. Vite builds the source in `frontend/src/` into `ui/dist/`, which FastAPI serves. The ledger shows chain verification and checkpoint status when evidence is available.
+The React and TypeScript Workbench includes server-aware Interceptor (exact `#server-filter`, virtual/native names, generation, and outcome evidence), Attack Lab, single- and multi-server Manifest Audit (`POST /audit/manifest` and `POST /audit/manifest/aggregate`), and Ledger & Policy. Vite builds the source in `frontend/src/` into `ui/dist/`, which FastAPI serves. The ledger shows chain verification and checkpoint status when evidence is available.
 
 Set `TRIPWIRE_API_TOKEN` in the API process to protect REST routes. Send `Authorization: Bearer <token>` on protected requests. `GET /policy` reports `"auth_required": true` after authentication. Public reads include `/`, `/health`, `/assets/*`, and `/fonts/*`.
 
@@ -289,7 +362,11 @@ This adapter suite contains 20 attacks and 12 benign traces across workspace, ba
 
 The un-gated hybrid produced three hard-negative false positives: `AD_BK_06`, `AD_SL_06`, and `AD_TR_08`. Schema-gated ML restricts scoring to the trained outbound schema, while declarative profiles map each domain's tools and argument roles. See the [AgentDojo adapter validation](docs/AGENTDOJO_VALIDATION.md).
 
-The v1.5.0 test suite covers stdio and Streamable HTTP enforcement, delegation and extension policies, credential isolation, audit ledger recovery and checkpoints, Workbench contracts, and field-audit replay. The Windows verification run recorded **1,098 passed and 1 skipped**.
+### Multi-Server Evaluation (`eval.run_multi_server`, Synthetic Scope)
+
+Run `python -m eval.run_multi_server --output <dir>` to evaluate the aggregate stdio gateway across all four transport pairs (`stdio->stdio`, `http->http`, `stdio->http`, `http->stdio`) in enforce mode with ML off, chained MCP08 audit, and synthetic loopback fixtures. The accepted v1.6-FIX verification recorded **12/12** attack calls and **12/12** attack workflows blocked, **0/160** ordinary benign call false positives, **16/16** benign workflows completed, **0/4** post-canary diagnostic denials (routine post-canary follow-ups now expect `ALLOW`), **37/37** verified MCP08 ledgers, **10/10** internal security checks, **5/5** verified delegation checks, and **2/2** static Trifecta checks. Sequential loopback scaling runs (ML off, 3 reps/scale, n=36 measured calls per point) recorded warm gateway median / p95 latencies of **51.1 / 58.0 ms** (1 server / 8 tools), **54.4 / 57.7 ms** (4 / 80), and **57.0 / 61.2 ms** (8 / 192), compared with **1.9–2.1 ms** direct stdio medians. These figures reflect synthetic single-host loopback fixtures and should not be extrapolated to concurrent or networked deployments; see [docs/dev/V1_6_EVAL.md](docs/dev/V1_6_EVAL.md).
+
+The v1.6.0 test suite covers single-server and multi-server stdio and Streamable HTTP enforcement, mixed-transport discovery, delegation and extension policies, cross-server Trifecta analysis, credential isolation, audit ledger recovery and checkpoints, distribution packaging, Workbench contracts, and field-audit replay. The pre-release Windows verification run recorded **1,798 passed and 1 skipped** (preceded by v1.5.0's **1,098 passed and 1 skipped**).
 
 ## API Reference
 
@@ -309,6 +386,8 @@ The v1.5.0 test suite covers stdio and Streamable HTTP enforcement, delegation a
 | `POST /run/{id}` | Run a scenario by ID. |
 | `POST /lab/run` | Run an Attack Lab configuration. |
 | `POST /policy/mode` | Change between Enforce and Monitor mode. |
+| `POST /audit/manifest` | Run offline single-server manifest and Trifecta audit. |
+| `POST /audit/manifest/aggregate` | Run offline multi-server aggregate manifest and cross-server Trifecta audit. |
 | `POST /ws/ticket` | Mint a short-lived WebSocket ticket when API authentication is enabled. |
 | `WS /ws` | Stream events to dashboard clients. |
 

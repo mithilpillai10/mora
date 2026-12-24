@@ -10,7 +10,7 @@ WebSocket access, send the Bearer header to `POST /ws/ticket` and connect to
 `/ws?ticket=<ticket>` with the single-use ticket within 30 seconds. Keep
 the host binding on loopback.
 
-## Build and run
+## Build and run (currently available)
 
 From the repository root:
 
@@ -23,6 +23,19 @@ Expected: the build completes, then Uvicorn reports that it is listening on
 `0.0.0.0:8000` inside the container. The host can reach it only at
 `http://127.0.0.1:8000`; `http://127.0.0.1:8000/health` should return
 `{"status":"ok"}` and the container should become healthy.
+
+## Prebuilt GHCR image (pending publication)
+
+> **Not yet published.** Automated GHCR publishing to `ghcr.io/mithilpillai10/mora` is configured in `.github/workflows/release.yml` and activates on the first trusted stable release tag (`vX.Y.Z`).
+
+Once published, pull a versioned tag (or `latest` for the newest stable release) and keep the host port binding on loopback:
+
+```sh
+docker pull ghcr.io/mithilpillai10/mora:v1.6.0
+docker run --rm -p 127.0.0.1:8000:8000 ghcr.io/mithilpillai10/mora:v1.6.0
+```
+
+Pass `-e TRIPWIRE_API_TOKEN=<token>` when exposing authenticated API access beyond default local checks. The container runs as the unprivileged `tripwire` user with read-only application code under `/app` and writable runtime directories at `/app/logs` and `/app/sandbox`, and includes a built-in `/health` healthcheck and OCI source/version/revision/license labels. See [docs/RELEASING.md](RELEASING.md) for maintainer GHCR visibility and recovery steps.
 
 Run the one-shot scripted benchmark in another terminal:
 

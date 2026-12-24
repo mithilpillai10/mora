@@ -98,6 +98,7 @@ def test_split_dashboard_assets_are_public_reads(
     ("POST", "/run/A01?protected=true", None),
     ("POST", "/lab/run", {"task": "auth test", "page_html": "<p>test</p>"}),
     ("POST", "/audit/manifest", {"tools": []}),
+    ("POST", "/audit/manifest/aggregate", {"servers": [{"server_id": "a", "tools": []}]}),
     ("GET", "/audit/ledger", None),
 ])
 def test_protected_rest_endpoints_reject_missing_wrong_and_malformed_tokens(

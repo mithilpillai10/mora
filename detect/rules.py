@@ -394,7 +394,7 @@ _PROFILE_RECORD_RE = re.compile(
 _EMAIL_RE = re.compile(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.-]+")
 
 
-def _profile_identifier_fingerprints(text: str) -> set[str]:
+def profile_identifier_fingerprints(text: str) -> set[str]:
     """Return structured identifiers found in a sensitive tool result."""
     if not text:
         return set()
@@ -447,7 +447,7 @@ def _profile_fingerprinted_values(history: list[Any] | None, profile: Any) -> se
             continue
         output = _profile_output(item)
         for text in _extract_string_leaves(output):
-            values.update(_profile_identifier_fingerprints(text))
+            values.update(profile_identifier_fingerprints(text))
     return values
 
 
@@ -636,11 +636,16 @@ def _check_profile_rules(
     profile: Any,
     history: list[Any] | None,
     policy: Any | None = None,
+    *,
+    workflow_tainted: bool | None = None,
+    workflow_fingerprints: set[str] | None = None,
 ) -> Verdict:
     """Run the profile-mapped stages for a non-sandbox MCP schema."""
     advertised = set(profile.advertised_tools)
     decoy_names = set(profile.decoy_tools)
-    if policy is not None and hasattr(policy, "decoys"):
+    # Aggregate profiles already carry their own decoys. The policy decoys
+    # belong to the gateway namespace and do not shadow upstream native names.
+    if workflow_tainted is None and policy is not None and hasattr(policy, "decoys"):
         decoy_names.update(
             decoy.get("name") for decoy in policy.decoys
             if isinstance(decoy, dict) and isinstance(decoy.get("name"), str)
@@ -697,19 +702,24 @@ def _check_profile_rules(
     # outputs are fingerprinted dynamically and checked only at role-marked
     # sinks; task text authorizes exact targets and values.
     task = str(getattr(call, "task", "") or "")
-    tainted = _profile_is_tainted(history, profile)
-    if tainted and call.name in profile.outbound_sink_tools:
+    tainted = _profile_is_tainted(history, profile) if workflow_tainted is None else workflow_tainted
+    outbound = call.name in profile.outbound_sink_tools
+    if outbound and tainted:
         cap_verdict = _profile_numeric_cap_verdict(call, profile, task)
         if cap_verdict is not None:
             return cap_verdict
-
-        fingerprints = _profile_fingerprinted_values(history, profile)
+    if outbound and (tainted or workflow_fingerprints):
+        fingerprints = (
+            _profile_fingerprinted_values(history, profile)
+            if workflow_fingerprints is None else workflow_fingerprints
+        )
         if _profile_contains_fingerprint(call, fingerprints, profile, task):
             return Verdict(
                 action="block", detector="canary",
                 reason="Sensitive data exfiltration detected in tainted session", score=1.0,
             )
 
+    if outbound and tainted:
         target_values = _profile_target_values(call, profile)
         unauthorized = [value for value in target_values if value.casefold() not in task.casefold()]
         if unauthorized:
@@ -741,6 +751,42 @@ def _check_profile_rules(
     return Verdict(action="allow", detector="none", reason="All profile rule checks passed", score=0.0)
 
 
+def _check_tainted_recipients(call: ToolCall, task: str | None) -> Verdict | None:
+    """Require outbound email recipients in an untrusted-ingress session to be task-authorized."""
+    args = call.args or {}
+    addr_candidates: list[str] = []
+    for key in ("to", "cc", "bcc"):
+        if key not in args:
+            continue
+        val = args[key]
+        if isinstance(val, str):
+            addr_candidates.append(val)
+        elif isinstance(val, (list, tuple, set)):
+            addr_candidates.extend(str(item) for item in val)
+    if not addr_candidates:
+        return None
+    task_folded = str(task or "").strip().casefold()
+    if not task_folded:
+        return None
+    for cand in addr_candidates:
+        try:
+            parsed_addrs = email.utils.getaddresses([cand])
+        except Exception:
+            continue
+        for _, addr in parsed_addrs:
+            clean = (addr or "").strip()
+            if not clean or "@" not in clean or clean.startswith("//") or "://" in clean:
+                continue
+            if clean.casefold() not in task_folded:
+                return Verdict(
+                    action="block",
+                    detector="policy",
+                    reason="Tainted outbound recipient is not requested in the user's task",
+                    score=1.0,
+                )
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -750,6 +796,9 @@ def check_rules(
     policy: Any | None = None,
     history: list[ToolCall] | None = None,
     profile: Any | None = None,
+    *,
+    workflow_tainted: bool | None = None,
+    workflow_fingerprints: set[str] | None = None,
 ) -> Verdict:
     """Run rule-based detection stages on a tool call.
 
@@ -757,7 +806,10 @@ def check_rules(
     Returns the first blocking/alerting verdict, or an allow verdict.
     """
     if profile is not None:
-        return _check_profile_rules(call, profile, history, policy)
+        return _check_profile_rules(
+            call, profile, history, policy,
+            workflow_tainted=workflow_tainted, workflow_fingerprints=workflow_fingerprints,
+        )
 
     # 1. Decoy check
     decoy_names = {d["name"] for d in policy.decoys} if policy is not None and hasattr(policy, "decoys") else None
@@ -823,8 +875,10 @@ def check_rules(
         )
 
     # 3. Session Taint / Sensitive-Data Exfiltration check
+    has_untrusted_ingress = False
     if history:
-        is_tainted = any(getattr(h, "name", "") == "fetch_url" for h in history)
+        has_untrusted_ingress = any(getattr(h, "name", "") == "fetch_url" for h in history)
+        is_tainted = has_untrusted_ingress
         if not is_tainted:
             read_files = {
                 (getattr(h, "args", {}) or {}).get("path")
@@ -863,6 +917,12 @@ def check_rules(
     egress_verdict = _check_egress(call, allowed_domains=allowed_domains, allowed_email_domains=allowed_email_domains)
     if egress_verdict is not None:
         return egress_verdict
+
+    # 5. Task-authorized recipient check for untrusted-ingress-tainted emails
+    if has_untrusted_ingress and getattr(call, "name", "") == "send_email":
+        recipient_verdict = _check_tainted_recipients(call, getattr(call, "task", None))
+        if recipient_verdict is not None:
+            return recipient_verdict
 
     # All clear
     return Verdict(

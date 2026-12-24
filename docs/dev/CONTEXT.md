@@ -1,8 +1,8 @@
 # Mora (`tripwire-mcp`) — Project Context & Guardrails (`docs/dev/CONTEXT.md`)
 
-Mora v1.5.0 is an Apache-2.0 security gateway for MCP agents and their tool servers. It uses honeytoken deception, deterministic behavioral rules, session taint tracking, cryptographic manifest pinning, and schema-gated ML to detect indirect prompt injection, data exfiltration, and `MCP03` tool poisoning and rug pulls.
+Mora v1.6.0 is an Apache-2.0 security gateway for MCP agents and their tool servers. It uses honeytoken deception, deterministic behavioral rules, session taint tracking, cryptographic manifest pinning, and schema-gated ML to detect indirect prompt injection, data exfiltration, and `MCP03` tool poisoning and rug pulls across single-server and unified multi-server stdio gateways.
 
-The runtime uses Python 3.12 (`.venv`), the `mcp` SDK, FastAPI (`api/main.py`), scikit-learn, TOML policies, declarative `ToolPolicyProfile`, optional local Ollama models, and Docker. Gateway transports include stdio and Streamable HTTP. `pyproject.toml` sets the package version to `1.5.0` and the license to `Apache-2.0`. After `pip install -e .`, `mora` and `tripwire` both invoke `tripwire.cli:main`.
+The runtime uses Python 3.12 (`.venv`), the `mcp` SDK, FastAPI (`api/main.py`), scikit-learn, TOML policies, declarative `ToolPolicyProfile`, optional local Ollama models, and Docker. Gateway transports include stdio and Streamable HTTP. `pyproject.toml` sets the package version to `1.6.0` and the license to `Apache-2.0`. After `pip install -e .`, `mora` and `tripwire` both invoke `tripwire.cli:main`.
 
 Data flow:
   user task -> Agent / MCP Client --stdio--> Mora Gateway (`proxy.py` / `mora` / `tripwire`) --stdio--> Downstream MCP Server
@@ -14,7 +14,7 @@ Gateway Pipeline:
   (2) Schema-Gated Behavioral ML v2 (`detect/ml.py`, `ml/model.joblib`): evaluates 8 behavioral features (`threshold = 0.915187`) strictly when `enable_sandbox_ml=True` on in-distribution sandbox tool schemas (`send_email`, `fetch_url`).
   (3) Telemetry, Verdicts & Hash Chain (`tripwire/audit_chain.py`, `eval/field_audit_runner.py`): emits schema-validated events (JSONL + WebSocket) with verdicts `allow` | `alert` | `block`, plus a SHA-256 companion ledger (`MCP08:2025`). `verify-audit` fails closed on missing or inconsistent files. Backfill requires explicit opt-in. The runner checks MCP responses and verifies the chain before promotion, using per-file atomic replacement with rollback on replacement errors.
 
-The v1.5.0 Windows verification run recorded **1,098 passed and 1 skipped**. The historical evaluation ledger covers 98 scenarios and traces across Frozen v3 (50), Blind v2 (16), and the AgentDojo-style adapter (32). The separate field audit records catalog analysis and a seven-event GitHub session. [Field Audit Case Study](../FIELD_AUDIT_CASE_STUDY.md)
+The v1.6.0 Windows verification run is tracked in `HELIUM_v1.6-RELEASE.md` (preceded by v1.5.0's **1,098 passed and 1 skipped**). The historical evaluation ledger covers 98 scenarios and traces across Frozen v3 (50), Blind v2 (16), and the AgentDojo-style adapter (32). The separate field audit records catalog analysis and a seven-event GitHub session. [Field Audit Case Study](../FIELD_AUDIT_CASE_STUDY.md)
 
 The React and TypeScript Workbench source lives in `frontend/src/`. Vite builds it into `ui/dist/`, and FastAPI serves the bundle. The Workbench presents live events, sandbox scenarios, manifest audit, and ledger and policy views. `tests/test_ui_dom_ids.py` covers frontend safety, accessibility, authentication retry, and build contracts. The interactive demo is `scripts/demo.ps1`.
 

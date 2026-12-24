@@ -15,13 +15,25 @@ import type {
   WorkspaceId,
 } from "../types/api";
 import {
+  SERVER_FILTER_ALL,
+  SERVER_FILTER_GATEWAY,
+  SERVER_FILTER_UNATTRIBUTED,
   actionOf,
   actionTone,
+  aggregateServerChipLabel,
+  aggregateServerIdentity,
+  aggregateServerLabel,
+  aggregateServerRef,
+  aggregateToolLabel,
   canaryEvidence,
   classifyFrameStage,
   downloadFile,
+  matchesServerFilter,
+  pairLiveEvents,
   pretty,
   reasonOf,
+  serverFilterKeyForId,
+  serverFilterOptionLabel,
 } from "../utils/workbench";
 
 type FrameFilter = "all" | "allow" | "alert" | "block";
@@ -99,16 +111,6 @@ export interface InterceptorWorkspaceProps {
   registerStreamControls: (controls: StreamControls) => void;
 }
 
-function byTime(a: EventFrame, b: EventFrame): number {
-  return String(b.ts ?? "").localeCompare(String(a.ts ?? ""));
-}
-
-function timestampMicros(timestamp: string | undefined): number {
-  const str = String(timestamp ?? "");
-  const fractional = str.match(/\.(\d+)/)?.[1] || "";
-  return Date.parse(str) * 1000 + Number(fractional.padEnd(6, "0").slice(3, 6));
-}
-
 function incidentIdOf(frame: EventFrame): string | undefined {
   if (frame.source && frame.id?.startsWith("INC-")) return frame.id;
   const action = actionOf(frame);
@@ -119,36 +121,13 @@ function incidentIdOf(frame: EventFrame): string | undefined {
   return undefined;
 }
 
-function pairLiveEvents(events: EventFrame[]): EventFrame[] {
-  const pending = new Map<string, EventFrame[]>();
-  const rows: EventFrame[] = [];
-  const sorted = [...events].sort((a, b) => -byTime(a, b));
-  for (const event of sorted) {
-    const key = JSON.stringify([
-      event.session_id,
-      event.tool,
-      event.call_id ?? event.call_sequence ?? null,
-    ]);
-    const queue = pending.get(key) || [];
-    if (event.type === "tool_call") {
-      const call: EventFrame = { ...event };
-      queue.push(call);
-      pending.set(key, queue);
-      rows.push(call);
-    } else {
-      const call = queue.shift();
-      if (call) {
-        call.type = "verdict";
-        call.verdict = event.verdict;
-        call.verdict_id = event.id;
-        call.delegation = event.delegation ?? call.delegation;
-        call.latency = (timestampMicros(event.ts) - timestampMicros(call.ts)) / 1000;
-      } else {
-        rows.push(event);
-      }
-    }
+function outcomeTone(outcome?: string): string {
+  if (!outcome) return "";
+  if (outcome === "complete") return "good";
+  if (outcome === "blocked" || /error|cancel|denied|reject|uncertain/i.test(outcome)) {
+    return "warn";
   }
-  return rows.reverse();
+  return "info";
 }
 
 export function InterceptorWorkspace({
@@ -161,6 +140,7 @@ export function InterceptorWorkspace({
   registerStreamControls,
 }: InterceptorWorkspaceProps) {
   const recentRef = useRef<Map<string, EventFrame>>(new Map());
+  const outcomesRef = useRef<Map<string, EventFrame>>(new Map());
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const filterInputRef = useRef<HTMLInputElement>(null);
@@ -183,6 +163,7 @@ export function InterceptorWorkspace({
   const [source, setSource] = useState<FrameSource>("live");
   const [filter, setFilter] = useState<FrameFilter>("all");
   const [stageFilter, setStageFilter] = useState<StageFilter>("all");
+  const [serverFilter, setServerFilter] = useState<string>(SERVER_FILTER_ALL);
   const [sessionFilter, setSessionFilter] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [scrollTop, setScrollTop] = useState(0);
@@ -204,7 +185,21 @@ export function InterceptorWorkspace({
   }>({ status: "empty" });
 
   const storeFrame = useCallback((frame: EventFrame) => {
-    if (!frame.id || !frame.type || !["verdict", "tool_call"].includes(frame.type)) return;
+    if (!frame.id || !frame.type) return;
+    if (frame.type === "tool_result") {
+      if (frame.aggregate?.call_id && frame.aggregate?.outcome) {
+        const outcomes = outcomesRef.current;
+        if (outcomes.has(frame.id)) outcomes.delete(frame.id);
+        outcomes.set(frame.id, frame);
+        while (outcomes.size > MAX_LIVE_EVENTS) {
+          const oldestKey = outcomes.keys().next().value;
+          if (oldestKey === undefined) break;
+          outcomes.delete(oldestKey);
+        }
+      }
+      return;
+    }
+    if (!["verdict", "tool_call"].includes(frame.type)) return;
     const recent = recentRef.current;
     if (recent.has(frame.id)) {
       recent.delete(frame.id);
@@ -269,12 +264,57 @@ export function InterceptorWorkspace({
   }, [onToast, refreshMetrics, storeFrame]);
 
   const pairedLive = useMemo(
-    () => pairLiveEvents([...recentRef.current.values()]),
+    () =>
+      pairLiveEvents([
+        ...recentRef.current.values(),
+        ...outcomesRef.current.values(),
+      ]),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [liveRevision],
   );
 
   const allRows = source === "live" ? pairedLive : recorded;
+
+  const serverOptions = useMemo(() => {
+    const named = new Set<string>();
+    let hasGateway = false;
+    let hasUnattributed = false;
+    for (const frame of allRows) {
+      const ref = aggregateServerRef(frame);
+      if (ref.kind === "gateway") hasGateway = true;
+      else if (ref.kind === "unattributed") hasUnattributed = true;
+      else named.add(ref.serverId);
+    }
+    const opts: Array<{ value: string; label: string }> = [
+      { value: SERVER_FILTER_ALL, label: serverFilterOptionLabel(SERVER_FILTER_ALL) },
+    ];
+    for (const id of [...named].sort()) {
+      const key = serverFilterKeyForId(id);
+      opts.push({ value: key, label: serverFilterOptionLabel(key) });
+    }
+    if (hasGateway) {
+      opts.push({
+        value: SERVER_FILTER_GATEWAY,
+        label: serverFilterOptionLabel(SERVER_FILTER_GATEWAY),
+      });
+    }
+    if (hasUnattributed) {
+      opts.push({
+        value: SERVER_FILTER_UNATTRIBUTED,
+        label: serverFilterOptionLabel(SERVER_FILTER_UNATTRIBUTED),
+      });
+    }
+    if (
+      serverFilter !== SERVER_FILTER_ALL &&
+      !opts.some((opt) => opt.value === serverFilter)
+    ) {
+      opts.push({
+        value: serverFilter,
+        label: serverFilterOptionLabel(serverFilter),
+      });
+    }
+    return opts;
+  }, [allRows, serverFilter]);
 
   const visibleRows = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -283,19 +323,26 @@ export function InterceptorWorkspace({
       if (filter !== "all" && act !== filter) return false;
       const [stage] = classifyFrameStage(frame);
       if (stageFilter !== "all" && stage !== stageFilter) return false;
+      if (!matchesServerFilter(frame, serverFilter)) return false;
       if (sessionFilter && frame.session_id !== sessionFilter) return false;
       if (!query) return true;
+      const agg = frame.aggregate;
       const haystack = [
         frame.tool,
+        aggregateServerChipLabel(frame),
+        agg?.native_name,
+        agg?.virtual_name,
+        agg?.outcome,
         frame.session_id,
         ...classifyFrameStage(frame),
         act,
       ]
+        .filter(Boolean)
         .join(" ")
         .toLowerCase();
       return haystack.includes(query);
     });
-  }, [allRows, filter, searchQuery, sessionFilter, stageFilter]);
+  }, [allRows, filter, searchQuery, serverFilter, sessionFilter, stageFilter]);
 
   const sessionCount = useMemo(
     () => new Set(allRows.map((f) => f.session_id)).size,
@@ -351,10 +398,20 @@ export function InterceptorWorkspace({
       void inspect(visibleRows[0], false);
       return;
     }
-    if (match.verdict_id && match.verdict_id !== selectedVerdictId) {
+    if (
+      (match.verdict_id && match.verdict_id !== selectedVerdictId) ||
+      match.aggregate?.outcome !== inspectedFrame?.aggregate?.outcome
+    ) {
       void inspect(match, false);
     }
-  }, [inspect, onRememberRaw, selectedId, selectedVerdictId, visibleRows]);
+  }, [
+    inspect,
+    inspectedFrame?.aggregate?.outcome,
+    onRememberRaw,
+    selectedId,
+    selectedVerdictId,
+    visibleRows,
+  ]);
 
   const liveTimeline = useCallback(
     (frame: EventFrame): TimelineItem[] => {
@@ -369,6 +426,7 @@ export function InterceptorWorkspace({
           tool: row.tool,
           verdict: actionOf(row),
           args_summary: row.args ? pretty(row.args) : "",
+          aggregate: row.aggregate,
         }));
     },
     [pairedLive],
@@ -385,6 +443,7 @@ export function InterceptorWorkspace({
           tool: inspectedFrame.tool,
           verdict: actionOf(inspectedFrame),
           args_summary: inspectedFrame.args ? pretty(inspectedFrame.args) : "",
+          aggregate: inspectedFrame.aggregate,
         },
       ];
     }
@@ -447,6 +506,7 @@ export function InterceptorWorkspace({
       if (ticket !== recordingVersionRef.current) return;
       setRecorded(response.incidents);
       setSessionFilter(null);
+      setServerFilter(SERVER_FILTER_ALL);
       setPendingNewCount(0);
       userPinnedOlderRef.current = false;
       setSelectedId(undefined);
@@ -463,6 +523,7 @@ export function InterceptorWorkspace({
     ++selectionVersionRef.current;
     setSource("live");
     setSessionFilter(null);
+    setServerFilter(SERVER_FILTER_ALL);
     setPendingNewCount(0);
     userPinnedOlderRef.current = false;
     setSelectedId(undefined);
@@ -487,7 +548,7 @@ export function InterceptorWorkspace({
   }, [hidden, hasVisibleRows]);
 
   useEffect(() => {
-    const filterKey = `${source}:${filter}:${stageFilter}:${sessionFilter ?? ""}:${searchQuery}`;
+    const filterKey = `${source}:${filter}:${stageFilter}:${serverFilter}:${sessionFilter ?? ""}:${searchQuery}`;
     if (filterKey !== prevFilterKeyRef.current) {
       prevFilterKeyRef.current = filterKey;
       prevTopIdRef.current = visibleRows[0]?.id;
@@ -533,7 +594,7 @@ export function InterceptorWorkspace({
     } else if (prevTopIdx === -1) {
       prevTopIdRef.current = visibleRows[0].id;
     }
-  }, [filter, searchQuery, selectedId, sessionFilter, source, stageFilter, visibleRows]);
+  }, [filter, searchQuery, selectedId, serverFilter, sessionFilter, source, stageFilter, visibleRows]);
 
   const jumpToLatest = useCallback(() => {
     userPinnedOlderRef.current = false;
@@ -681,9 +742,19 @@ export function InterceptorWorkspace({
     fields = fields.filter(([, value]) => value != null && value !== "");
     const entry = detail.id || frame.id;
 
+    const agg = detail.aggregate ?? frame.aggregate;
+    const aggServerId = aggregateServerChipLabel({ aggregate: agg });
     const baseFacts: FactEntry[] = [
       ["Session", detail.session_id],
       ["Decision", detail.action || actionOf(frame) || "Awaiting verdict"],
+      ...(aggServerId ? [["Server", aggServerId] as FactEntry] : []),
+      ...(agg?.native_name ? [["Native tool", agg.native_name] as FactEntry] : []),
+      ...(agg?.virtual_name ? [["Virtual tool", agg.virtual_name] as FactEntry] : []),
+      ...(agg?.call_id ? [["Call ID", agg.call_id] as FactEntry] : []),
+      ...(agg?.generation !== undefined ? [["Generation", agg.generation] as FactEntry] : []),
+      ...(agg?.outcome ? [["Outcome", agg.outcome] as FactEntry] : []),
+      ...(agg?.binding_id ? [["Binding ID", agg.binding_id] as FactEntry] : []),
+      ...(agg?.connection_id ? [["Connection ID", agg.connection_id] as FactEntry] : []),
       ...(!fields.some(([, value]) => value === reason) && reason
         ? [["Reason", reason] as FactEntry]
         : []),
@@ -741,6 +812,10 @@ export function InterceptorWorkspace({
               <div className="chips">
                 <Chip tone={actionTone(chain)}>{`MCP08 · ${chain}`}</Chip>
                 {stage ? <Chip>{`Stage ${stage} · ${detector}`}</Chip> : null}
+                {aggServerId ? <Chip tone="info">{`Server · ${aggServerId}`}</Chip> : null}
+                {agg?.outcome ? (
+                  <Chip tone={outcomeTone(agg.outcome)}>{`Outcome · ${agg.outcome}`}</Chip>
+                ) : null}
               </div>
               <Facts entries={baseFacts} />
               {fields.length > 0 && <Facts entries={fields} />}
@@ -778,16 +853,23 @@ export function InterceptorWorkspace({
               </small>
               <h3>Timeline</h3>
               <ol className="timeline">
-                {timeline.map((item, idx) => (
-                  <li key={`${item.step ?? idx}-${item.tool ?? ""}`}>
-                    <strong className={item.is_incident ? "warn" : undefined}>
-                      {item.tool || "Unknown tool"}
-                    </strong>
-                    {" · "}
-                    {item.verdict || "tools/call"}
-                    <small>{item.args_summary || ""}</small>
-                  </li>
-                ))}
+                {timeline.map((item, idx) => {
+                  const itemServer = aggregateServerChipLabel(item);
+                  const itemTool = aggregateToolLabel(item);
+                  return (
+                    <li
+                      key={`${item.step ?? idx}-${item.aggregate?.call_id ?? ""}-${itemTool}`}
+                    >
+                      <strong className={item.is_incident ? "warn" : undefined}>
+                        {itemServer ? `${itemServer} · ${itemTool}` : itemTool}
+                      </strong>
+                      {" · "}
+                      {item.verdict || "tools/call"}
+                      {item.aggregate?.outcome ? ` · ${item.aggregate.outcome}` : ""}
+                      <small>{item.args_summary || ""}</small>
+                    </li>
+                  );
+                })}
               </ol>
             </>
           )}
@@ -860,6 +942,19 @@ export function InterceptorWorkspace({
             </button>
           ))}
         </div>
+        <select
+          id="server-filter"
+          className="server-filter-select"
+          aria-label="Server filter"
+          value={serverFilter}
+          onChange={(e) => setServerFilter(e.target.value)}
+        >
+          {serverOptions.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
         {sessionFilter && (
           <button
             type="button"
@@ -977,6 +1072,7 @@ export function InterceptorWorkspace({
                 <>
                   <div className="frame-columns frame-head" aria-hidden="true">
                     <span>Time</span>
+                    <span>Server</span>
                     <span>Tool</span>
                     <span>Stage / Detector</span>
                     <span className="latency-heading">Latency</span>
@@ -1003,7 +1099,27 @@ export function InterceptorWorkspace({
                         const [stage, name] = classifyFrameStage(frame);
                         const stageLabel = stage ? `${stage} · ${name}` : name;
                         const timeStr = String(frame.ts || "").slice(11, 19);
-                        const toolStr = frame.tool || "Unknown tool";
+                        const serverKey = aggregateServerIdentity(frame);
+                        const serverLabel = aggregateServerLabel(frame);
+                        const toolStr = aggregateToolLabel(frame);
+                        const toolTitle = frame.aggregate
+                          ? [
+                              frame.aggregate.virtual_name
+                                ? `virtual: ${frame.aggregate.virtual_name}`
+                                : null,
+                              frame.aggregate.native_name
+                                ? `native: ${frame.aggregate.native_name}`
+                                : null,
+                              frame.aggregate.generation !== undefined
+                                ? `gen: ${frame.aggregate.generation}`
+                                : null,
+                              frame.aggregate.outcome
+                                ? `outcome: ${frame.aggregate.outcome}`
+                                : null,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")
+                          : toolStr;
                         const sessionId = frame.session_id || "";
                         const sessionStr = sessionId || "—";
                         const latency = formatMs(frame.latency);
@@ -1037,7 +1153,25 @@ export function InterceptorWorkspace({
                             }}
                           >
                             <span title={timeStr}>{timeStr}</span>
-                            <span title={toolStr}>{toolStr}</span>
+                            {serverLabel !== "—" ? (
+                              <button
+                                type="button"
+                                className="server-id-btn"
+                                title={`Filter server ${serverLabel}`}
+                                aria-pressed={serverFilter === serverKey}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setServerFilter((prev) =>
+                                    prev === serverKey ? SERVER_FILTER_ALL : serverKey,
+                                  );
+                                }}
+                              >
+                                {serverLabel}
+                              </button>
+                            ) : (
+                              <span className="muted">—</span>
+                            )}
+                            <span title={toolTitle}>{toolStr}</span>
                             {name === "MCP03" || name === "SEP-2663" ? (
                               <Chip title={stageLabel}>{stageLabel}</Chip>
                             ) : (

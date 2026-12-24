@@ -1,4 +1,4 @@
-import type { DelegationAttribution } from "./workbench";
+import type { AggregateAttribution, DelegationAttribution } from "./workbench";
 
 export type WorkspaceId = "stream" | "lab" | "trifecta" | "ledger";
 
@@ -27,6 +27,7 @@ export interface TimelineItem {
   verdict?: string | null;
   detector?: string | null;
   is_incident?: boolean;
+  aggregate?: AggregateAttribution;
 }
 
 export interface FrameEvidence {
@@ -57,6 +58,7 @@ export interface EventFrame {
   source?: string;
   audit_chain_status?: string;
   delegation?: DelegationAttribution;
+  aggregate?: AggregateAttribution;
   title?: string;
   step?: number;
   steps_total?: number;
@@ -271,6 +273,150 @@ export interface ManifestAuditResponse {
     json: Record<string, unknown>;
     toml: string;
   };
+}
+
+export type AggregateExposureMode =
+  | "none"
+  | "local_only"
+  | "cross_server_only"
+  | "mixed";
+
+export interface AggregateToolRef {
+  server_id: string;
+  native_name: string;
+  virtual_name: string;
+}
+
+export interface AggregateRoleSummary {
+  total_count: number;
+  servers?: string[];
+  witnesses: AggregateToolRef[];
+  truncated: boolean;
+}
+
+export type AggregateRoleKey =
+  | "untrusted_ingress"
+  | "sensitive_read"
+  | "outbound_sink"
+  | "execution_risk"
+  | "unguarded_sink"
+  | "mutation_review";
+
+export interface AggregateMetadataFinding {
+  server_id: string;
+  native_name: string;
+  virtual_name: string;
+  field: string;
+  finding: string;
+}
+
+export interface AggregateMetadataFindingsReport {
+  total_finding_count: number;
+  affected_tool_count: number;
+  entries: AggregateMetadataFinding[];
+  truncated: boolean;
+}
+
+export interface AggregateCrossServerExample {
+  distinct_server_count: number;
+  servers: string[];
+  untrusted_ingress: AggregateToolRef;
+  sensitive_read: AggregateToolRef;
+  outbound_sink: AggregateToolRef;
+}
+
+export interface AggregateArgKeysSummary {
+  total_count: number;
+  keys: string[];
+  suppressed_count: number;
+  truncated: boolean;
+}
+
+export interface AggregateToolNamesSummary {
+  total_count: number;
+  tools: string[];
+  truncated: boolean;
+}
+
+export interface AggregateServerReport {
+  server_id: string;
+  eligible_tool_count: number;
+  trifecta_active: boolean;
+  risk_score: number;
+  roles: Record<AggregateRoleKey, AggregateRoleSummary>;
+  mcp03_findings: AggregateMetadataFindingsReport;
+}
+
+export interface AggregateSuggestedServerRoles {
+  untrusted_ingress_tools: AggregateToolNamesSummary;
+  sensitive_read_tools: AggregateToolNamesSummary;
+  outbound_sink_tools: AggregateToolNamesSummary;
+  recipient_arg_keys: AggregateArgKeysSummary;
+  url_arg_keys: AggregateArgKeysSummary;
+  content_arg_keys: AggregateArgKeysSummary;
+}
+
+export interface AggregateQuarantineSummary {
+  total_count: number;
+  per_server: Record<
+    string,
+    {
+      count: number;
+      tools: string[];
+      truncated: boolean;
+    }
+  >;
+}
+
+export interface AggregateManifestAuditResponse {
+  schema_version: 1;
+  analysis_kind: "static_capability_exposure";
+  disclaimer: string;
+  policy_notice: string;
+  catalog: {
+    generation: number;
+    cache_scope: string;
+    freshness_status: string;
+    remaining_ttl_ms: number;
+    cache_reusable: boolean;
+    server_count: number;
+    eligible_tool_count: number;
+    quarantined_excluded: boolean;
+  };
+  scoring: {
+    semantics: string;
+    aggregate_rule: string;
+  };
+  aggregate: {
+    trifecta_active: boolean;
+    local_trifecta_active: boolean;
+    cross_server_trifecta_active: boolean;
+    requires_cross_server_combination: boolean;
+    exposure_mode: AggregateExposureMode;
+    local_trifecta_servers: string[];
+    cross_server_contributing_servers: string[];
+    risk_score: number;
+    roles: Record<AggregateRoleKey, AggregateRoleSummary>;
+    cross_server_example: AggregateCrossServerExample | null;
+    mcp03_findings: AggregateMetadataFindingsReport;
+  };
+  servers: AggregateServerReport[];
+  suggested_roles: {
+    is_runtime_policy: false;
+    per_server: Record<string, AggregateSuggestedServerRoles>;
+    aggregate_arg_keys: {
+      recipient_arg_keys: AggregateArgKeysSummary;
+      url_arg_keys: AggregateArgKeysSummary;
+      content_arg_keys: AggregateArgKeysSummary;
+    };
+  };
+  limits: {
+    max_witnesses_per_role: number;
+    max_witnesses_per_server_role: number;
+    max_metadata_findings: number;
+    max_arg_keys_per_category: number;
+  };
+  quarantine?: AggregateQuarantineSummary;
 }
 
 export interface LedgerCheckpoint {

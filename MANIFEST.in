@@ -1,0 +1,28 @@
+include LICENSE
+include THIRD_PARTY_NOTICES.md
+include README.md
+include requirements.txt
+include frontend/public/fonts/OFL.txt
+include sandbox/files/canary_credentials.env
+recursive-include ui/dist *
+
+prune tests
+prune logs
+prune keys
+prune frontend/node_modules
+prune eval/field_audit_artifacts
+prune docs/history
+prune .venv
+prune .agents
+prune .codex
+prune .impeccable
+prune .git
+prune .github
+prune .pytest_cache
+
+exclude sandbox/outbox.jsonl
+exclude sandbox/web/lab_*.html
+exclude docs/examples/policy.local.toml
+exclude ml/eval_real_stdout*.txt
+
+global-exclude __pycache__ *.py[cod] *.log *.chain *.chain.jsonl *.pem *.key *.p12 *.pfx *.jks .env .env.* .DS_Store
