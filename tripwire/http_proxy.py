@@ -207,9 +207,13 @@ def _is_loopback_host(hostname: str | None) -> bool:
     if clean == "localhost":
         return True
     try:
-        return ipaddress.ip_address(clean).is_loopback
+        address = ipaddress.ip_address(clean)
     except ValueError:
         return False
+    # Python versions differ on whether mapped IPv4 addresses inherit loopback status.
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return False
+    return address.is_loopback
 
 
 def validate_upstream_url(url: str, *, allow_insecure_upstream: bool = False) -> str:

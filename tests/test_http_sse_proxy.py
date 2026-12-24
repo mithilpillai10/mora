@@ -54,6 +54,8 @@ from tripwire.http_proxy import (
     CLIENT_INFO_META_KEY,
     _iter_bounded_sse_frames,
     create_http_proxy_app,
+    is_origin_allowed,
+    validate_upstream_url,
 )
 from tripwire.policy import DelegationPolicy, Policy
 
@@ -997,6 +999,15 @@ def test_upstream_scheme_and_plaintext_non_loopback_policy() -> None:
     assert HttpProxyConfig(
         upstream_url="http://remote.example/mcp", allow_insecure_upstream=True, proxy_token=""
     ).upstream_url == "http://remote.example/mcp"
+
+
+@pytest.mark.parametrize("host", ["[::ffff:127.0.0.1]", "[::ffff:7f00:1]"])
+def test_mapped_ipv4_does_not_get_implicit_loopback_access(host: str) -> None:
+    origin = f"http://{host}:8080"
+    with pytest.raises(HttpProxyConfigError):
+        validate_upstream_url(f"{origin}/mcp")
+    assert not is_origin_allowed(origin, ())
+    assert is_origin_allowed(origin, (origin,))
 
 
 def test_cli_proxy_http_check_and_secret_redaction(

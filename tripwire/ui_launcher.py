@@ -35,17 +35,17 @@ _WINDOWS_BROWSER_SPECS: tuple[tuple[BrowserCandidateKind, tuple[tuple[str, str],
     (
         "edge",
         (
-            ("PROGRAMFILES(X86)", r"Microsoft\Edge\Application\msedge.exe"),
-            ("PROGRAMFILES", r"Microsoft\Edge\Application\msedge.exe"),
-            ("LOCALAPPDATA", r"Microsoft\Edge\Application\msedge.exe"),
+            ("PROGRAMFILES(X86)", "Microsoft/Edge/Application/msedge.exe"),
+            ("PROGRAMFILES", "Microsoft/Edge/Application/msedge.exe"),
+            ("LOCALAPPDATA", "Microsoft/Edge/Application/msedge.exe"),
         ),
     ),
     (
         "chrome",
         (
-            ("PROGRAMFILES", r"Google\Chrome\Application\chrome.exe"),
-            ("PROGRAMFILES(X86)", r"Google\Chrome\Application\chrome.exe"),
-            ("LOCALAPPDATA", r"Google\Chrome\Application\chrome.exe"),
+            ("PROGRAMFILES", "Google/Chrome/Application/chrome.exe"),
+            ("PROGRAMFILES(X86)", "Google/Chrome/Application/chrome.exe"),
+            ("LOCALAPPDATA", "Google/Chrome/Application/chrome.exe"),
         ),
     ),
 )
