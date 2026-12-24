@@ -1,19 +1,19 @@
 # Releasing Mora (`tripwire-mcp`)
 
-This guide covers maintainer setup and release operations for `.github/workflows/release.yml`. No release is published until a maintainer configures the external trust settings below and pushes a trusted stable version tag (`vX.Y.Z`) to `mithilpillai10/mora`.
+[Mora v1.6.0](https://github.com/mithilpillai10/mora/releases/tag/v1.6.0) was published on December 24, 2026 from [commit `9f7749c`](https://github.com/mithilpillai10/mora/commit/9f7749cf9bef00efed016e75aa51a64eae79fb6f). The [release run](https://github.com/mithilpillai10/mora/actions/runs/51597061155) built and verified the Python distributions and container before publishing them. The GitHub Release lists the SHA-256 digests for all three artifacts.
 
 ## Distribution targets
 
-| Channel | Identifier | Auth mechanism | GitHub environment | Status |
+| Channel | Identifier | Auth mechanism | GitHub environment | Published version |
 |---|---|---|---|---|
-| PyPI | `tripwire-mcp` (`mora` primary CLI, `tripwire` alias) | OIDC Trusted Publishing (`id-token: write`, no API tokens) | `pypi` | Pending first tagged release |
-| GHCR | `ghcr.io/mithilpillai10/mora` (`<version>`, `v<version>`, `<major>.<minor>`, `latest`) | `GITHUB_TOKEN` (`packages: write`) | `ghcr` | Pending first tagged release |
+| PyPI | `tripwire-mcp` (`mora` primary CLI, `tripwire` alias) | OIDC Trusted Publishing (`id-token: write`, no API tokens) | `pypi` | [1.6.0](https://pypi.org/project/tripwire-mcp/1.6.0/) |
+| GHCR | `ghcr.io/mithilpillai10/mora` (`<version>`, `v<version>`, `<major>.<minor>`, `latest`) | `GITHUB_TOKEN` (`packages: write`) | `ghcr` | [1.6.0](https://github.com/mithilpillai10/mora/pkgs/container/mora) |
 
-## One-time maintainer setup
+## Maintainer checks before each release
 
 ### 1. PyPI Trusted Publisher (OIDC)
 
-For the first release of a new project on PyPI, register a **pending publisher** under PyPI Account Settings → **Publishing** (or project Settings → **Publishing** if the project already exists):
+The `tripwire-mcp` project already exists. Verify its Trusted Publisher under the project's **Publishing** settings.
 
 - **PyPI Project Name:** `tripwire-mcp`
 - **Owner:** `mithilpillai10`
@@ -25,21 +25,11 @@ Do **not** create or store `PYPI_API_TOKEN` in GitHub Secrets. The `publish-pypi
 
 ### 2. GitHub environments
 
-Create two environments under GitHub Repository Settings → **Environments**:
-
-1. **`pypi`**
-   - Require reviewer approval (recommended for production releases).
-   - Restrict deployment branches and tags to tag pattern `v[0-9]*.[0-9]*.[0-9]*` (or exact release tags).
-2. **`ghcr`**
-   - Optional reviewer approval matching `pypi` so both registries share the same human gate.
-   - Restrict deployment tags identically to `pypi`.
+Under repository **Settings → Environments**, verify the required reviewers and allowed deployment tags for both `pypi` and `ghcr`. If either environment is restricted to the exact `v1.6.0` tag, add the next approved release tag before pushing it. Keep both deployments subject to review.
 
 ### 3. GHCR visibility & linking
 
-The first push to `ghcr.io/mithilpillai10/mora` creates the package under `mithilpillai10`.
-
-- Verify the package is linked to `mithilpillai10/mora` (the image carries `org.opencontainers.image.source=https://github.com/mithilpillai10/mora`).
-- New GHCR packages default to **private**. If public pulls without login are desired, change visibility to **Public** under Package settings → **Danger Zone → Change visibility**.
+- Verify the public package remains linked to `mithilpillai10/mora` (the image carries `org.opencontainers.image.source=https://github.com/mithilpillai10/mora`).
 - Confirm Repository Settings → Actions → General → **Workflow permissions** allows read-only default token permissions (the workflow sets top-level `permissions: {}` and grants `packages: write` only to `publish-ghcr`).
 
 ## Release gates (fail-closed)
@@ -47,7 +37,7 @@ The first push to `ghcr.io/mithilpillai10/mora` creates the package under `mithi
 Before tagging `vX.Y.Z`:
 
 1. Update `[project].version` in `pyproject.toml` and `version` in `frontend/package.json` to `X.Y.Z` (and keep `api/main.py` FastAPI `version` in sync).
-2. Ensure `main` CI (`.github/workflows/ci.yml`) is green and all PRs are merged.
+2. Merge the release changes and verify `main` CI (`.github/workflows/ci.yml`) on the exact commit to tag.
 3. Run locally if desired:
    - `npm --prefix frontend ci && npm --prefix frontend run build`
    - `python scripts/validate_release.py tag --tag vX.Y.Z --ref-type tag --event-name push --repository mithilpillai10/mora`
@@ -60,6 +50,15 @@ Before tagging `vX.Y.Z`:
 2. `build-docker` (`permissions: contents: read`) builds `Dockerfile` once with OCI labels (`source`, `version`, `revision`, `created`, `licenses`), smoke-tests non-root execution, `/health`, `/`, fonts, bundled model/schema/notices, and directory permissions, saves the exact image archive (`mora-image.tar.gz`) plus SHA-256 and image ID, and uploads them.
 3. `publish-pypi` (`needs: [build-and-verify, build-docker]`, `environment: pypi`, `permissions: id-token: write`, no checkout) downloads the verified distributions, checks `SHA256SUMS.txt`, and publishes via SHA-pinned `pypa/gh-action-pypi-publish`.
 4. `publish-ghcr` (`needs: [build-and-verify, build-docker]`, `environment: ghcr`, `permissions: packages: write`, no checkout) downloads `mora-image.tar.gz`, verifies its SHA-256, image ID, and OCI labels, logs in with `GITHUB_TOKEN`, tags `<version>`, `v<version>`, `<major>.<minor>`, and `latest`, and pushes that exact verified image.
+
+## Approval and post-publication checks
+
+1. Open the `Release` run for the pushed tag. Verify the commit and both builds, then review the `pypi` and `ghcr` deployments. Confirm that both publish jobs succeed.
+2. Download the wheel and source archive from PyPI and compare their SHA-256 hashes with the verified release checksums. Install the wheel in a fresh virtual environment outside the checkout. Run `mora --help` and `tripwire --help`.
+3. Pull the versioned GHCR image anonymously. Compare its digest with the publish log and its OCI revision with the tagged commit. Follow the [Docker guide](DOCKER.md) to check the Workbench and `/health`.
+4. Publish the GitHub Release using the existing tag. Include installation instructions, artifact digests and the changelog. Confirm the stable release is marked **Latest**.
+
+The PyPI description comes from the README packaged at build time. The 1.6.0 description still contains the earlier publication notice. Check the rendered README before tagging the next version. Keep the published 1.6.0 files and tag unchanged.
 
 ## Partial-publication recovery
 

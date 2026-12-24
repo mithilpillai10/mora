@@ -10,7 +10,34 @@ WebSocket access, send the Bearer header to `POST /ws/ticket` and connect to
 `/ws?ticket=<ticket>` with the single-use ticket within 30 seconds. Keep
 the host binding on loopback.
 
-## Build and run (currently available)
+## Prebuilt GHCR image
+
+Pull the [public Mora image](https://github.com/mithilpillai10/mora/pkgs/container/mora)
+without signing in or cloning the repository. Bind the host port to loopback.
+
+```sh
+docker pull ghcr.io/mithilpillai10/mora:1.6.0
+docker run --rm -p 127.0.0.1:8000:8000 ghcr.io/mithilpillai10/mora:1.6.0
+```
+
+Open [the Workbench](http://127.0.0.1:8000/) and check
+[`/health`](http://127.0.0.1:8000/health) for HTTP 200. Press Ctrl+C to stop the container.
+
+The [v1.6.0 release](https://github.com/mithilpillai10/mora/releases/tag/v1.6.0)
+published both `1.6.0` and `v1.6.0`. The `1.6` and `latest` tags can move.
+To pull the exact verified image by digest, run
+
+```sh
+docker pull ghcr.io/mithilpillai10/mora@sha256:682fe4ab188559bc8399d0aab720ac1b9f5bfe742275485fed5012c70762c821
+```
+
+The image runs as the unprivileged `tripwire` user. Application code under
+`/app` is read-only for that user. Runtime data goes in `/app/logs` and
+`/app/sandbox`. To enable API authentication, set `TRIPWIRE_API_TOKEN` in
+your shell and add `-e TRIPWIRE_API_TOKEN` before the image name in `docker run`.
+See the [release guide](RELEASING.md) for registry verification and recovery.
+
+## Build and run with Compose
 
 From the repository root:
 
@@ -24,18 +51,7 @@ Expected: the build completes, then Uvicorn reports that it is listening on
 `http://127.0.0.1:8000`; `http://127.0.0.1:8000/health` should return
 `{"status":"ok"}` and the container should become healthy.
 
-## Prebuilt GHCR image (pending publication)
-
-> **Not yet published.** Automated GHCR publishing to `ghcr.io/mithilpillai10/mora` is configured in `.github/workflows/release.yml` and activates on the first trusted stable release tag (`vX.Y.Z`).
-
-Once published, pull a versioned tag (or `latest` for the newest stable release) and keep the host port binding on loopback:
-
-```sh
-docker pull ghcr.io/mithilpillai10/mora:v1.6.0
-docker run --rm -p 127.0.0.1:8000:8000 ghcr.io/mithilpillai10/mora:v1.6.0
-```
-
-Pass `-e TRIPWIRE_API_TOKEN=<token>` when exposing authenticated API access beyond default local checks. The container runs as the unprivileged `tripwire` user with read-only application code under `/app` and writable runtime directories at `/app/logs` and `/app/sandbox`, and includes a built-in `/health` healthcheck and OCI source/version/revision/license labels. See [docs/RELEASING.md](RELEASING.md) for maintainer GHCR visibility and recovery steps.
+### Run the benchmark with Compose
 
 Run the one-shot scripted benchmark in another terminal:
 
