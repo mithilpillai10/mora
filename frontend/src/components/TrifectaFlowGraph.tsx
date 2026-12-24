@@ -1,4 +1,5 @@
 import type { KeyboardEvent } from "react";
+import type { AggregateExposureMode } from "../types/api";
 
 export type TrifectaLeg = "ingress" | "sensitive" | "sink";
 
@@ -9,12 +10,21 @@ export interface TrifectaFlowGraphProps {
   trifectaComplete: boolean;
   selectedLeg: TrifectaLeg | null;
   onSelectLeg: (leg: TrifectaLeg | null) => void;
+  ingressServers?: number;
+  sensitiveServers?: number;
+  sinkServers?: number;
+  exposureMode?: AggregateExposureMode;
+  contributingServers?: string[];
+  localServers?: string[];
+  serverFilterLabel?: string | null;
+  textSummary?: string;
 }
 
 interface NodeDef {
   leg: TrifectaLeg;
   label: string;
   count: number;
+  serverCount?: number;
   x: number;
 }
 
@@ -30,11 +40,37 @@ export function TrifectaFlowGraph({
   trifectaComplete,
   selectedLeg,
   onSelectLeg,
+  ingressServers,
+  sensitiveServers,
+  sinkServers,
+  exposureMode,
+  contributingServers,
+  localServers,
+  serverFilterLabel,
+  textSummary,
 }: TrifectaFlowGraphProps) {
   const nodes: NodeDef[] = [
-    { leg: "ingress", label: "Untrusted Ingress", count: ingressCount, x: 8 },
-    { leg: "sensitive", label: "Sensitive Reads", count: sensitiveCount, x: 240 },
-    { leg: "sink", label: "Outbound Sinks", count: sinkCount, x: 472 },
+    {
+      leg: "ingress",
+      label: "Untrusted Ingress",
+      count: ingressCount,
+      serverCount: ingressServers,
+      x: 8,
+    },
+    {
+      leg: "sensitive",
+      label: "Sensitive Reads",
+      count: sensitiveCount,
+      serverCount: sensitiveServers,
+      x: 240,
+    },
+    {
+      leg: "sink",
+      label: "Outbound Sinks",
+      count: sinkCount,
+      serverCount: sinkServers,
+      x: 472,
+    },
   ];
 
   const handleToggle = (leg: TrifectaLeg) => {
@@ -53,12 +89,38 @@ export function TrifectaFlowGraph({
     [nodes[1].x + NODE_WIDTH, nodes[2].x - 4],
   ];
 
+  const derivedSummary =
+    textSummary ||
+    (exposureMode !== undefined
+      ? [
+          `Global static exposure: ${exposureMode.replaceAll("_", " ")}`,
+          `Ingress ${ingressCount} (${ingressServers ?? 0} srv)`,
+          `Sensitive ${sensitiveCount} (${sensitiveServers ?? 0} srv)`,
+          `Sinks ${sinkCount} (${sinkServers ?? 0} srv)`,
+          contributingServers?.length
+            ? `Contributing: ${contributingServers.join(", ")}`
+            : null,
+          localServers?.length
+            ? `Local complete: ${localServers.join(", ")}`
+            : null,
+          serverFilterLabel
+            ? `Detail filtered to server: ${serverFilterLabel}`
+            : null,
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : undefined);
+
   return (
     <div className="trifecta-flow">
       <svg
         viewBox="0 0 660 100"
         role="group"
-        aria-label="Lethal Trifecta capability flow diagram"
+        aria-label={
+          exposureMode !== undefined
+            ? "Global cross-server Lethal Trifecta capability flow diagram"
+            : "Lethal Trifecta capability flow diagram"
+        }
       >
         <defs>
           <marker
@@ -94,7 +156,20 @@ export function TrifectaFlowGraph({
             : active
               ? "var(--active)"
               : "var(--metadata)";
-          const countLabel = `${node.count} ${node.count === 1 ? "tool" : "tools"}`;
+          const toolLabel = `${node.count} ${node.count === 1 ? "tool" : "tools"}`;
+          const countLabel =
+            node.serverCount !== undefined
+              ? `${toolLabel} · ${node.serverCount} srv`
+              : toolLabel;
+          const ariaParts = [`${node.label}: ${toolLabel}`];
+          if (node.serverCount !== undefined) {
+            ariaParts.push(
+              `across ${node.serverCount} ${node.serverCount === 1 ? "server" : "servers"}`,
+            );
+          }
+          if (serverFilterLabel) {
+            ariaParts.push(`(global aggregate; detail filtered to ${serverFilterLabel})`);
+          }
 
           return (
             <g
@@ -103,7 +178,7 @@ export function TrifectaFlowGraph({
               role="button"
               tabIndex={0}
               aria-pressed={isSelected}
-              aria-label={`${node.label}: ${countLabel}`}
+              aria-label={ariaParts.join(" ")}
               onClick={() => handleToggle(node.leg)}
               onKeyDown={(e) => handleKeyDown(e, node.leg)}
             >
@@ -145,6 +220,11 @@ export function TrifectaFlowGraph({
           );
         })}
       </svg>
+      {derivedSummary && (
+        <p className="trifecta-text-alt" role="note">
+          {derivedSummary}
+        </p>
+      )}
     </div>
   );
 }

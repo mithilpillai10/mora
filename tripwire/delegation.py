@@ -54,6 +54,7 @@ MAX_CHAIN_BYTES = 64 * 1024
 MAX_ENVELOPE_CHARS = 128 * 1024
 MAX_PROOF_BYTES = 16 * 1024
 MAX_PROOF_CHARS = 32 * 1024
+PROOF_MAX_SKEW_S = 60.0
 _MAX_ID_LEN = 256
 _MAX_AUD_LEN = 2048
 MIN_EPOCH_S = 0
@@ -1076,6 +1077,27 @@ def decode_chain(envelope: str) -> list[dict[str, Any]]:
     return chain
 
 
+def encoded_delegation_material(text: str) -> set[str]:
+    """Recognize encoded delegation envelopes in tool data for credential filtering."""
+    material: set[str] = set()
+    # The existing encoders produce base64url JSON objects without padding.
+    for match in re.finditer(r"eyJ[A-Za-z0-9_-]{127,}", text):
+        if match.end() - match.start() > MAX_ENVELOPE_CHARS:
+            continue
+        candidate = match.group()
+        try:
+            raw = _b64url_decode(candidate, max_bytes=MAX_CHAIN_BYTES, label="delegation material")
+            parsed = _strict_json_loads(raw, max_bytes=MAX_CHAIN_BYTES)
+        except DelegationError:
+            continue
+        if isinstance(parsed, dict) and (
+            parsed.keys() == _PROOF_KEYS
+            or (parsed.keys() == {"v", "chain"} and parsed["v"] == 1 and isinstance(parsed["chain"], list))
+        ):
+            material.add(candidate)
+    return material
+
+
 class RevocationStore:
     """Thread-safe bounded revocation registry with fail-closed snapshot reload and no live eviction."""
 
@@ -1281,6 +1303,12 @@ class RevocationStore:
                     break
         self._dispatch_callbacks(newly_revoked, callbacks)
         return found
+
+    def _check_revocation_snapshot(self, jtis: tuple[str, ...]) -> None:
+        """Check the loaded records without file I/O or callback dispatch."""
+        with self._lock:
+            if self._saturated or any(jti in self._revoked for jti in jtis):
+                raise DelegationRevokedError("delegation revocation snapshot denied admission")
 
     def revoked_jtis(self) -> frozenset[str]:
         with self._lock:
@@ -1666,7 +1694,7 @@ def verify_holder_proof(
     leaf_digest: str,
     body_sha256: str,
     now: float | None = None,
-    max_skew_s: float = 60.0,
+    max_skew_s: float = PROOF_MAX_SKEW_S,
     replay_cache: ProofReplayCache | None = None,
     cnf_validated: bool = False,
 ) -> dict[str, Any]:
@@ -1929,10 +1957,13 @@ class DelegationBudgetTracker:
         hop_limits: Sequence[tuple[str, int | None, int]],
         *,
         now: float | None = None,
+        handoff: Callable[[], None] | None = None,
     ) -> bool:
-        """Atomically verify and increment counters for EVERY capped hop in the chain."""
+        """Check every capped hop and debit after an optional synchronous handoff succeeds."""
         capped = [(jti, mc, exp) for jti, mc, exp in hop_limits if mc is not None]
         if not capped:
+            if handoff is not None:
+                handoff()
             return True
         eff_now, allowed, clock = _resolve_epoch(
             now, instance_clock=self._instance_clock, shared_clock=self._epoch_clock
@@ -1955,6 +1986,8 @@ class DelegationBudgetTracker:
                     new_needed += 1
             if len(self._counts) + new_needed > self._max_tokens:
                 return False
+            if handoff is not None:
+                handoff()
             for key_digest, _, _exp in capped:
                 entry = self._counts.get(key_digest)
                 used, existing_exp = entry if entry is not None else (0, _exp)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tripwire-mcp"
-version = "1.5.0"
+version = "1.6.0"
 description = "Mora security gateway and auditing tools for Model Context Protocol servers"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -27,8 +27,8 @@ Issues = "https://github.com/mithilpillai10/mora/issues"
 Security = "https://github.com/mithilpillai10/mora/security/policy"
 
 [project.scripts]
-tripwire = "tripwire.cli:main"
 mora = "tripwire.cli:main"
+tripwire = "tripwire.cli:main"
 
 [tool.setuptools]
 packages = ["agent", "api", "detect", "eval", "ml", "sandbox", "schemas", "tripwire", "ui"]
@@ -48,3 +48,7 @@ ml = ["model.joblib"]
 sandbox = ["files/*", "web/*", "web/collect/*"]
 schemas = ["events.schema.json"]
 ui = ["dist/index.html", "dist/assets/*", "dist/fonts/*"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["*.log", "*.chain", "*.chain.jsonl", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", ".env", ".env.*"]
+sandbox = ["outbox.jsonl", "web/lab_*.html"]

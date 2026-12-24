@@ -35,13 +35,20 @@ COPY agent/__init__.py agent/victim.py ./agent/
 COPY eval/__init__.py eval/run_eval.py eval/baseline.py eval/metrics.py ./eval/
 COPY eval/results_hybrid_v3_40.json eval/results_rules_v3_40.json eval/events_hybrid_final.jsonl eval/events_rules_final.jsonl ./eval/
 COPY eval/scenarios/ ./eval/scenarios/
-COPY proxy.py logger.py config.py models.py tools_server.py pyproject.toml ./
+LABEL org.opencontainers.image.title="Mora" \
+      org.opencontainers.image.description="Behavior-based security gateway and Workbench for MCP agents" \
+      org.opencontainers.image.source="https://github.com/mithilpillai10/mora" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+COPY proxy.py logger.py config.py models.py tools_server.py pyproject.toml LICENSE THIRD_PARTY_NOTICES.md ./
+COPY ui/__init__.py ./ui/__init__.py
 COPY --from=frontend-builder /src/ui/dist ./ui/dist
 
-RUN mkdir -p /app/logs /app/sandbox \
+RUN mkdir -p /app/logs /app/sandbox /app/.mora/locks \
     && touch /app/sandbox/outbox.jsonl \
     && chmod -R go-w /app \
-    && chown -R tripwire:tripwire /app/logs /app/sandbox
+    && chmod 0700 /app/.mora /app/.mora/locks \
+    && chown -R tripwire:tripwire /app/logs /app/sandbox /app/.mora
 
 USER tripwire
 

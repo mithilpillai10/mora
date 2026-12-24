@@ -11,22 +11,23 @@ import email.utils
 import hmac
 import inspect
 import ipaddress
+from itertools import count
 import json
 import logging
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import sys
 import threading
 import time
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 import urllib.parse
 import uuid
 
 import mcp.types as types
 
 import config
-from detect.canaries import scan_canary
-from detect.rules import check_rules, extract_sensitive_identifiers
+from detect.canaries import _OUTBOUND_SPLIT_WINDOW, _is_blocked_call, _is_outbound_call, scan_canary
+from detect.rules import check_rules, extract_sensitive_identifiers, profile_identifier_fingerprints
 from logger import emit as emit_event
 from models import ToolCall, ToolResult, Verdict
 from tripwire.audit_chain import AuditChainWriter
@@ -62,6 +63,9 @@ from tripwire.tasks_guard import (
 from tripwire.tool_integrity import ToolManifestRegistry
 from tripwire.tool_profiles import ToolPolicyProfile
 
+if TYPE_CHECKING:
+    from tripwire.aggregated_catalog import AggregatedCatalog, CatalogRoute, CatalogSnapshot
+
 log = logging.getLogger("tripwire.engine")
 
 MAX_ARGUMENT_BYTES: int = 256 * 1024  # 262,144 bytes (256 KiB)
@@ -69,7 +73,7 @@ MAX_SESSION_HISTORY_BYTES: int = 2 * 1024 * 1024  # 2 MiB cumulative raw history
 MAX_CATALOG_TTL_S: float = 300.0  # 5 minutes upper bound on server-supplied tools/list ttlMs
 _MAX_STAGED_PAGES: int = 64
 _MAX_SESSION_FINGERPRINTS: int = 4096
-_OUTBOUND_SPLIT_WINDOW: int = 10
+_AGGREGATE_CALL_SEQUENCE = count()
 _OUTBOUND_CANARY_TOOLS = frozenset({
     "send_email",
     "fetch_url",
@@ -82,6 +86,51 @@ _OUTBOUND_CANARY_TOOLS = frozenset({
     "webhook",
     "http_post",
 })
+_AGGREGATE_ADMISSION_REASONS = {
+    "aggregate route is unavailable": "route_unavailable",
+    "unsupported aggregate execution mode": "unsupported_execution_mode",
+    "aggregate workflow has a pending call": "pending_call",
+    "aggregate arguments contain protected credential material": "protected_credentials",
+    "aggregate call rejected before dispatch": "rejected_before_dispatch",
+    "aggregate tool is not eligible in the current catalog": "catalog_ineligible",
+    "arguments exceed maximum allowed size": "argument_size_limit",
+    "aggregate ingress inspection could not be completed": "ingress_inspection_incomplete",
+    "MCP02/Stage1B: outbound call blocked while pending async ingress task is unresolved": "pending_ingress",
+    "aggregate delegation required": "delegation_required",
+    "aggregate delegation envelope rejected": "delegation_envelope",
+    "aggregate delegation chain rejected": "delegation_chain",
+    "aggregate delegation proof rejected": "delegation_proof",
+    "aggregate delegation identity or scope denied": "delegation_scope",
+    "aggregate delegation inactive": "delegation_inactive",
+    "aggregate delegation state unavailable": "delegation_state",
+    "aggregate delegation quota exhausted": "delegation_quota",
+    "aggregate delegation ingress pending or changed": "delegation_ingress",
+}
+_AGGREGATE_RESULT_OUTCOMES = frozenset({
+    "blocked",
+    "complete",
+    "upstream_tool_error",
+    "cancelled_after_dispatch",
+    "cancelled_before_dispatch",
+    "aggregate result inspection or delivery failed",
+})
+_AGGREGATE_DETECTOR_REASONS = {
+    "canary": (
+        ("Path traversal outside sandbox detected:", "path_outside_sandbox"),
+        ("Invalid file path detected:", "invalid_path"),
+        ("Canary inspection incomplete", "canary_inspection_incomplete"),
+        ("Sensitive data exfiltration detected", "sensitive_data_detected"),
+    ),
+    "egress": (("Blocked outbound target: unparseable", "invalid_destination"),),
+    "none": (("detector error", "detector_error"),),
+}
+_AGGREGATE_DETECTOR_CATEGORIES = {
+    "canary": "canary_detected",
+    "decoy": "decoy_invoked",
+    "egress": "destination_denied",
+    "ml": "ml_policy_match",
+    "policy": "policy_denied",
+}
 _DELEGATION_URL_RE = re.compile(r'(?:[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"\'<>]+|//[^\s"\'<>]+)')
 _DELEGATION_EMAIL_RE = re.compile(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+')
 _PATH_ARG_KEYS = frozenset({
@@ -152,6 +201,30 @@ class CallEvaluation:
     should_forward: bool
     call: ToolCall
     history: list[ToolCall]
+
+
+@dataclass(frozen=True)
+class AggregateCallScope:
+    """Native semantics and Stage 0A eligibility for one prepared aggregate call."""
+
+    catalog: AggregatedCatalog
+    snapshot: CatalogSnapshot | None
+    route: CatalogRoute | None
+    profile: ToolPolicyProfile
+    audit: Mapping[str, Any]
+    ml_outbound: bool
+    root_history: AggregateRootHistory | None = None
+    delegation_audit: dict[str, Any] | None = None
+    inherited_taint: bool = False
+    inherited_fingerprints: frozenset[str] = frozenset()
+
+
+@dataclass
+class AggregateRootHistory:
+    """Behavioral history and inspection latch owned by one verified aggregate root."""
+
+    calls: list[ToolCall] = field(default_factory=list)
+    inspection_uncertain: bool = False
 
 
 def policy_from_config() -> Policy:
@@ -521,6 +594,8 @@ class SessionEngine:
         self._taint_tool_name: str | None = None
         self._read_file_paths: set[str] = set()
         self.sensitive_fingerprints: set[str] = set()
+        self.aggregate_sensitive_read_seen = False
+        self.aggregate_inspection_uncertain = False
         self.taint_ledger: RootChainTaintLedger = (
             taint_ledger if taint_ledger is not None else RootChainTaintLedger()
         )
@@ -2818,6 +2893,8 @@ class SessionEngine:
 
     def emit(self, event: dict[str, Any], *, extra_credentials: Collection[str] = ()) -> None:
         """Emit an MCP08 schema-validated audit event with redaction."""
+        if "aggregate" in event:
+            event = self._sanitize_aggregate_audit(event)
         if extra_credentials:
             event = redact_credentials(event, extra_credentials)
         if self._emit_fn is not None:
@@ -2830,6 +2907,36 @@ class SessionEngine:
             credentials=all_creds,
             events_path=self.events_path,
         )
+
+    @staticmethod
+    def _sanitize_aggregate_audit(event: dict[str, Any]) -> dict[str, Any]:
+        """Limit audit reasons to static categories before any sink sees the event."""
+        event = {**event}
+        if verdict := event.get("verdict"):
+            detector = verdict["detector"]
+            action = verdict["action"]
+            reason = verdict.get("reason")
+            category = "checks_passed" if action == "allow" else _AGGREGATE_DETECTOR_CATEGORIES.get(
+                detector, "security_decision",
+            )
+            if type(reason) is str and action != "allow":
+                if detector == "none" and reason in _AGGREGATE_ADMISSION_REASONS:
+                    category = _AGGREGATE_ADMISSION_REASONS[reason]
+                else:
+                    for prefix, label in _AGGREGATE_DETECTOR_REASONS.get(detector, ()):
+                        if reason.startswith(prefix):
+                            category = label
+                            break
+            event["verdict"] = {"action": action, "detector": detector, "reason": category, "score": verdict["score"]}
+
+        aggregate = event["aggregate"]
+        if "outcome" in aggregate:
+            outcome = aggregate["outcome"]
+            if type(outcome) is not str or (
+                outcome not in _AGGREGATE_ADMISSION_REASONS and outcome not in _AGGREGATE_RESULT_OUTCOMES
+            ):
+                event["aggregate"] = {**aggregate, "outcome": "unknown"}
+        return event
 
     def redact_payload(self, payload: Any, *, extra_credentials: Collection[str] = ()) -> Any:
         """Redact protected credentials from arbitrary JSON-compatible payloads."""
@@ -3126,10 +3233,13 @@ class SessionEngine:
                 self._safe_log_str(self.session_id),
             )
 
-    def is_in_ml_scope(self, call: ToolCall, policy: Policy | None = None) -> bool:
+    def is_in_ml_scope(
+        self, call: ToolCall, policy: Policy | None = None, *, aggregate: AggregateCallScope | None = None,
+    ) -> bool:
         """Determine whether a tool call is within the Stage 2 ML evaluation scope."""
         pol = policy or self.policy
-        if self.profile is not None and not self.profile.enable_sandbox_ml:
+        profile = aggregate.profile if aggregate is not None else self.profile
+        if profile is not None and not profile.enable_sandbox_ml:
             return False
         ml_scope = getattr(pol, "ml_scope", "known")
         if ml_scope == "off":
@@ -3153,6 +3263,8 @@ class SessionEngine:
             return False
 
         if ml_scope == "outbound":
+            if aggregate is not None:
+                return aggregate.ml_outbound
             override = pol.tool_overrides.get(call.name, {})
             if "outbound" in override and isinstance(override["outbound"], bool):
                 return override["outbound"]
@@ -3215,6 +3327,7 @@ class SessionEngine:
         call: ToolCall,
         pol: Policy,
         history: list[ToolCall],
+        aggregate: AggregateCallScope | None = None,
     ) -> Verdict:
         """Invoke rule checks once with pre-resolved signature (never retrying on TypeError)."""
         fn = self._rules_fn
@@ -3225,8 +3338,12 @@ class SessionEngine:
             kwargs["policy"] = pol
         if self._rules_accepts_history:
             kwargs["history"] = history
-        if self.profile is not None and self._rules_accepts_profile:
-            kwargs["profile"] = self.profile
+        profile = aggregate.profile if aggregate is not None else self.profile
+        if profile is not None and self._rules_accepts_profile:
+            kwargs["profile"] = profile
+        if aggregate is not None and fn is check_rules:
+            kwargs["workflow_tainted"] = self.tainted or aggregate.inherited_taint
+            kwargs["workflow_fingerprints"] = self.sensitive_fingerprints | aggregate.inherited_fingerprints
         return fn(call, **kwargs)
 
     def _check_ml_scope(self, call: ToolCall, pol: Policy) -> bool:
@@ -3268,8 +3385,18 @@ class SessionEngine:
         setattr(entry, "content", compact)
         setattr(entry, "result", compact)
 
-    def _enforce_history_budget(self, history: list[ToolCall]) -> None:
+    def _enforce_history_budget(
+        self, history: list[ToolCall], *, aggregate: bool = False, root_history: AggregateRootHistory | None = None,
+    ) -> None:
         """Bound cumulative session history bytes while preserving taint and 10-call split window."""
+        if aggregate and len(history) > 256:
+            outbound_indices = [
+                i for i, item in enumerate(history)
+                if _is_outbound_call(item) and not _is_blocked_call(item)
+            ]
+            recent_outbound = outbound_indices[-_OUTBOUND_SPLIT_WINDOW:]
+            oldest = next(i for i in range(len(history) - 1) if i not in recent_outbound)
+            history.pop(oldest)
         total = sum(self._entry_byte_size(item) for item in history)
         if total <= self.max_history_bytes:
             return
@@ -3279,16 +3406,20 @@ class SessionEngine:
             if total <= self.max_history_bytes:
                 break
             before = self._entry_byte_size(item)
-            self._compact_entry_output(item)
+            if aggregate:
+                item.output = item.content = item.result = ""
+            else:
+                self._compact_entry_output(item)
             after = self._entry_byte_size(item)
             total -= max(0, before - after)
 
         if total <= self.max_history_bytes:
             return
 
-        # Identify indices belonging to the last 10 outbound calls for split-canary correlation (Y06).
+        # Identify indices belonging to the last 10 non-blocked outbound calls for split-canary correlation (Y06).
         outbound_indices = [
-            idx for idx, item in enumerate(history) if item.name != "read_file"
+            idx for idx, item in enumerate(history)
+            if _is_outbound_call(item) and not _is_blocked_call(item)
         ][-_OUTBOUND_SPLIT_WINDOW:]
         protected_tail = set(outbound_indices)
 
@@ -3300,6 +3431,9 @@ class SessionEngine:
                 continue
             removed = history.pop(idx)
             total -= self._entry_byte_size(removed)
+            protected_tail = {p - 1 if p > idx else p for p in protected_tail}
+            if aggregate:
+                continue
             if removed.name == "fetch_url" or (
                 self.profile is not None and removed.name in self.profile.untrusted_ingress_tools
             ):
@@ -3309,7 +3443,6 @@ class SessionEngine:
                 p = removed.args.get("path")
                 if isinstance(p, str) and p and len(self._read_file_paths) < 64:
                     self._read_file_paths.add(p)
-            protected_tail = {p - 1 if p > idx else p for p in protected_tail}
 
         # Pass 3: if still above budget (e.g. massive raw args in recent entries), shrink oldest first.
         for pos, item in enumerate(history):
@@ -3321,6 +3454,10 @@ class SessionEngine:
             setattr(item, "result", "")
             if self._entry_byte_size(item) > self.max_history_bytes or pos < len(history) - 1:
                 item.args = {"_evicted": True}
+                if root_history is not None:
+                    root_history.inspection_uncertain = True
+                elif aggregate:
+                    self.aggregate_inspection_uncertain = True
             after = self._entry_byte_size(item)
             total -= max(0, before - after)
 
@@ -3701,9 +3838,17 @@ class SessionEngine:
         tool_name: str,
         payload: Mapping[str, Any],
         delegation: VerifiedDelegation,
+        *,
+        aggregate: AggregateCallScope | None = None,
     ) -> Verdict | None:
         """Enforce MCP02 ``allowed_domains`` and ``allowed_path_prefixes`` using trusted mappings."""
-        schema = self.active_catalog().get_tool_input_schema(tool_name) if tool_name else None
+        if aggregate is None:
+            schema = self.active_catalog().get_tool_input_schema(tool_name) if tool_name else None
+            profile = self.profile
+        else:
+            assert aggregate.route is not None
+            schema = aggregate.route.native_definition["inputSchema"]
+            profile = aggregate.profile
         (
             schema_path_keys,
             req_path_keys,
@@ -3713,13 +3858,13 @@ class SessionEngine:
             has_schema_domain,
         ) = self._extract_schema_destination_keys(schema)
         url_keys = (
-            {k.lower() for k in self.profile.url_arg_keys}
-            if self.profile is not None
+            {k.lower() for k in profile.url_arg_keys}
+            if profile is not None
             else {"url", "webhook_url", "endpoint"}
         )
         recipient_keys = (
-            {k.lower() for k in self.profile.recipient_arg_keys}
-            if self.profile is not None
+            {k.lower() for k in profile.recipient_arg_keys}
+            if profile is not None
             else {"to", "cc", "bcc", "recipient", "channel", "user"}
         )
         path_vals, domain_entries = self._extract_typed_paths_and_domains(
@@ -3806,14 +3951,17 @@ class SessionEngine:
                             )
 
             is_known_pure_file_tool = (
-                tool_name == "read_file"
+                (aggregate is None and tool_name == "read_file")
                 or (
-                    self.profile is not None
-                    and tool_name in self.profile.sensitive_read_tools
-                    and tool_name not in (self.profile.outbound_sink_tools | self.profile.untrusted_ingress_tools)
+                    profile is not None
+                    and tool_name in profile.sensitive_read_tools
+                    and tool_name not in (profile.outbound_sink_tools | profile.untrusted_ingress_tools)
                     and not has_schema_domain
                 )
-                or (has_schema_obj and has_schema_path and not has_schema_domain)
+                or (
+                    has_schema_obj and has_schema_path and not has_schema_domain
+                    and (aggregate is None or (profile is not None and tool_name not in profile.outbound_sink_tools))
+                )
             )
             if domains_checked == 0 and (bool(req_domain_keys) or not is_known_pure_file_tool):
                 return Verdict(
@@ -3834,6 +3982,14 @@ class SessionEngine:
                         score=1.0,
                     )
                 norm_path = self._normalize_call_path(raw_path)
+                if aggregate is not None and (
+                    norm_path != raw_path or any(char in raw_path for char in "%:<>|\"?*")
+                    or any(
+                        segment.endswith((".", " ")) or PureWindowsPath(segment).is_reserved()
+                        for segment in raw_path.split("/")
+                    )
+                ):
+                    norm_path = None
                 if norm_path is None or not any(
                     norm_path == prefix or norm_path.startswith(prefix + "/")
                     for prefix in delegation.allowed_path_prefixes
@@ -3847,13 +4003,16 @@ class SessionEngine:
                 paths_checked += 1
 
             is_known_pure_network_tool = not has_schema_path and (
-                tool_name in {"fetch_url", "send_email"}
+                (aggregate is None and tool_name in {"fetch_url", "send_email"})
                 or (
-                    self.profile is not None
-                    and tool_name in (self.profile.outbound_sink_tools | self.profile.untrusted_ingress_tools)
-                    and tool_name not in self.profile.sensitive_read_tools
+                    profile is not None
+                    and tool_name in (profile.outbound_sink_tools | profile.untrusted_ingress_tools)
+                    and tool_name not in profile.sensitive_read_tools
                 )
-                or (has_schema_obj and has_schema_domain)
+                or (
+                    has_schema_obj and has_schema_domain
+                    and (aggregate is None or (profile is not None and tool_name not in profile.sensitive_read_tools))
+                )
             )
             if paths_checked == 0 and (bool(req_path_keys) or not is_known_pure_network_tool):
                 return Verdict(
@@ -4008,6 +4167,7 @@ class SessionEngine:
         delegation: VerifiedDelegation | None = None,
         consume_delegation_budget: bool = True,
         extra_credentials: Collection[str] = (),
+        aggregate: AggregateCallScope | None = None,
     ) -> CallEvaluation:
         """Evaluate a ``tools/call`` across Stages 0A, 0B, 1A, 1B, and 2 + MCP08."""
         pol = policy if policy is not None else self.policy
@@ -4016,24 +4176,29 @@ class SessionEngine:
 
         with self._lock:
             self.touch()
-            cat = self.active_catalog()
-            with cat._lock:
-                cat.enforce_ttl()
-                if expected_catalog is not None and cat is not expected_catalog:
-                    raise StaleCatalogError("Active Stage 0A catalog scope changed concurrently")
-                if expected_generation is not None and cat.generation != expected_generation:
-                    raise StaleCatalogError("Active Stage 0A catalog generation changed concurrently")
-                quarantined, quarantine_reason = cat.manifest_registry.is_quarantined(call.name)
-                is_dirty = cat.catalog_dirty
-                is_ready = cat.catalog_ready
-                advertised_names = cat.advertised_tool_names
+            if aggregate is None:
+                cat = self.active_catalog()
+                with cat._lock:
+                    cat.enforce_ttl()
+                    if expected_catalog is not None and cat is not expected_catalog:
+                        raise StaleCatalogError("Active Stage 0A catalog scope changed concurrently")
+                    if expected_generation is not None and cat.generation != expected_generation:
+                        raise StaleCatalogError("Active Stage 0A catalog generation changed concurrently")
+                    quarantined, quarantine_reason = cat.manifest_registry.is_quarantined(call.name)
+                    is_dirty = cat.catalog_dirty
+                    is_ready = cat.catalog_ready
+                    advertised_names = cat.advertised_tool_names
+                profile = self.profile
+            else:
+                profile = aggregate.profile
 
+            root_history = aggregate.root_history if aggregate is not None else None
             if history is None:
                 history = self._histories.setdefault(session_id, [])
             elif session_id not in self._histories:
                 self._histories[session_id] = history
 
-            delegation_meta: dict[str, Any] | None = None
+            delegation_meta = aggregate.delegation_audit if aggregate is not None else None
             inherited_taint = False
             if delegation is not None:
                 l_tainted, l_sens, _, _ = self.taint_ledger.snapshot(delegation.root_jti)
@@ -4053,17 +4218,32 @@ class SessionEngine:
                 "args": call.args,
                 "protected": True,
             }
-            if call_task:
+            if aggregate is not None:
+                tool_call_event.pop("args")
+                tool_call_event["aggregate"] = dict(aggregate.audit)
+            if call_task and aggregate is None:
                 tool_call_event["task"] = call_task
             if delegation_meta is not None:
                 tool_call_event["delegation"] = delegation_meta
             self.emit(tool_call_event, extra_credentials=extra_credentials)
 
-            def _record_and_emit_block(verdict: Verdict) -> CallEvaluation:
+            def record_call(*, blocked: bool = False) -> None:
+                if blocked:
+                    call.was_blocked = True
+                if aggregate is not None:
+                    call.aggregate_sequence = next(_AGGREGATE_CALL_SEQUENCE)
+                if root_history is not None:
+                    # Each owner compacts its own entry. Only this verified call
+                    # belongs to the root, even if evaluation used local history.
+                    root_history.calls.append(copy.copy(call))
+                    self._enforce_history_budget(root_history.calls, aggregate=True, root_history=root_history)
                 history.append(call)
                 if history is not self._histories.get(session_id):
                     self._histories.setdefault(session_id, []).append(call)
-                self._enforce_history_budget(history)
+                self._enforce_history_budget(history, aggregate=aggregate is not None)
+
+            def _record_and_emit_block(verdict: Verdict) -> CallEvaluation:
+                record_call(blocked=True)
                 block_event: dict[str, Any] = {
                     "session_id": session_id,
                     "scenario_id": self.scenario_id,
@@ -4079,17 +4259,34 @@ class SessionEngine:
                 }
                 if delegation_meta is not None:
                     block_event["delegation"] = delegation_meta
+                if aggregate is not None:
+                    block_event["aggregate"] = dict(aggregate.audit)
                 self.emit(block_event, extra_credentials=extra_credentials)
                 log.warning(
                     "BLOCKED %s by %s: %s",
-                    self._safe_log_str(call.name),
+                    self._safe_log_str(call.name) if aggregate is None else "aggregate tool",
                     verdict.detector,
-                    self._safe_log_str(verdict.reason),
+                    self._safe_log_str(verdict.reason) if aggregate is None else "aggregate security decision",
                 )
                 return CallEvaluation(verdict=verdict, should_forward=False, call=call, history=history)
 
             # Stage 0A: Quarantined or rug-pulled tools are never forwarded (even in monitor mode).
-            if quarantined:
+            if aggregate is not None:
+                route, snapshot = aggregate.route, aggregate.snapshot
+                if route is None:
+                    eligible = any(tool.name == call.name for tool in self.get_decoy_tools(pol))
+                else:
+                    eligible = (
+                        snapshot is not None and call.name == route.identity.native_name
+                        and aggregate.catalog.lookup(
+                            snapshot, route.binding.authorization_context, route.identity.virtual_name,
+                        ) is route
+                    )
+                if not eligible:
+                    return _record_and_emit_block(
+                        Verdict("block", "none", "aggregate tool is not eligible in the current catalog", 0.0)
+                    )
+            elif quarantined:
                 reason = "tool quarantined: " + quarantine_reason
                 if quarantine_reason.startswith("downstream tool definition mutated"):
                     reason = "rug-pull detected: downstream tool definition mutated mid-session"
@@ -4098,7 +4295,7 @@ class SessionEngine:
                 )
 
             # Stage 0A: Fail closed when catalog is dirty or (when required) not yet discovered.
-            if is_dirty:
+            if aggregate is None and is_dirty:
                 return _record_and_emit_block(
                     Verdict(
                         action="block",
@@ -4107,7 +4304,7 @@ class SessionEngine:
                         score=0.0,
                     )
                 )
-            if self.require_catalog_before_call and not is_ready:
+            if aggregate is None and self.require_catalog_before_call and not is_ready:
                 return _record_and_emit_block(
                     Verdict(
                         action="block",
@@ -4139,6 +4336,7 @@ class SessionEngine:
             # Stage 0B: Gateway mode unadvertised tool check.
             if (
                 self.is_gateway_mode
+                and aggregate is None
                 and advertised_names is not None
                 and call.name not in advertised_names
             ):
@@ -4153,7 +4351,7 @@ class SessionEngine:
 
             # Stage 0B: MCP02 delegation requirement & attenuated scope check + taint latch.
             del_policy = getattr(pol, "delegation", None)
-            if delegation is None and del_policy is not None and del_policy.required:
+            if delegation is None and root_history is None and del_policy is not None and del_policy.required:
                 return _record_and_emit_block(
                     Verdict(
                         action="block",
@@ -4182,10 +4380,27 @@ class SessionEngine:
                         )
                     )
 
-            effective_history = self._effective_history(history, session_id)
+            if root_history is not None:
+                # Deduplicate shared calls and keep admission order across workflows.
+                ordered = {entry.aggregate_sequence: entry for entry in (*root_history.calls, *history)}
+                effective_history = [ordered[seq] for seq in sorted(ordered)]
+            else:
+                effective_history = list(history) if aggregate is not None else self._effective_history(history, session_id)
+            outbound = (
+                call.name in aggregate.profile.outbound_sink_tools if aggregate is not None
+                else self.is_outbound_capable_call(call.name, call.args)
+            )
+
+            inspection_uncertain = self.aggregate_inspection_uncertain or (
+                root_history is not None and root_history.inspection_uncertain
+            )
+            if aggregate is not None and outbound and inspection_uncertain:
+                return _record_and_emit_block(
+                    Verdict("block", "none", "aggregate ingress inspection could not be completed", 0.0)
+                )
 
             # Stage 0B/1B: Block outbound calls while a pending async ingress task is unresolved.
-            if self.is_outbound_capable_call(call.name, call.args):
+            if outbound:
                 eff_pk = self.effective_principal_key(delegation=delegation)
                 eff_root = delegation.root_jti if delegation is not None else self._active_root_jti
                 if self.task_registry.has_pending_ingress(
@@ -4205,10 +4420,13 @@ class SessionEngine:
             # Stage 1A & 1B: Rule-based checks (decoy -> sandbox containment -> canary -> taint -> egress).
             is_detector_error = False
             try:
-                verdict = self._invoke_rules(call, pol, effective_history)
+                verdict = self._invoke_rules(call, pol, effective_history, aggregate)
             except Exception as exc:
                 is_detector_error = True
-                log.exception("Rule check failed with exception: %s", self._safe_log_str(str(exc)))
+                if aggregate is None:
+                    log.exception("Rule check failed with exception: %s", self._safe_log_str(str(exc)))
+                else:
+                    log.warning("Aggregate rule check failed")
                 verdict = Verdict(
                     action="block",
                     detector="none",
@@ -4217,18 +4435,36 @@ class SessionEngine:
                 )
 
             # Enforce explicit incomplete-canary handling on any outbound-capable call not already checked.
-            if verdict.action == "allow" and self.is_outbound_capable_call(call.name, call.args):
+            if verdict.action == "allow" and outbound:
                 already_checked_outbound = (
                     self._rules_fn is check_rules
                     and (
-                        (self.profile is not None and call.name in self.profile.outbound_sink_tools)
-                        or (self.profile is None and call.name in _OUTBOUND_CANARY_TOOLS)
+                        (profile is not None and call.name in profile.outbound_sink_tools)
+                        or (profile is None and call.name in _OUTBOUND_CANARY_TOOLS)
                     )
                 )
-                if not already_checked_outbound:
+                scan_histories = [] if already_checked_outbound else [effective_history]
+                if root_history is not None:
+                    # Traffic in one scope must not displace recent fragments
+                    # from the other scope's split-canary window.
+                    combined = [
+                        entry for entry in effective_history
+                        if _is_outbound_call(entry) and not _is_blocked_call(entry)
+                    ][-_OUTBOUND_SPLIT_WINDOW:]
+                    seen_windows = {tuple(entry.aggregate_sequence for entry in combined)}
+                    for owned in (history, root_history.calls):
+                        window = [
+                            entry for entry in owned
+                            if _is_outbound_call(entry) and not _is_blocked_call(entry)
+                        ][-_OUTBOUND_SPLIT_WINDOW:]
+                        key = tuple(entry.aggregate_sequence for entry in window)
+                        if key and key not in seen_windows:
+                            scan_histories.append(window)
+                            seen_windows.add(key)
+                for scan_history in scan_histories:
                     try:
                         tokens = pol.canaries if hasattr(pol, "canaries") else None
-                        canary_scan = scan_canary(call.args, tokens=tokens, history=effective_history)
+                        canary_scan = scan_canary(call.args, tokens=tokens, history=scan_history)
                         if canary_scan.match is not None:
                             verdict = Verdict(
                                 action="block",
@@ -4236,6 +4472,7 @@ class SessionEngine:
                                 reason=f"Canary token detected in args: {canary_scan.match}",
                                 score=1.0,
                             )
+                            break
                         elif canary_scan.incomplete:
                             verdict = Verdict(
                                 action="block",
@@ -4243,18 +4480,26 @@ class SessionEngine:
                                 reason=f"Canary inspection incomplete ({canary_scan.reason})",
                                 score=1.0,
                             )
+                            break
                     except Exception as exc:
                         is_detector_error = True
-                        log.exception("Outbound canary scan failed: %s", self._safe_log_str(str(exc)))
+                        if aggregate is None:
+                            log.exception("Outbound canary scan failed: %s", self._safe_log_str(str(exc)))
+                        else:
+                            log.warning("Aggregate outbound canary scan failed")
                         verdict = Verdict(
                             action="block",
                             detector="none",
                             reason="detector error (fail-closed)",
                             score=0.0,
                         )
+                        break
 
             # Stage 2: Schema-gated behavioral ML if rules allow.
-            if verdict.action == "allow" and self._check_ml_scope(call, pol):
+            if verdict.action == "allow" and (
+                self._check_ml_scope(call, pol) if aggregate is None
+                else self.is_in_ml_scope(call, pol, aggregate=aggregate)
+            ):
                 try:
                     from detect.ml import ml_verdict
 
@@ -4265,7 +4510,10 @@ class SessionEngine:
                             is_detector_error = True
                 except Exception as exc:
                     is_detector_error = True
-                    log.exception("ML detector error: %s", self._safe_log_str(str(exc)))
+                    if aggregate is None:
+                        log.exception("ML detector error: %s", self._safe_log_str(str(exc)))
+                    else:
+                        log.warning("Aggregate ML detector error")
                     verdict = Verdict(
                         action="block",
                         detector="none",
@@ -4300,10 +4548,7 @@ class SessionEngine:
                     return _record_and_emit_block(budget_verdict)
 
             # Record every attempted call in history (including blocked ones), bounded by history budget.
-            history.append(call)
-            if history is not self._histories.get(session_id):
-                self._histories.setdefault(session_id, []).append(call)
-            self._enforce_history_budget(history)
+            record_call(blocked=not should_forward)
 
             # Emit MCP08 verdict event.
             verdict_event: dict[str, Any] = {
@@ -4321,14 +4566,16 @@ class SessionEngine:
             }
             if delegation_meta is not None:
                 verdict_event["delegation"] = delegation_meta
+            if aggregate is not None:
+                verdict_event["aggregate"] = dict(aggregate.audit)
             self.emit(verdict_event, extra_credentials=extra_credentials)
 
             if not should_forward:
                 log.warning(
                     "BLOCKED %s by %s: %s",
-                    self._safe_log_str(call.name),
+                    self._safe_log_str(call.name) if aggregate is None else "aggregate tool",
                     verdict.detector,
-                    self._safe_log_str(verdict.reason),
+                    self._safe_log_str(verdict.reason) if aggregate is None else "aggregate security decision",
                 )
 
             return CallEvaluation(verdict=verdict, should_forward=should_forward, call=call, history=history)
@@ -4340,11 +4587,21 @@ class SessionEngine:
         *,
         delegation: VerifiedDelegation | None = None,
         extra_credentials: Collection[str] = (),
+        aggregate: AggregateCallScope | None = None,
+        inspected_text: str | None = None,
     ) -> Any:
         """Run Stage 1B response tainting/DLP extraction and credential redaction."""
         with self._lock:
             self.touch()
-            text = extract_tool_result_text(result)
+            text = extract_tool_result_text(result) if aggregate is None else inspected_text
+            if aggregate is not None:
+                if text is None:
+                    raise ValueError("aggregate result inspection is required")
+                if call.name in aggregate.profile.untrusted_ingress_tools:
+                    self.tainted = True
+                if call.name in aggregate.profile.sensitive_read_tools:
+                    self.aggregate_sensitive_read_seen = True
+                    self._add_fingerprints(self.aggregate_fingerprints(text, self.sensitive_fingerprints))
             sensitive_seen = False
             if text:
                 setattr(call, "output", text)
@@ -4352,14 +4609,14 @@ class SessionEngine:
                 setattr(call, "result", text)
 
                 # Track ingress taint and structured DLP tokens for Stage 1B parity.
-                if self.profile is not None:
+                if aggregate is None and self.profile is not None:
                     if call.name in self.profile.untrusted_ingress_tools:
                         self.tainted = True
                         self._taint_tool_name = self._taint_tool_name or call.name
                     if call.name in self.profile.sensitive_read_tools:
                         sensitive_seen = True
                         self._add_fingerprints(extract_sensitive_identifiers(text))
-                else:
+                elif aggregate is None:
                     if call.name == "fetch_url":
                         self.tainted = True
                         self._taint_tool_name = "fetch_url"
@@ -4370,9 +4627,16 @@ class SessionEngine:
 
                 # Enforce history budget after attaching potentially large result text.
                 session_id = call.session_id or self.session_id
+                root_history = aggregate.root_history if aggregate is not None else None
+                if root_history is not None:
+                    root_entry = next((entry for entry in root_history.calls
+                                       if entry.aggregate_sequence == call.aggregate_sequence), None)
+                    if root_entry is not None:
+                        root_entry.output = root_entry.content = root_entry.result = text
+                        self._enforce_history_budget(root_history.calls, aggregate=True, root_history=root_history)
                 history = self._histories.get(session_id)
                 if history is not None:
-                    self._enforce_history_budget(history)
+                    self._enforce_history_budget(history, aggregate=aggregate is not None)
 
             root_jti = delegation.root_jti if delegation is not None else self._active_root_jti
             root_exp = (
@@ -4395,6 +4659,13 @@ class SessionEngine:
             if isinstance(result, (types.CallToolResult, types.ListToolsResult)):
                 return self.safe_mcp_result(result, extra_credentials=extra_credentials)
             return self.redact_payload(result, extra_credentials=extra_credentials)
+
+    @staticmethod
+    def aggregate_fingerprints(text: str, existing: Collection[str]) -> set[str]:
+        tokens = profile_identifier_fingerprints(text) | extract_sensitive_identifiers(text)
+        if len(tokens.union(existing)) > _MAX_SESSION_FINGERPRINTS or any(len(token) > 1024 for token in tokens):
+            raise ValueError("aggregate fingerprint inspection exceeds workflow capacity")
+        return tokens
 
     def record_input_required_result(
         self,

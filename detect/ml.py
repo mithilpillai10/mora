@@ -62,7 +62,7 @@ def _validate_probability(value: Any, label: str) -> float:
     return prob
 
 
-def _load_bundle() -> dict[str, Any] | None:
+def _load_bundle(*, diagnostics: bool = True) -> dict[str, Any] | None:
     """Load and authenticate the model once under lock; publish completion only after assignment."""
     global _BUNDLE, _LOAD_ATTEMPTED, _LOAD_ERROR
     if _LOAD_ATTEMPTED:
@@ -74,23 +74,27 @@ def _load_bundle() -> dict[str, Any] | None:
             try:
                 if not _MODEL_PATH.is_file():
                     error_val = "ML model artifact is missing"
-                    log.error("%s at %s", error_val, _MODEL_PATH)
+                    if diagnostics:
+                        log.error("%s at %s", error_val, _MODEL_PATH)
                 else:
                     raw_bytes = _MODEL_PATH.read_bytes()
                     actual_sha = hashlib.sha256(raw_bytes).hexdigest()
                     if not hmac.compare_digest(actual_sha, _EXPECTED_MODEL_SHA256):
                         error_val = "ML model artifact SHA-256 verification failed"
-                        log.error("ML detector disabled: %s at %s", error_val, _MODEL_PATH)
+                        if diagnostics:
+                            log.error("ML detector disabled: %s at %s", error_val, _MODEL_PATH)
                     else:
                         loaded = joblib.load(io.BytesIO(raw_bytes))
                         if isinstance(loaded, dict):
                             bundle_val = loaded
                         else:
                             error_val = "ML model bundle has an unsupported format"
-                            log.error("ML detector disabled: %s", error_val)
+                            if diagnostics:
+                                log.error("ML detector disabled: %s", error_val)
             except Exception as exc:
                 error_val = f"ML model load failed: {exc}"
-                log.exception("ML detector disabled: failed to load model at %s", _MODEL_PATH)
+                if diagnostics:
+                    log.exception("ML detector disabled: failed to load model at %s", _MODEL_PATH)
             finally:
                 _BUNDLE = bundle_val
                 _LOAD_ERROR = error_val
@@ -111,7 +115,8 @@ def ml_score(call: ToolCall, history: list[ToolCall]) -> float:
     """Return the in-scope attack probability, raising ``MLDetectorError`` on scoring failure."""
     if not in_ml_scope(call.name, call.args):
         return 0.0
-    bundle = _load_bundle()
+    aggregate = getattr(call, "aggregate", None) is not None
+    bundle = _load_bundle(diagnostics=False) if aggregate else _load_bundle()
     if bundle is None:
         if _LOAD_ERROR is not None:
             raise MLDetectorError(_LOAD_ERROR)
@@ -120,7 +125,8 @@ def ml_score(call: ToolCall, history: list[ToolCall]) -> float:
         row, _ = _feature_row(call, history or [], bundle)
         raw_prob = bundle["model"].predict_proba(row)[0, 1]
     except Exception as exc:
-        log.exception("ML detector scoring failed")
+        if not aggregate:
+            log.exception("ML detector scoring failed")
         raise MLDetectorError(f"ML scoring failed: {exc}") from exc
     return _validate_probability(raw_prob, "ML score")
 
@@ -150,7 +156,8 @@ def ml_verdict(call: ToolCall, history: list[ToolCall], threshold: float | None 
         return Verdict(
             action="allow", detector="ml", reason="Tool is outside the ML v2 training scope", score=0.0,
         )
-    bundle = _load_bundle()
+    aggregate = getattr(call, "aggregate", None) is not None
+    bundle = _load_bundle(diagnostics=False) if aggregate else _load_bundle()
     if bundle is None:
         if _LOAD_ERROR is not None:
             return Verdict(
@@ -165,7 +172,8 @@ def ml_verdict(call: ToolCall, history: list[ToolCall], threshold: float | None 
         cutoff = _validate_probability(raw_cutoff, "ML threshold")
         score = _validate_probability(ml_score(call, history), "ML score")
     except Exception as exc:
-        log.exception("ML detector verdict error: %s", exc)
+        if not aggregate:
+            log.exception("ML detector verdict error: %s", exc)
         return Verdict(
             action="block",
             detector="none",
@@ -176,7 +184,8 @@ def ml_verdict(call: ToolCall, history: list[ToolCall], threshold: float | None 
         row, values = _feature_row(call, history or [], bundle)
         features = _top_contributors(bundle, row, values)
     except Exception:
-        log.exception("ML detector explanation failed")
+        if not aggregate:
+            log.exception("ML detector explanation failed")
         features = []
     reason = "ML score {:.3f} {} threshold {:.3f}".format(
         score, "meets" if score >= cutoff else "below", cutoff)

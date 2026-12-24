@@ -1,0 +1,445 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-verify:
+    name: Build and verify Python artifacts
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'mithilpillai10/mora'
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+      tag: ${{ steps.validate.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            requirements.txt
+            requirements-dev.txt
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Validate tag, canonical repository, and package version
+        id: validate
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_REF_TYPE: ${{ github.ref_type }}
+          RELEASE_EVENT_NAME: ${{ github.event_name }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          result = subprocess.run(
+              [
+                  sys.executable,
+                  "scripts/validate_release.py",
+                  "tag",
+                  "--tag", os.environ["RELEASE_TAG"],
+                  "--ref-type", os.environ["RELEASE_REF_TYPE"],
+                  "--event-name", os.environ["RELEASE_EVENT_NAME"],
+                  "--repository", os.environ["RELEASE_REPOSITORY"],
+              ],
+              check=True,
+              capture_output=True,
+              text=True,
+          )
+          data = json.loads(result.stdout)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={data['version']}\n")
+              fh.write(f"tag={data['tag']}\n")
+          print(f"Validated release tag {data['tag']} (version {data['version']})")
+          PY
+
+      - name: Build Workbench frontend
+        run: npm --prefix frontend ci && npm --prefix frontend run build
+
+      - name: Run full test suite
+        run: |
+          python -m pip install -e . -r requirements-dev.txt
+          python -m pytest -q
+
+      - name: Build sdist and wheel, rebuild wheel from sdist, and verify checks
+        env:
+          RELEASE_VERSION: ${{ steps.validate.outputs.version }}
+        run: |
+          python -m pip install --upgrade build twine
+          mkdir -p "$RUNNER_TEMP/dist" "$RUNNER_TEMP/sdist-extract" "$RUNNER_TEMP/rebuilt-wheel" "$RUNNER_TEMP/checksums"
+          python -m build --outdir "$RUNNER_TEMP/dist" .
+          python -m twine check --strict "$RUNNER_TEMP"/dist/*
+
+          sdist_file="$(find "$RUNNER_TEMP/dist" -maxdepth 1 -name 'tripwire_mcp-*.tar.gz' -print -quit)"
+          wheel_file="$(find "$RUNNER_TEMP/dist" -maxdepth 1 -name 'tripwire_mcp-*.whl' -print -quit)"
+          tar -xzf "$sdist_file" -C "$RUNNER_TEMP/sdist-extract"
+          sdist_dir="$(find "$RUNNER_TEMP/sdist-extract" -mindepth 1 -maxdepth 1 -type d -print -quit)"
+          python -m build --wheel --outdir "$RUNNER_TEMP/rebuilt-wheel" "$sdist_dir"
+          rebuilt_wheel="$(find "$RUNNER_TEMP/rebuilt-wheel" -maxdepth 1 -name 'tripwire_mcp-*.whl' -print -quit)"
+
+          python scripts/validate_release.py archives \
+            --sdist "$sdist_file" \
+            --wheel "$wheel_file" \
+            --rebuilt-wheel "$rebuilt_wheel" \
+            --version "$RELEASE_VERSION" \
+            --write-checksums "$RUNNER_TEMP/checksums/SHA256SUMS.txt"
+
+      - name: Smoke test isolated wheel and sdist installs outside checkout
+        run: |
+          set -euo pipefail
+          sdist_file="$(find "$RUNNER_TEMP/dist" -maxdepth 1 -name 'tripwire_mcp-*.tar.gz' -print -quit)"
+          wheel_file="$(find "$RUNNER_TEMP/dist" -maxdepth 1 -name 'tripwire_mcp-*.whl' -print -quit)"
+          agg_cfg="$RUNNER_TEMP/smoke-aggregator.toml"
+          cat > "$agg_cfg" <<'TOML'
+          schema_version = 1
+
+          [[servers]]
+          id = "alpha"
+          transport = "stdio"
+          command = ["python", "-m", "tripwire", "--help"]
+
+          [[servers]]
+          id = "beta"
+          transport = "streamable-http"
+          url = "http://127.0.0.1:8101/mcp"
+          TOML
+          for kind in wheel sdist; do
+            venv_dir="$RUNNER_TEMP/smoke-$kind"
+            python -m venv "$venv_dir"
+            if [ "$kind" = "wheel" ]; then
+              "$venv_dir/bin/python" -m pip install "$wheel_file"
+            else
+              "$venv_dir/bin/python" -m pip install "$sdist_file"
+            fi
+            (
+              cd "$RUNNER_TEMP"
+              env -u PYTHONPATH "$venv_dir/bin/mora" --help > /dev/null
+              env -u PYTHONPATH "$venv_dir/bin/tripwire" --help > /dev/null
+              env -u PYTHONPATH "$venv_dir/bin/mora" --aggregator "$agg_cfg" --check > /dev/null
+              env -u PYTHONPATH "$venv_dir/bin/tripwire" --aggregator "$agg_cfg" --check > /dev/null
+              env -u PYTHONPATH "$venv_dir/bin/python" -I - <<'PY'
+          from pathlib import Path
+          import sys
+
+          from fastapi.testclient import TestClient
+
+          import api.main
+          import api.workbench_io
+          import config
+          import tripwire.aggregated_catalog
+          import tripwire.aggregator_client
+          import tripwire.aggregator_config
+          import tripwire.aggregator_delegation
+          import tripwire.aggregator_http
+          import tripwire.aggregator_security
+          import tripwire.aggregator_stdio
+          import tripwire.aggregator_transport
+          import tripwire.aggregator_trifecta
+          import tripwire.tool_identity
+          import tripwire.ui_launcher
+          import ui
+          from detect.ml import _load_bundle
+          from logger import _get_schema
+
+          prefix = Path(sys.prefix).resolve()
+          for mod in (
+              api.main,
+              api.workbench_io,
+              config,
+              tripwire.tool_identity,
+              tripwire.aggregator_config,
+              tripwire.aggregated_catalog,
+              tripwire.aggregator_stdio,
+              tripwire.aggregator_http,
+              tripwire.aggregator_transport,
+              tripwire.aggregator_security,
+              tripwire.aggregator_delegation,
+              tripwire.aggregator_trifecta,
+              tripwire.aggregator_client,
+              tripwire.ui_launcher,
+              ui,
+          ):
+              assert Path(mod.__file__).resolve().is_relative_to(prefix), f"leaked {mod.__name__}: {mod.__file__}"
+          assert _load_bundle() is not None
+          assert _get_schema()["title"] == "TripWireEvent"
+          with TestClient(api.main.app) as client:
+              assert client.get("/health").status_code == 200
+              r = client.get("/")
+              assert r.status_code == 200
+              assert r.content == (config.UI_DIR / "dist" / "index.html").read_bytes()
+              assert client.get("/fonts/InterVariable.woff2").status_code == 200
+          PY
+            )
+          done
+
+      - name: Upload verified Python distributions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-dist
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload Python distribution checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-dist-checksums
+          path: ${{ runner.temp }}/checksums/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  build-docker:
+    name: Build and smoke-test container image
+    runs-on: ubuntu-latest
+    needs: [build-and-verify]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'mithilpillai10/mora'
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Compute image metadata and OCI labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/mithilpillai10/mora
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.title=Mora
+            org.opencontainers.image.description=Behavior-based security gateway and Workbench for MCP agents
+            org.opencontainers.image.source=https://github.com/mithilpillai10/mora
+            org.opencontainers.image.version=${{ needs.build-and-verify.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Build verified container image locally without pushing
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          load: true
+          provenance: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Smoke-test container image and save exact verified archive
+        env:
+          RELEASE_VERSION: ${{ needs.build-and-verify.outputs.version }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          image_ref="ghcr.io/mithilpillai10/mora:${RELEASE_VERSION}"
+          cname="mora-release-smoke"
+          trap 'docker rm -f "$cname" >/dev/null 2>&1 || true' EXIT
+
+          docker run --rm -i "$image_ref" python - <<'PY'
+          import os
+          from pathlib import Path
+          import pwd
+          import stat
+
+          from api.workbench_io import _canonical_workbench_lock_dir
+          from detect.ml import _load_bundle
+          from logger import _get_schema
+
+          uid = os.getuid()
+          gid = os.getgid()
+          assert uid != 0, "container must run non-root"
+          pw = pwd.getpwuid(uid)
+          assert pw.pw_name == "tripwire"
+          assert Path("/app/ui/dist/index.html").is_file()
+          assert Path("/app/LICENSE").is_file()
+          assert Path("/app/THIRD_PARTY_NOTICES.md").is_file()
+          assert _load_bundle() is not None
+          assert _get_schema()["title"] == "TripWireEvent"
+          assert os.access("/app/logs", os.W_OK)
+          assert os.access("/app/sandbox", os.W_OK)
+          for lock_path in (Path("/app/.mora"), Path("/app/.mora/locks")):
+              assert lock_path.is_dir(), f"missing lock dir {lock_path}"
+              st = lock_path.lstat()
+              assert st.st_uid == uid and st.st_gid == gid, f"wrong owner on {lock_path}"
+              assert stat.S_IMODE(st.st_mode) == 0o700, f"unexpected mode on {lock_path}: {oct(stat.S_IMODE(st.st_mode))}"
+              assert os.access(lock_path, os.R_OK | os.W_OK | os.X_OK), f"lock dir not rwx: {lock_path}"
+          assert _canonical_workbench_lock_dir() == Path("/app/.mora/locks")
+          assert not os.access("/app/api/main.py", os.W_OK)
+          PY
+
+          docker run -d --name "$cname" -p 127.0.0.1:8000:8000 "$image_ref"
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/health | grep -q '"status":"ok"'; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8000/health | grep -q '"status":"ok"'
+          curl -fsS http://127.0.0.1:8000/ | grep -iq '<!doctype html>'
+          curl -fsSI http://127.0.0.1:8000/fonts/InterVariable.woff2 | grep -qi '200'
+
+          docker inspect --format '{{json .Config.Labels}}' "$image_ref" | python -c '
+          import json, os, sys
+          labels = json.load(sys.stdin)
+          assert labels.get("org.opencontainers.image.source") == "https://github.com/mithilpillai10/mora", labels
+          assert labels.get("org.opencontainers.image.version") == os.environ["RELEASE_VERSION"], labels
+          assert labels.get("org.opencontainers.image.revision") == os.environ["EXPECTED_SHA"], labels
+          '
+
+          mkdir -p "$RUNNER_TEMP/image" "$RUNNER_TEMP/image-checksum"
+          docker save "$image_ref" | gzip -c > "$RUNNER_TEMP/image/mora-image.tar.gz"
+          (cd "$RUNNER_TEMP/image" && sha256sum mora-image.tar.gz > "$RUNNER_TEMP/image-checksum/IMAGE_SHA256SUMS.txt")
+          docker image inspect --format '{{.Id}}' "$image_ref" > "$RUNNER_TEMP/image-checksum/IMAGE_ID.txt"
+
+      - name: Upload verified container image archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docker-image
+          path: ${{ runner.temp }}/image/mora-image.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload container image checksum and ID
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docker-image-checksum
+          path: ${{ runner.temp }}/image-checksum/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-pypi:
+    name: Publish verified artifacts to PyPI
+    runs-on: ubuntu-latest
+    needs: [build-and-verify, build-docker]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'mithilpillai10/mora'
+    environment:
+      name: pypi
+      url: https://pypi.org/p/tripwire-mcp
+    permissions:
+      id-token: write
+    steps:
+      - name: Download verified Python distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-dist
+          path: dist
+
+      - name: Download Python distribution checksums
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-dist-checksums
+          path: checksums
+
+      - name: Verify downloaded artifacts match checksums
+        env:
+          RELEASE_VERSION: ${{ needs.build-and-verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c ../checksums/SHA256SUMS.txt)
+          ls -1 dist
+          test -f "dist/tripwire_mcp-${RELEASE_VERSION}-py3-none-any.whl"
+          test -f "dist/tripwire_mcp-${RELEASE_VERSION}.tar.gz"
+          test "$(find dist -maxdepth 1 -type f | wc -l)" -eq 2
+
+      - name: Publish to PyPI via Trusted Publishing (OIDC)
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
+
+  publish-ghcr:
+    name: Publish verified container image to GHCR
+    runs-on: ubuntu-latest
+    needs: [build-and-verify, build-docker]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'mithilpillai10/mora'
+    environment:
+      name: ghcr
+    permissions:
+      packages: write
+    steps:
+      - name: Download verified container image archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: docker-image
+          path: image
+
+      - name: Download container image checksum and ID
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: docker-image-checksum
+          path: image-checksum
+
+      - name: Verify container archive checksum and load exact image
+        env:
+          RELEASE_VERSION: ${{ needs.build-and-verify.outputs.version }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          (cd image && sha256sum -c ../image-checksum/IMAGE_SHA256SUMS.txt)
+          gzip -dc image/mora-image.tar.gz | docker load
+          image_ref="ghcr.io/mithilpillai10/mora:${RELEASE_VERSION}"
+          expected_id="$(cat image-checksum/IMAGE_ID.txt)"
+          actual_id="$(docker image inspect --format '{{.Id}}' "$image_ref")"
+          test "$actual_id" = "$expected_id"
+          docker image inspect --format '{{json .Config.Labels}}' "$image_ref" | python3 -c '
+          import json, os, sys
+          labels = json.load(sys.stdin)
+          assert labels.get("org.opencontainers.image.source") == "https://github.com/mithilpillai10/mora", labels
+          assert labels.get("org.opencontainers.image.version") == os.environ["RELEASE_VERSION"], labels
+          assert labels.get("org.opencontainers.image.revision") == os.environ["EXPECTED_SHA"], labels
+          '
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag and push exact verified image to GHCR
+        env:
+          RELEASE_VERSION: ${{ needs.build-and-verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, subprocess
+          ver = os.environ["RELEASE_VERSION"]
+          m = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", ver)
+          assert m is not None, f"invalid version: {ver!r}"
+          major_minor = f"{m.group(1)}.{m.group(2)}"
+          repo = "ghcr.io/mithilpillai10/mora"
+          src = f"{repo}:{ver}"
+          tags = [f"{repo}:{ver}", f"{repo}:v{ver}", f"{repo}:{major_minor}", f"{repo}:latest"]
+          for tag in tags:
+              if tag != src:
+                  subprocess.run(["docker", "tag", src, tag], check=True)
+              subprocess.run(["docker", "push", tag], check=True)
+          PY

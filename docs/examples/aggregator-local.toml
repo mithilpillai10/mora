@@ -1,0 +1,18 @@
+# Mixed-transport demo using only the bundled sandbox tools. From the checkout
+# root with the venv active, start the loopback upstream in a separate terminal:
+# python -c "from tools_server import mcp; mcp.run(transport='streamable-http', host='127.0.0.1', port=8765)"
+#
+# Have a trusted MCP host launch one subprocess for a single authorized workflow:
+# python -m tripwire --aggregator docs/examples/aggregator-local.toml --dedicated-workflow
+
+schema_version = 1
+
+[[servers]]
+id = "local"
+transport = "stdio"
+command = ["python", "tools_server.py"]
+
+[[servers]]
+id = "http"
+transport = "streamable-http"
+url = "http://127.0.0.1:8765/mcp"

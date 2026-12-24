@@ -35,7 +35,7 @@ def get_parser() -> GatewayArgumentParser:
         prog="tripwire",
         description="TripWire MCP security gateway proxy.",
         epilog=(
-            "Subcommands: proxy-http, audit-tools, audit-skills, verify-audit, "
+            "Subcommands: ui, proxy-http, audit-tools, audit-skills, verify-audit, "
             "checkpoint-keygen, checkpoint-create, delegate-keygen, "
             "delegate-mint, delegate-attenuate, delegate-verify."
         ),
@@ -45,6 +45,11 @@ def get_parser() -> GatewayArgumentParser:
         type=str,
         default=None,
         help="Path to the TOML policy file.",
+    )
+    parser.add_argument("--aggregator", metavar="FILE", help="Serve one stdio endpoint for the upstreams in this TOML file.")
+    parser.add_argument(
+        "--dedicated-workflow", action="store_true",
+        help="Assert that the trusted host dedicates this subprocess and its private pipes to one authorized workflow.",
     )
     parser.add_argument(
         "--mode",
@@ -178,12 +183,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(list(argv) if argv is not None else None)
 
 
-def build_policy_from_cli(args: argparse.Namespace) -> Policy:
+def build_policy_from_cli(args: argparse.Namespace, *, default_policy: Policy | None = None) -> Policy:
     """Load policy from file and apply CLI argument overrides."""
-    if not args.policy:
+    if args.policy:
+        policy = load_policy(args.policy)
+    elif default_policy is not None:
+        policy = default_policy
+    else:
         raise PolicyError("Policy file is required (--policy)")
-
-    policy = load_policy(args.policy)
 
     if args.mode:
         policy.mode = args.mode
@@ -1038,6 +1045,76 @@ def _run_audit_skills(argv: Sequence[str]) -> int:
     return 1 if quarantined or errors else 0
 
 
+def _run_ui(argv: list[str]) -> int:
+    parser = GatewayArgumentParser(
+        prog="tripwire ui",
+        description="Serve the local Mora Workbench on http://127.0.0.1:8000/.",
+    )
+    parser.add_argument(
+        "--app",
+        action="store_true",
+        default=False,
+        help="Open the Workbench in a desktop-style browser app window after startup.",
+    )
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 2
+
+    from tripwire.ui_launcher import run_ui
+
+    return run_ui(open_app=bool(args.app))
+
+
+def _run_aggregate_stdio(args: argparse.Namespace) -> int:
+    from tripwire.aggregator_config import AggregatorConfigError, load_aggregator_config
+
+    try:
+        if args.downstream:
+            raise PolicyError("Aggregate mode takes its upstreams only from --aggregator")
+        if not args.dedicated_workflow and not args.check:
+            raise PolicyError("Aggregate stdio requires a trusted host to launch with --dedicated-workflow")
+        aggregate = load_aggregator_config(args.aggregator)
+        default_policy = None if args.policy else policy_from_config()
+        if default_policy is not None:
+            default_policy.policy_dir = Path.cwd()
+        policy = build_policy_from_cli(args, default_policy=default_policy)
+        if policy.downstream_env or policy.downstream_cwd is not None:
+            raise PolicyError("Aggregate mode does not accept single-server downstream env or cwd policy settings")
+        if policy.delegation.enabled or policy.delegation.required or policy.delegation.require_holder_proof:
+            raise PolicyError("Aggregate stdio has no trusted client delegation identity provider")
+    except (AggregatorConfigError, PolicyError) as exc:
+        sys.stderr.write(mask_secrets(f"Aggregate configuration error: {exc}\n", None))
+        return 2
+    except Exception:
+        sys.stderr.write("Aggregate configuration could not be loaded\n")
+        return 2
+
+    if args.check:
+        print(json.dumps({"transport": "stdio", "servers": aggregate.server_ids, "ownership": "dedicated-workflow"}))
+        return 0
+
+    try:
+        import anyio
+        from proxy import _gateway_audit_writer, _resolve_audit_chain_enabled
+        from tripwire.aggregator_client import run_aggregate_client
+
+        events_path = Path(policy.events_path or config.EVENTS_LOG_PATH)
+        writer = _gateway_audit_writer(events_path, audit_chain=_resolve_audit_chain_enabled(policy))
+        try:
+            anyio.run(run_aggregate_client, aggregate, policy, writer)
+        finally:
+            if writer is not None:
+                writer.close()
+    except KeyboardInterrupt:
+        return 0
+    except Exception:
+        # Upstream errors, SDK exception text and credentials stay off both pipes.
+        sys.stderr.write("Aggregate stdio gateway stopped after a transport or setup error\n")
+        return 3
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Main CLI entry point for the TripWire gateway.
 
@@ -1048,6 +1125,8 @@ def main(argv: Sequence[str] | None = None) -> int:
       3: Downstream process failed to start.
     """
     argv_items = list(argv) if argv is not None else sys.argv[1:]
+    if argv_items and argv_items[0] == "ui":
+        return _run_ui(argv_items[1:])
     if argv_items and argv_items[0] == "proxy-http":
         return _run_proxy_http(argv_items[1:])
     if argv_items and argv_items[0] == "audit-tools":
@@ -1081,6 +1160,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else 2
         return code
+
+    if args.aggregator is not None:
+        return _run_aggregate_stdio(args)
+    if args.dedicated_workflow:
+        sys.stderr.write("--dedicated-workflow requires --aggregator\n")
+        return 2
 
     debug_enabled = bool(args.debug or os.environ.get("TRIPWIRE_DEBUG") == "1")
 

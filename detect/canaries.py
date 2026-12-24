@@ -504,8 +504,20 @@ def _decode_and_match(
     return None, incomplete, trunc_reason
 
 
+_OUTBOUND_SPLIT_WINDOW = 10
+
+
+def _is_blocked_call(call: Any) -> bool:
+    """Return True when a recorded call was definitively blocked before dispatch."""
+    flag = call.get("was_blocked") if isinstance(call, dict) else getattr(call, "was_blocked", None)
+    return flag is True
+
+
 def _is_outbound_call(call: Any) -> bool:
     """Check whether a tool call represents an outbound operation."""
+    classification = getattr(call, "aggregate_outbound", None)
+    if type(classification) is bool:
+        return classification
     if call is None:
         return True
     name = getattr(call, "name", None)
@@ -672,7 +684,9 @@ def scan_canary(
     split_incomplete = False
     split_trunc_reason = ""
     if history:
-        outbound_history = [c for c in history if _is_outbound_call(c)][-10:]
+        outbound_history = [
+            c for c in history if _is_outbound_call(c) and not _is_blocked_call(c)
+        ][-_OUTBOUND_SPLIT_WINDOW:]
         if outbound_history:
             prior_leaves_by_call: list[list[str]] = []
             all_call_args: list[dict[str, Any]] = []

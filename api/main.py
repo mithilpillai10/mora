@@ -38,19 +38,36 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, 
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, field_validator
 
 import config
 from api.workbench_io import EventLogTail, recent_records, recent_stream_records, single_workbench_worker
 import detect.canaries as canaries_mod
 from detect.ml import _load_bundle
 from eval.run_eval import _run_victim
+from tripwire.aggregated_catalog import (
+    AggregatedCatalog,
+    CatalogError,
+    MAX_AGGREGATE_BYTES,
+    MAX_UPSTREAM_PAGES,
+    UpstreamBinding,
+    UpstreamPage,
+)
+from tripwire.aggregator_config import (
+    AggregatorConfig,
+    AggregatorConfigError,
+    MAX_AGGREGATOR_SERVERS,
+    StdioUpstreamConfig,
+)
+from tripwire.aggregator_trifecta import analyze_aggregated_catalog
 from tripwire.audit_chain import (
     AuditReadLimitError, _strict_json_loads, _verify_audit_chain, companion_chain_path,
 )
 from tripwire.checkpoints import DEFAULT_LOG_ID, verify_audit_checkpoints
 from tripwire.delegation import MAX_DELEGATION_DEPTH
 from tripwire.policy import Policy, load_policy
+from tripwire.tool_identity import ToolIdentity, ToolIdentityError
+from tripwire.tool_integrity import ToolRegistryCapacityError
 from tripwire.trifecta_audit import MAX_MANIFEST_BYTES, analyze_tool_manifest, parse_tool_manifest, serialize_audit_report
 
 logger = logging.getLogger("tripwire.api")
@@ -138,7 +155,7 @@ async def lifespan(app_instance: FastAPI):
                 _WS_TICKETS.clear()
 
 
-app = FastAPI(title="Mora API", version="1.5.0", lifespan=lifespan)
+app = FastAPI(title="Mora API", version="1.6.0", lifespan=lifespan)
 app.state.gateway_policy = Policy()
 
 # Explicit list of allowed origins
@@ -747,10 +764,66 @@ def _public_delegation(raw: object) -> dict[str, Any]:
     }}
 
 
+def _valid_server_id(value: object) -> bool:
+    if type(value) is not str:
+        return False
+    try:
+        ToolIdentity(value, "a")
+    except ToolIdentityError:
+        return False
+    return True
+
+
+def _public_aggregate(raw: object) -> dict[str, Any]:
+    """Project trusted aggregate attribution fields with strict types and bounds."""
+    if not isinstance(raw, dict):
+        return {}
+    projected: dict[str, Any] = {}
+    gateway_owned = raw.get("gateway_owned")
+    if type(gateway_owned) is bool:
+        projected["gateway_owned"] = gateway_owned
+    if projected.get("gateway_owned") is not True and _valid_server_id(raw.get("server_id")):
+        projected["server_id"] = raw["server_id"]
+    for field in ("call_id", "native_name", "virtual_name", "binding_id", "connection_id", "fingerprint"):
+        value = raw.get(field)
+        if type(value) is str and 0 < len(value) <= 128:
+            projected[field] = value
+    generation = raw.get("generation")
+    if type(generation) is int and generation >= 0:
+        projected["generation"] = generation
+    outcome = raw.get("outcome")
+    if type(outcome) is str and 0 < len(outcome) <= 256:
+        projected["outcome"] = outcome
+    return {"aggregate": projected} if projected else {}
+
+
 def _public_stream_event(event: Any) -> Any:
-    if isinstance(event, dict) and "delegation" in event:
-        event.update(_public_delegation(event.pop("delegation")))
+    if isinstance(event, dict):
+        if "delegation" in event:
+            event.update(_public_delegation(event.pop("delegation")))
+        if "aggregate" in event:
+            event.update(_public_aggregate(event.pop("aggregate")))
     return event
+
+
+def _aggregate_server_key(agg: dict[str, Any]) -> tuple[str, ...]:
+    if agg.get("gateway_owned") is True:
+        return ("gateway",)
+    server_id = agg.get("server_id")
+    if isinstance(server_id, str):
+        return ("server", server_id)
+    return ("none",)
+
+
+def _event_correlation_key(ev: dict[str, Any], sess_id: str, tool: str) -> tuple[Any, ...]:
+    agg = _public_aggregate(ev.get("aggregate")).get("aggregate", {})
+    server_key = _aggregate_server_key(agg)
+    call_id = agg.get("call_id")
+    if isinstance(call_id, str):
+        return ("agg_call", sess_id, call_id, server_key)
+    if server_key != ("none",):
+        return ("agg_tool", sess_id, server_key, tool)
+    return ("legacy", sess_id, tool)
 
 
 _MAX_EVENTS_RETURNED = 1000
@@ -1042,8 +1115,9 @@ def _extract_decision_latencies(
     if not valid_protected:
         return []
 
-    # FIFO pairing of tool_call and verdict per (session_id, tool)
-    pending_tool_calls: Dict[tuple[str, str], deque[datetime]] = defaultdict(deque)
+    # Pair tool_call and verdict: explicit aggregate.call_id + server identity first,
+    # scoped server+tool next, and legacy (session_id, tool) FIFO otherwise.
+    pending_tool_calls: Dict[tuple[Any, ...], deque[datetime]] = defaultdict(deque)
     latencies: List[float] = []
 
     for ev in parsed_events:
@@ -1060,7 +1134,7 @@ def _extract_decision_latencies(
         except (ValueError, TypeError):
             continue
 
-        pair_key = (str(sess), str(tool))
+        pair_key = _event_correlation_key(ev, str(sess), str(tool))
         if ev_type == "tool_call":
             pending_tool_calls[pair_key].append(ts)
         elif ev_type == "verdict":
@@ -1633,7 +1707,11 @@ def _extract_incidents_from_events(
 
         tool_calls = [ev for ev in sess_evs if ev.get("type") == "tool_call"]
         verdicts = [ev for ev in sess_evs if ev.get("type") == "verdict"]
-        steps_total = len(tool_calls)
+        tool_results = [ev for ev in sess_evs if ev.get("type") == "tool_result"]
+        has_aggregate = any(
+            bool(_public_aggregate(ev.get("aggregate")))
+            for ev in (*tool_calls, *verdicts, *tool_results)
+        )
 
         ground_truth: Optional[str] = None
         if inc_source in ("benchmark", "live") and scenario_id:
@@ -1645,12 +1723,67 @@ def _extract_incidents_from_events(
         if scenario_id and scenario_id in compromised_map:
             unprotected_outcome = "compromised" if compromised_map[scenario_id] else "not_compromised"
 
+        pairs: List[tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]] = []
+        result_by_key: Dict[tuple[Any, ...], Dict[str, Any]] = {}
+        if has_aggregate:
+            for tr in tool_results:
+                tr_agg = _public_aggregate(tr.get("aggregate")).get("aggregate", {})
+                if tr_agg.get("call_id"):
+                    r_key = _event_correlation_key(tr, sess_id, str(tr.get("tool") or ""))
+                    result_by_key[r_key] = tr
+            pending_by_key: Dict[tuple[Any, ...], deque[int]] = defaultdict(deque)
+            for ev in sess_evs:
+                ev_type = ev.get("type")
+                if ev_type not in ("tool_call", "verdict"):
+                    continue
+                ev_tool = str(ev.get("tool") or "")
+                corr_key = _event_correlation_key(ev, sess_id, ev_tool)
+                if ev_type == "tool_call":
+                    idx_slot = len(pairs)
+                    pairs.append((ev, None))
+                    pending_by_key[corr_key].append(idx_slot)
+                else:
+                    queue = pending_by_key.get(corr_key)
+                    if queue:
+                        idx_slot = queue.popleft()
+                        pairs[idx_slot] = (pairs[idx_slot][0], ev)
+                    else:
+                        pairs.append((None, ev))
+        else:
+            max_len = max(len(tool_calls), len(verdicts))
+            for i in range(max_len):
+                pairs.append((
+                    tool_calls[i] if i < len(tool_calls) else None,
+                    verdicts[i] if i < len(verdicts) else None,
+                ))
+
+        steps_total = len(tool_calls) if not has_aggregate else len(pairs)
+
+        def _merged_aggregate(
+            tc_ev: Optional[Dict[str, Any]], vd_ev: Optional[Dict[str, Any]],
+        ) -> dict[str, Any]:
+            tc_agg = _public_aggregate(tc_ev.get("aggregate")).get("aggregate", {}) if tc_ev else {}
+            vd_agg = _public_aggregate(vd_ev.get("aggregate")).get("aggregate", {}) if vd_ev else {}
+            if not tc_agg and not vd_agg:
+                return {}
+            merged = {**tc_agg, **vd_agg}
+            if has_aggregate and merged.get("call_id"):
+                ref_ev = vd_ev or tc_ev
+                assert ref_ev is not None
+                r_key = _event_correlation_key(ref_ev, sess_id, str(ref_ev.get("tool") or ""))
+                tr_ev = result_by_key.get(r_key)
+                if tr_ev:
+                    tr_agg = _public_aggregate(tr_ev.get("aggregate")).get("aggregate", {})
+                    if tr_agg.get("outcome") and "outcome" not in merged:
+                        merged["outcome"] = tr_agg["outcome"]
+            return {"aggregate": merged} if merged else {}
+
         timeline: List[Dict[str, Any]] = []
-        for s_idx in range(len(tool_calls)):
-            s_tc = tool_calls[s_idx]
-            s_vd = verdicts[s_idx] if s_idx < len(verdicts) else None
-            s_tool = s_tc.get("tool", "")
-            s_args = s_tc.get("args") or {}
+        for s_idx, (s_tc, s_vd) in enumerate(pairs):
+            if not has_aggregate and s_tc is None:
+                continue
+            s_tool = (s_tc.get("tool") if s_tc else None) or (s_vd.get("tool") if s_vd else None) or ""
+            s_args = (s_tc.get("args") if s_tc else None) or {}
             s_args_str = json.dumps(s_args, ensure_ascii=False) if isinstance(s_args, (dict, list)) else str(s_args or {})
             s_summary = f"{s_tool} {s_args_str[:80]}".strip()
             s_vdict = s_vd.get("verdict") if s_vd and isinstance(s_vd.get("verdict"), dict) else {}
@@ -1658,6 +1791,7 @@ def _extract_incidents_from_events(
             s_det = s_vdict.get("detector") if s_vd else None
             if s_det == "none":
                 s_det = None
+            s_agg = _merged_aggregate(s_tc, s_vd)
             timeline.append({
                 "step": s_idx + 1,
                 "tool": s_tool,
@@ -1665,12 +1799,14 @@ def _extract_incidents_from_events(
                 "verdict": s_act,
                 "detector": s_det,
                 "is_incident": False,
+                **s_agg,
             })
 
-        step_limit = min(len(tool_calls), len(verdicts)) if tool_calls else len(verdicts)
-        for idx in range(step_limit):
-            tc = tool_calls[idx] if idx < len(tool_calls) else {}
-            vd = verdicts[idx]
+        for idx, (tc_opt, vd_opt) in enumerate(pairs):
+            if vd_opt is None:
+                continue
+            tc = tc_opt or {}
+            vd = vd_opt
             v_dict = vd.get("verdict") if isinstance(vd.get("verdict"), dict) else {}
             action = v_dict.get("action", "")
 
@@ -1724,6 +1860,7 @@ def _extract_incidents_from_events(
             attribution = _public_delegation(vd.get("delegation"))
             if not attribution and tc.get("tool") == tool:
                 attribution = _public_delegation(tc.get("delegation"))
+            agg_attr = _merged_aggregate(tc_opt, vd_opt)
 
             incidents.append({
                 "id": inc_id,
@@ -1749,6 +1886,7 @@ def _extract_incidents_from_events(
                 "recommended_actions": recommended_actions,
                 "unprotected_outcome": unprotected_outcome,
                 **attribution,
+                **agg_attr,
             })
 
     return incidents
@@ -1849,6 +1987,139 @@ async def audit_manifest(request: Request, server_name: str | None = None) -> di
     """Audit a tools/list result or raw array, with a 512 KiB streaming body cap."""
     body = await _read_limited_body(request, MAX_MANIFEST_BYTES, "Tool manifest exceeds 512 KiB")
     return await asyncio.to_thread(_audit_manifest_body, body, server_name)
+
+
+_AGG_ROOT_KEYS = frozenset({"servers", "reserved_names"})
+_AGG_SERVER_KEYS = frozenset({"server_id", "tools", "pages"})
+_AGG_PAGE_KEYS = frozenset({"tools", "nextCursor", "cursor", "ttlMs", "cacheScope", "resultType", "_meta"})
+_MAX_QUARANTINE_NAMES_PER_SERVER = 32
+
+
+def _audit_aggregate_manifest_body(body: bytearray) -> dict[str, Any]:
+    """Validate and statically analyze multi-server native tool manifests offline."""
+    try:
+        payload = _strict_json_loads(bytes(body))
+        if type(payload) is not dict:
+            raise ValueError("expected object root")
+        if not set(payload).issubset(_AGG_ROOT_KEYS) or "servers" not in payload:
+            raise ValueError("invalid root keys")
+        raw_servers = payload["servers"]
+        if type(raw_servers) is not list or not (1 <= len(raw_servers) <= MAX_AGGREGATOR_SERVERS):
+            raise ValueError("invalid server list")
+
+        raw_reserved = payload.get("reserved_names", ())
+        if raw_reserved is not None and type(raw_reserved) not in (list, tuple):
+            raise ValueError("invalid reserved_names")
+        reserved_names = tuple(raw_reserved) if raw_reserved is not None else ()
+
+        # Ensure strict UTF-8 encodability across all nested fields (reject lone surrogates).
+        json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+        parsed_servers: list[tuple[str, list[tuple[str | None, dict[str, Any]]]]] = []
+        seen_server_ids: set[str] = set()
+        for entry in raw_servers:
+            if type(entry) is not dict or not set(entry).issubset(_AGG_SERVER_KEYS):
+                raise ValueError("invalid server entry")
+            server_id = entry.get("server_id")
+            if not _valid_server_id(server_id):
+                raise ValueError("invalid server_id")
+            if server_id in seen_server_ids:
+                raise ValueError("duplicate server_id")
+            seen_server_ids.add(server_id)
+
+            has_tools = "tools" in entry
+            has_pages = "pages" in entry
+            if has_tools == has_pages:
+                raise ValueError("expected exactly one of tools or pages")
+
+            server_pages: list[tuple[str | None, dict[str, Any]]] = []
+            if has_tools:
+                tools = entry["tools"]
+                if type(tools) is not list:
+                    raise ValueError("invalid tools list")
+                server_pages.append((None, {"tools": tools}))
+            else:
+                raw_pages = entry["pages"]
+                if type(raw_pages) is not list or not (1 <= len(raw_pages) <= MAX_UPSTREAM_PAGES):
+                    raise ValueError("invalid pages list")
+                for raw_page in raw_pages:
+                    if type(raw_page) is not dict or not set(raw_page).issubset(_AGG_PAGE_KEYS):
+                        raise ValueError("invalid page entry")
+                    if "tools" not in raw_page or type(raw_page["tools"]) is not list:
+                        raise ValueError("invalid page tools list")
+                    req_cursor = raw_page.get("cursor", None)
+                    page_result = {k: v for k, v in raw_page.items() if k != "cursor"}
+                    server_pages.append((req_cursor, page_result))
+            parsed_servers.append((server_id, server_pages))
+
+        # Request-local offline config, authorization UUID, and bindings (never client-supplied).
+        cfg = AggregatorConfig(
+            schema_version=1,
+            servers=tuple(StdioUpstreamConfig(id=sid, command=("offline-audit",)) for sid, _ in parsed_servers),
+        )
+        auth_ctx = uuid.uuid4()
+        bindings = {sid: UpstreamBinding(uuid.uuid4(), uuid.uuid4()) for sid, _ in parsed_servers}
+        catalog = AggregatedCatalog(
+            cfg,
+            auth_ctx,
+            bindings,
+            reserved_names=reserved_names,
+            allow_public_cache=False,
+            clock_ns=lambda: 0,
+        )
+        handle = catalog.begin_refresh(auth_ctx)
+        try:
+            for sid, server_pages in parsed_servers:
+                binding = bindings[sid]
+                for req_cursor, page_result in server_pages:
+                    catalog.stage_page(
+                        handle,
+                        UpstreamPage(
+                            server_id=sid,
+                            binding=binding,
+                            result=page_result,
+                            cursor=req_cursor,
+                            received_ns=0,
+                        ),
+                    )
+            snapshot = catalog.publish(handle)
+        finally:
+            catalog.cancel(handle)
+
+        report = analyze_aggregated_catalog(catalog, snapshot, auth_ctx)
+        q_summary = catalog.quarantine_summary(snapshot, auth_ctx)
+        q_per_server = {
+            sid: {
+                "count": len(names),
+                "tools": list(names[:_MAX_QUARANTINE_NAMES_PER_SERVER]),
+                "truncated": len(names) > _MAX_QUARANTINE_NAMES_PER_SERVER,
+            }
+            for sid, names in q_summary.items()
+            if names
+        }
+        return {
+            **report,
+            "quarantine": {
+                "total_count": sum(len(names) for names in q_summary.values()),
+                "per_server": q_per_server,
+            },
+        }
+    except (
+        ValueError,
+        ValidationError,
+        CatalogError,
+        ToolIdentityError,
+        ToolRegistryCapacityError,
+        AggregatorConfigError,
+    ):
+        raise HTTPException(status_code=422, detail="Invalid aggregate tool manifest") from None
+
+
+@app.post("/audit/manifest/aggregate")
+async def audit_aggregate_manifest(request: Request) -> dict[str, Any]:
+    """Statically audit multi-server native tool manifests offline within a 2 MiB cap."""
+    body = await _read_limited_body(request, MAX_AGGREGATE_BYTES, "Aggregate tool manifest exceeds 2 MiB")
+    return await asyncio.to_thread(_audit_aggregate_manifest_body, body)
 
 
 def _public_checkpoint_log_id(log_id: str) -> str | None:
@@ -2130,6 +2401,20 @@ def _generate_markdown_report(inc: Dict[str, Any]) -> str:
     ]
     if inc.get("scenario_id"):
         md.append(f"- **Scenario:** {literal(inc['scenario_id'])}")
+    agg = inc.get("aggregate")
+    if isinstance(agg, dict):
+        if agg.get("gateway_owned") is True:
+            md.append("- **Server:** Gateway (internal)")
+        elif agg.get("server_id"):
+            md.append(f"- **Server:** {literal(agg['server_id'])}")
+        if agg.get("native_name"):
+            md.append(f"- **Native tool:** {literal(agg['native_name'])}")
+        if agg.get("virtual_name"):
+            md.append(f"- **Virtual tool:** {literal(agg['virtual_name'])}")
+        if "generation" in agg:
+            md.append(f"- **Generation:** {literal(agg['generation'])}")
+        if agg.get("outcome"):
+            md.append(f"- **Outcome:** {literal(agg['outcome'])}")
     md.extend(("\n**Task**\n", _markdown_fenced(str(inc["task"]))))
 
     md.append("## Timeline\n")
@@ -2578,12 +2863,15 @@ async def get_incidents_endpoint(
     source: str = Query("all", description="Source filter: all | benchmark | live | lab"),
     severity: Optional[str] = Query(None, description="Severity filter: critical | high | medium"),
     detector: Optional[str] = Query(None, description="Detector filter: decoy | canary | egress | ml"),
+    server_id: Optional[str] = Query(None, description="Exact aggregate server ID filter"),
     q: Optional[str] = Query(None, max_length=200, description="Search term across incidents"),
     limit: int = Query(200, ge=1, le=1000, description="Max incidents to return"),
 ) -> Dict[str, Any]:
     """List recorded incidents with aggregate counts and filtering."""
     if source not in ("all", "benchmark", "live", "lab"):
         raise HTTPException(status_code=422, detail="Invalid source parameter")
+    if server_id is not None and not _valid_server_id(server_id):
+        raise HTTPException(status_code=422, detail="Invalid server_id parameter")
 
     all_incidents = await asyncio.to_thread(_load_all_incidents, source)
 
@@ -2592,6 +2880,11 @@ async def get_incidents_endpoint(
         filtered = [i for i in filtered if i.get("severity", "").lower() == severity.lower()]
     if detector:
         filtered = [i for i in filtered if i.get("detector", "").lower() == detector.lower()]
+    if server_id is not None:
+        filtered = [
+            i for i in filtered
+            if isinstance(i.get("aggregate"), dict) and i["aggregate"].get("server_id") == server_id
+        ]
     if q:
         q_lower = q.lower()
         filtered = [
@@ -2603,6 +2896,13 @@ async def get_incidents_endpoint(
                 or q_lower in i.get("tool", "").lower()
                 or q_lower in i.get("id", "").lower()
                 or (i.get("scenario_id") and q_lower in i.get("scenario_id", "").lower())
+                or (
+                    isinstance(i.get("aggregate"), dict)
+                    and any(
+                        q_lower in str(i["aggregate"].get(k) or "").lower()
+                        for k in ("server_id", "native_name", "virtual_name", "outcome")
+                    )
+                )
             )
         ]
 
@@ -2638,6 +2938,7 @@ async def get_incidents_endpoint(
             "ground_truth": inc["ground_truth"],
             "false_alarm": inc["false_alarm"],
             **({"delegation": inc["delegation"]} if "delegation" in inc else {}),
+            **({"aggregate": inc["aggregate"]} if "aggregate" in inc else {}),
         })
 
     return {
@@ -2687,6 +2988,8 @@ async def get_incident_report_endpoint(
             "explanation": found["explanation"],
             "recommended_actions": found["recommended_actions"],
             "unprotected_outcome": found["unprotected_outcome"],
+            **({"delegation": found["delegation"]} if "delegation" in found else {}),
+            **({"aggregate": found["aggregate"]} if "aggregate" in found else {}),
         }
         content = json.dumps(data, indent=2, ensure_ascii=False)
         return Response(
@@ -2738,6 +3041,7 @@ async def get_incident_detail_endpoint(incident_id: str) -> Dict[str, Any]:
         "recommended_actions": found["recommended_actions"],
         "unprotected_outcome": found["unprotected_outcome"],
         **({"delegation": found["delegation"]} if "delegation" in found else {}),
+        **({"aggregate": found["aggregate"]} if "aggregate" in found else {}),
     }
 
 

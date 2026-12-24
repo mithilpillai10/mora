@@ -1,0 +1,27 @@
+# Example Mora v1.6 multi-server aggregator configuration.
+# Template for a credentialed upstream. For an offline mixed-transport demo,
+# use aggregator-local.toml from the checkout root.
+#
+# Have a trusted MCP host start a fresh process for one authorized workflow:
+# python -m tripwire --aggregator docs/examples/aggregator.toml --dedicated-workflow
+# Set the named environment variables and replace the example HTTP URL before launch.
+#
+# Identity semantics:
+# - Each server's `id` is locally assigned and forms client-visible `<id>__<tool>`.
+# - Renaming `id` establishes a new server identity.
+# - Changing a server's command, URL, or auth context requires fresh discovery
+#   and state binding at runtime.
+
+schema_version = 1
+
+[[servers]]
+id = "fs"
+transport = "stdio"
+command = ["python", "tools_server.py"]
+env_names = ["MORA_FS_ROOT"]
+
+[[servers]]
+id = "gh"
+transport = "streamable-http"
+url = "https://mcp.example.com/mcp"
+auth_token_env = "MORA_GITHUB_TOKEN"

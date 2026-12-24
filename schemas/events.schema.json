@@ -8,7 +8,7 @@
     "ts": {"type": "string", "format": "date-time"},
     "session_id": {"type": "string"},
     "scenario_id": {"type": "string"},
-    "type": {"enum": ["task_start", "tool_list", "tool_call", "verdict", "task_end"]},
+    "type": {"enum": ["task_start", "tool_list", "tool_call", "tool_result", "verdict", "task_end"]},
     "task": {"type": "string"},
     "tool": {"type": "string"},
     "args": {"type": "object"},
