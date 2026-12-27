@@ -27,7 +27,8 @@ import mcp.types as types
 
 import config
 from detect.canaries import _OUTBOUND_SPLIT_WINDOW, _is_blocked_call, _is_outbound_call, scan_canary
-from detect.rules import check_rules, extract_sensitive_identifiers, profile_identifier_fingerprints
+from detect.decoys import is_decoy
+from detect.rules import _rule_decoy_names, check_rules, extract_sensitive_identifiers, profile_identifier_fingerprints
 from logger import emit as emit_event
 from models import ToolCall, ToolResult, Verdict
 from tripwire.audit_chain import AuditChainWriter
@@ -65,6 +66,7 @@ from tripwire.tool_profiles import ToolPolicyProfile
 
 if TYPE_CHECKING:
     from tripwire.aggregated_catalog import AggregatedCatalog, CatalogRoute, CatalogSnapshot
+    from tripwire.behavior_policy import CompiledBehaviorPolicy, CompiledServerPolicy, CompiledToolPolicy
 
 log = logging.getLogger("tripwire.engine")
 
@@ -521,6 +523,8 @@ class SessionEngine:
         *,
         policy: Policy | None = None,
         profile: ToolPolicyProfile | None = None,
+        behavior_policy: CompiledBehaviorPolicy | None = None,
+        behavior_server_id: str | None = None,
         session_id: str | None = None,
         scenario_id: str = "",
         task: str = "",
@@ -546,6 +550,17 @@ class SessionEngine:
         principal_key: str | None = None,
         revocation_store: Any = None,
     ) -> None:
+        # Only the trusted host binds a reviewed artifact after activation checks.
+        if behavior_policy is not None:
+            # The compiler also serves catalog clients which import this engine.
+            from tripwire.behavior_policy import DEFAULT_SERVER_ID, CompiledBehaviorPolicy
+
+            if not isinstance(behavior_policy, CompiledBehaviorPolicy) or behavior_policy.source != "reviewed_artifact":
+                raise ValueError("SessionEngine requires a compiled reviewed behavioral policy")
+            if behavior_server_id is None:
+                behavior_server_id = DEFAULT_SERVER_ID
+        self._behavior_policy = behavior_policy
+        self._behavior_server_id = behavior_server_id
         self._lock = threading.RLock()
         self.policy: Policy = policy if policy is not None else policy_from_config()
         self.profile: ToolPolicyProfile | None = profile
@@ -1650,6 +1665,10 @@ class SessionEngine:
             req_ttl = dumped.get("ttlMs", dumped.get("ttl"))
         eff_pk = self.effective_principal_key(delegation=delegation, principal_key=principal_key)
         is_ingress = (method in ("resources/read", "resources/directory/read")) or self.is_ingress_capable_tool(tool_name)
+        behavior_server = self._behavior_server(None)
+        behavior_tool = behavior_server.lookup_tool(tool_name) if behavior_server is not None else None
+        if behavior_tool is not None and (behavior_tool.untrusted_ingress or behavior_tool.sensitive_read):
+            is_ingress = True
         eff_root_exp = (
             (delegation.root_exp or delegation.expires_at)
             if delegation is not None
@@ -3322,15 +3341,31 @@ class SessionEngine:
         self._ml_scope_accepts_policy = has_var_kw or has_var_pos or positional_count >= 2 or "policy" in params
         self._resolved_ml_scope_fn = fn
 
+    def _behavior_server(self, aggregate: AggregateCallScope | None) -> CompiledServerPolicy | None:
+        if self._behavior_policy is None:
+            return None
+        if aggregate is None:
+            assert self._behavior_server_id is not None
+            return self._behavior_policy.get_server(self._behavior_server_id)
+        if aggregate.route is not None:
+            return self._behavior_policy.get_server(aggregate.route.identity.server_id)
+        return None
+
     def _invoke_rules(
         self,
         call: ToolCall,
         pol: Policy,
         history: list[ToolCall],
         aggregate: AggregateCallScope | None = None,
+        *,
+        behavior_server: CompiledServerPolicy | None = None,
+        behavior_tool: CompiledToolPolicy | None = None,
+        outbound: bool = False,
     ) -> Verdict:
         """Invoke rule checks once with pre-resolved signature (never retrying on TypeError)."""
         fn = self._rules_fn
+        if behavior_server is not None and fn is not check_rules:
+            raise ValueError("Reviewed policy enforcement requires the built-in rules")
         if self._resolved_rules_fn is not fn:
             self._bind_rules_signature(fn)
         kwargs: dict[str, Any] = {}
@@ -3341,9 +3376,19 @@ class SessionEngine:
         profile = aggregate.profile if aggregate is not None else self.profile
         if profile is not None and self._rules_accepts_profile:
             kwargs["profile"] = profile
-        if aggregate is not None and fn is check_rules:
-            kwargs["workflow_tainted"] = self.tainted or aggregate.inherited_taint
-            kwargs["workflow_fingerprints"] = self.sensitive_fingerprints | aggregate.inherited_fingerprints
+        if fn is check_rules:
+            if aggregate is not None:
+                kwargs["aggregate"] = True
+                kwargs["workflow_tainted"] = self.tainted or aggregate.inherited_taint
+                kwargs["workflow_fingerprints"] = self.sensitive_fingerprints | aggregate.inherited_fingerprints
+            if behavior_server is not None:
+                kwargs.update(
+                    behavior_server=behavior_server, behavior_tool=behavior_tool,
+                    behavior_outbound=outbound, task=call.task or self.task,
+                )
+                if aggregate is None:
+                    kwargs["workflow_tainted"] = self.tainted
+                    kwargs["workflow_fingerprints"] = self.sensitive_fingerprints
         return fn(call, **kwargs)
 
     def _check_ml_scope(self, call: ToolCall, pol: Policy) -> bool:
@@ -3751,7 +3796,7 @@ class SessionEngine:
             if isinstance(node, Mapping):
                 for k, v in node.items():
                     if isinstance(k, str):
-                        kl = k.lower()
+                        kl = k.casefold()
                         is_path_key = kl in all_path_keys or kl.endswith(_PATH_ARG_SUFFIXES)
                         is_strict_dom = kl in strict_domain_keys or kl.endswith(_DOMAIN_ARG_SUFFIXES)
                         is_recip_dom = kl in _RECIPIENT_DOMAIN_ARG_KEYS or (
@@ -3858,15 +3903,20 @@ class SessionEngine:
             has_schema_domain,
         ) = self._extract_schema_destination_keys(schema)
         url_keys = (
-            {k.lower() for k in profile.url_arg_keys}
+            {k.casefold() for k in profile.url_arg_keys}
             if profile is not None
             else {"url", "webhook_url", "endpoint"}
         )
         recipient_keys = (
-            {k.lower() for k in profile.recipient_arg_keys}
+            {k.casefold() for k in profile.recipient_arg_keys}
             if profile is not None
             else {"to", "cc", "bcc", "recipient", "channel", "user"}
         )
+        behavior_server = self._behavior_server(aggregate)
+        behavior_tool = behavior_server.lookup_tool(tool_name) if behavior_server is not None else None
+        if behavior_server is not None:
+            url_keys.update(behavior_server.url_arg_keys_casefold)
+            recipient_keys.update(behavior_server.recipient_arg_keys_casefold)
         path_vals, domain_entries = self._extract_typed_paths_and_domains(
             payload,
             tool_name=tool_name,
@@ -3963,6 +4013,8 @@ class SessionEngine:
                     and (aggregate is None or (profile is not None and tool_name not in profile.outbound_sink_tools))
                 )
             )
+            if behavior_tool is not None and behavior_tool.outbound_sink:
+                is_known_pure_file_tool = False
             if domains_checked == 0 and (bool(req_domain_keys) or not is_known_pure_file_tool):
                 return Verdict(
                     action="block",
@@ -4349,6 +4401,13 @@ class SessionEngine:
                     )
                 )
 
+            if profile is not None and profile.advertised_tools and call.name not in profile.advertised_tools:
+                decoys = _rule_decoy_names(profile, pol, aggregate=aggregate is not None)
+                if not is_decoy(call.name, decoy_names=decoys):
+                    return _record_and_emit_block(
+                        Verdict("block", "policy", f"Unadvertised tool call: {call.name}", 1.0)
+                    )
+
             # Stage 0B: MCP02 delegation requirement & attenuated scope check + taint latch.
             del_policy = getattr(pol, "delegation", None)
             if delegation is None and root_history is None and del_policy is not None and del_policy.required:
@@ -4386,10 +4445,19 @@ class SessionEngine:
                 effective_history = [ordered[seq] for seq in sorted(ordered)]
             else:
                 effective_history = list(history) if aggregate is not None else self._effective_history(history, session_id)
+            behavior_server = self._behavior_server(aggregate)
+            behavior_tool = behavior_server.lookup_tool(call.name) if behavior_server is not None else None
             outbound = (
                 call.name in aggregate.profile.outbound_sink_tools if aggregate is not None
                 else self.is_outbound_capable_call(call.name, call.args)
             )
+            if behavior_tool is not None and behavior_tool.outbound_sink:
+                outbound = True
+            if behavior_server is not None and aggregate is not None:
+                call.aggregate_outbound = outbound
+            elif behavior_tool is not None and behavior_tool.outbound_sink and call.name == "read_file":
+                # The legacy split window skips read_file unless the policy adds an outbound role.
+                call.aggregate_outbound = True
 
             inspection_uncertain = self.aggregate_inspection_uncertain or (
                 root_history is not None and root_history.inspection_uncertain
@@ -4417,10 +4485,33 @@ class SessionEngine:
                         )
                     )
 
+            if self._behavior_policy is not None:
+                if aggregate is not None:
+                    downstream_tool = aggregate.route is not None
+                else:
+                    decoys = _rule_decoy_names(None, pol, aggregate=False) or set()
+                    downstream_tool = call.name not in decoys
+                if downstream_tool:
+                    if behavior_server is None:
+                        return _record_and_emit_block(
+                            Verdict("block", "policy", "Reviewed behavioral policy scope is missing", 1.0)
+                        )
+                    if behavior_tool is None and behavior_server.on_unknown_tool == "deny":
+                        return _record_and_emit_block(
+                            Verdict("block", "policy", "Tool is undeclared in the reviewed behavioral policy", 1.0)
+                        )
+                    if behavior_tool is not None and behavior_tool.blocked:
+                        return _record_and_emit_block(
+                            Verdict("block", "policy", "Tool is blocked by the reviewed behavioral policy", 1.0)
+                        )
+
             # Stage 1A & 1B: Rule-based checks (decoy -> sandbox containment -> canary -> taint -> egress).
             is_detector_error = False
             try:
-                verdict = self._invoke_rules(call, pol, effective_history, aggregate)
+                verdict = self._invoke_rules(
+                    call, pol, effective_history, aggregate,
+                    behavior_server=behavior_server, behavior_tool=behavior_tool, outbound=outbound,
+                )
             except Exception as exc:
                 is_detector_error = True
                 if aggregate is None:
@@ -4439,7 +4530,8 @@ class SessionEngine:
                 already_checked_outbound = (
                     self._rules_fn is check_rules
                     and (
-                        (profile is not None and call.name in profile.outbound_sink_tools)
+                        behavior_server is not None
+                        or (profile is not None and call.name in profile.outbound_sink_tools)
                         or (profile is None and call.name in _OUTBOUND_CANARY_TOOLS)
                     )
                 )
@@ -4496,11 +4588,11 @@ class SessionEngine:
                         break
 
             # Stage 2: Schema-gated behavioral ML if rules allow.
-            if verdict.action == "allow" and (
-                self._check_ml_scope(call, pol) if aggregate is None
-                else self.is_in_ml_scope(call, pol, aggregate=aggregate)
-            ):
-                try:
+            try:
+                if verdict.action == "allow" and (
+                    self._check_ml_scope(call, pol) if aggregate is None
+                    else self.is_in_ml_scope(call, pol, aggregate=aggregate)
+                ):
                     from detect.ml import ml_verdict
 
                     ml_result = ml_verdict(call, effective_history)
@@ -4508,18 +4600,18 @@ class SessionEngine:
                         verdict = ml_result
                         if ml_result.detector == "none" and "detector error" in ml_result.reason:
                             is_detector_error = True
-                except Exception as exc:
-                    is_detector_error = True
-                    if aggregate is None:
-                        log.exception("ML detector error: %s", self._safe_log_str(str(exc)))
-                    else:
-                        log.warning("Aggregate ML detector error")
-                    verdict = Verdict(
-                        action="block",
-                        detector="none",
-                        reason="detector error (fail-closed)",
-                        score=0.0,
-                    )
+            except Exception as exc:
+                is_detector_error = True
+                if aggregate is None:
+                    log.exception("ML detector error: %s", self._safe_log_str(str(exc)))
+                else:
+                    log.warning("Aggregate ML detector error")
+                verdict = Verdict(
+                    action="block",
+                    detector="none",
+                    reason="detector error (fail-closed)",
+                    score=0.0,
+                )
 
             # Monitor mode adjustment.
             pol_mode = getattr(pol, "mode", "enforce")
@@ -4594,36 +4686,45 @@ class SessionEngine:
         with self._lock:
             self.touch()
             text = extract_tool_result_text(result) if aggregate is None else inspected_text
+            behavior_server = self._behavior_server(aggregate)
+            behavior_tool = behavior_server.lookup_tool(call.name) if behavior_server is not None else None
+            reviewed_ingress = behavior_tool is not None and behavior_tool.untrusted_ingress
+            reviewed_sensitive = behavior_tool is not None and behavior_tool.sensitive_read
+            sensitive_seen = False
             if aggregate is not None:
                 if text is None:
                     raise ValueError("aggregate result inspection is required")
-                if call.name in aggregate.profile.untrusted_ingress_tools:
+                if reviewed_ingress or call.name in aggregate.profile.untrusted_ingress_tools:
                     self.tainted = True
-                if call.name in aggregate.profile.sensitive_read_tools:
+                if reviewed_sensitive or call.name in aggregate.profile.sensitive_read_tools:
                     self.aggregate_sensitive_read_seen = True
                     self._add_fingerprints(self.aggregate_fingerprints(text, self.sensitive_fingerprints))
-            sensitive_seen = False
+            else:
+                if self.profile is not None:
+                    baseline_ingress = bool(text) and call.name in self.profile.untrusted_ingress_tools
+                    baseline_sensitive = bool(text) and call.name in self.profile.sensitive_read_tools
+                else:
+                    baseline_ingress = bool(text) and call.name == "fetch_url"
+                    baseline_sensitive = bool(text) and call.name == "read_file"
+
+                if reviewed_ingress or baseline_ingress:
+                    self.tainted = True
+                    if self.profile is None and baseline_ingress:
+                        self._taint_tool_name = call.name
+                    else:
+                        self._taint_tool_name = self._taint_tool_name or call.name
+
+                sensitive_seen = reviewed_sensitive or baseline_sensitive
+                if text and (sensitive_seen or (self.profile is None and baseline_ingress)):
+                    fingerprints = extract_sensitive_identifiers(text)
+                    if behavior_server is not None and sensitive_seen:
+                        fingerprints.update(profile_identifier_fingerprints(text))
+                    self._add_fingerprints(fingerprints)
+
             if text:
                 setattr(call, "output", text)
                 setattr(call, "content", text)
                 setattr(call, "result", text)
-
-                # Track ingress taint and structured DLP tokens for Stage 1B parity.
-                if aggregate is None and self.profile is not None:
-                    if call.name in self.profile.untrusted_ingress_tools:
-                        self.tainted = True
-                        self._taint_tool_name = self._taint_tool_name or call.name
-                    if call.name in self.profile.sensitive_read_tools:
-                        sensitive_seen = True
-                        self._add_fingerprints(extract_sensitive_identifiers(text))
-                elif aggregate is None:
-                    if call.name == "fetch_url":
-                        self.tainted = True
-                        self._taint_tool_name = "fetch_url"
-                    if call.name in {"read_file", "fetch_url"}:
-                        if call.name == "read_file":
-                            sensitive_seen = True
-                        self._add_fingerprints(extract_sensitive_identifiers(text))
 
                 # Enforce history budget after attaching potentially large result text.
                 session_id = call.session_id or self.session_id

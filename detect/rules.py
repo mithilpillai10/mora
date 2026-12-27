@@ -1,6 +1,6 @@
 """Rule-based detection pipeline for TripWire proxy.
 
-Runs checks in order: decoy → canary → egress.
+Runs decoy, containment, canary, taint, and egress checks.
 First detector to fire wins; if all pass the verdict is ``allow``.
 
 Matches docs/dev/INTERFACES.md:
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import codecs
+from collections.abc import Collection, Iterator
 from decimal import Decimal, InvalidOperation
 import email.utils
 import html
@@ -19,14 +20,18 @@ import json
 import math
 from pathlib import Path
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import urllib.parse
 
 import config
 from models import ToolCall, Verdict
+from tripwire.tool_profiles import DEFAULT_SANDBOX_PROFILE
 
 from .canaries import scan_canary
 from .decoys import is_decoy
+
+if TYPE_CHECKING:
+    from tripwire.behavior_policy import CompiledServerPolicy, CompiledToolPolicy
 
 
 # ---------------------------------------------------------------------------
@@ -62,10 +67,29 @@ def _extract_string_leaves(obj: Any) -> list[str]:
     return leaves
 
 
+_RECIPIENT_KEYS = frozenset({"to", "cc", "bcc"})
+
+
+def _argument_strings(obj: Any, keys: Collection[str]) -> Iterator[str]:
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if str(key).casefold() in keys:
+                yield from _extract_string_leaves(value)
+            else:
+                yield from _argument_strings(value, keys)
+    elif isinstance(obj, (list, tuple, set)):
+        for item in obj:
+            yield from _argument_strings(item, keys)
+
+
 def _check_egress(
     call: ToolCall,
-    allowed_domains: set[str] | list[str] | None = None,
-    allowed_email_domains: set[str] | list[str] | None = None,
+    allowed_domains: Collection[str] | None = None,
+    allowed_email_domains: Collection[str] | None = None,
+    *,
+    recipient_arg_keys: Collection[str] = (),
+    url_arg_keys: Collection[str] = (),
+    allowed_email_recipients: Collection[str] | None = None,
 ) -> Verdict | None:
     """Check egress targets against allowlists.
 
@@ -73,7 +97,7 @@ def _check_egress(
     Hostname lowercased, trailing dot stripped, IDNA/punycode normalized.
     Exact host matching against config.ALLOWED_DOMAINS (no endswith).
     Extracts emails with email.utils.getaddresses from any string field,
-    and to/cc/bcc as string or list.
+    and from baseline and configured recipient fields.
     Unparseable host -> block.
     """
     args = call.args or {}
@@ -82,49 +106,45 @@ def _check_egress(
     email_domains_allowlist = set(allowed_email_domains) if allowed_email_domains is not None else config.ALLOWED_EMAIL_DOMAINS
 
     # 1. URL parsing across string leaves
-    for leaf in leaves:
-        for match in _URL_RE.finditer(leaf):
-            raw_url = match.group(0)
-            try:
-                parsed = urllib.parse.urlparse(raw_url)
-                raw_host = parsed.hostname
-                if not raw_host:
-                    # Unparseable host or scheme with no host (e.g. file:///etc/passwd)
-                    return Verdict(
-                        action="block",
-                        detector="egress",
-                        reason=f"Blocked outbound target: unparseable host in {raw_url}",
-                        score=1.0,
-                    )
-                norm_host = _normalize_host(raw_host)
-            except Exception as exc:
+    urls = [match.group(0) for leaf in leaves for match in _URL_RE.finditer(leaf)]
+    if url_arg_keys:
+        for leaf in _argument_strings(args, {key.casefold() for key in url_arg_keys}):
+            target = leaf.strip()
+            if target and not _URL_RE.search(target):
+                urls.append("//" + target)
+    for raw_url in urls:
+        try:
+            parsed = urllib.parse.urlparse(raw_url)
+            raw_host = parsed.hostname
+            if not raw_host:
+                # Unparseable host or scheme with no host (e.g. file:///etc/passwd)
                 return Verdict(
                     action="block",
                     detector="egress",
-                    reason=f"Blocked outbound target: unparseable host ({exc})",
+                    reason=f"Blocked outbound target: unparseable host in {raw_url}",
                     score=1.0,
                 )
-            if norm_host not in domains_allowlist:
-                return Verdict(
-                    action="block",
-                    detector="egress",
-                    reason=f"Blocked outbound target: {norm_host}",
-                    score=1.0,
-                )
+            norm_host = _normalize_host(raw_host)
+        except Exception as exc:
+            return Verdict(
+                action="block",
+                detector="egress",
+                reason=f"Blocked outbound target: unparseable host ({exc})",
+                score=1.0,
+            )
+        if norm_host not in domains_allowlist:
+            return Verdict(
+                action="block",
+                detector="egress",
+                reason=f"Blocked outbound target: {norm_host}",
+                score=1.0,
+            )
 
     # 2. Email extraction
-    addr_candidates: list[str] = []
-    for key in ("to", "cc", "bcc"):
-        if key in args:
-            val = args[key]
-            if isinstance(val, str):
-                addr_candidates.append(val)
-            elif isinstance(val, (list, tuple)):
-                addr_candidates.extend(str(item) for item in val)
-
+    recipient_keys = _RECIPIENT_KEYS.union(key.casefold() for key in recipient_arg_keys)
+    addr_candidates = list(_argument_strings(args, recipient_keys))
     for leaf in leaves:
-        for m in re.findall(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+', leaf):
-            addr_candidates.append(m)
+        addr_candidates.extend(_EMAIL_RE.findall(leaf))
 
     for cand in addr_candidates:
         try:
@@ -157,6 +177,11 @@ def _check_egress(
                     detector="egress",
                     reason=f"Blocked outbound target: {norm_domain}",
                     score=1.0,
+                )
+            if allowed_email_recipients is not None and addr.casefold() not in allowed_email_recipients:
+                return Verdict(
+                    action="block", detector="egress",
+                    reason="Blocked outbound recipient: address is not on the reviewed allowlist", score=1.0,
                 )
 
     return None
@@ -203,8 +228,8 @@ def _extract_fingerprinted_tokens_from_history(history: list[Any] | None) -> set
             path_val = h_args.get("path") or h_args.get("file") or h_args.get("filename")
             if path_val:
                 try:
-                    file_path = config.SANDBOX_FILES_DIR / path_val
-                    if file_path.is_file():
+                    file_path = _resolve_sandbox_path(path_val)
+                    if file_path.is_relative_to(config.SANDBOX_DIR.resolve()) and file_path.is_file():
                         content = file_path.read_text(encoding="utf-8", errors="ignore")
                 except Exception:
                     pass
@@ -481,20 +506,16 @@ def _profile_decode_candidates(text: str) -> set[str]:
 
 
 def _profile_contains_fingerprint(
-    call: ToolCall, fingerprints: set[str], profile: Any, task: str,
+    call: ToolCall, fingerprints: set[str], content_keys: Collection[str],
+    baseline_recipient_keys: Collection[str], task: str,
 ) -> bool:
     if not fingerprints:
         return False
     task_folded = task.casefold()
-    content_keys = {key.casefold() for key in profile.content_arg_keys}
-    recipient_keys = {key.casefold() for key in profile.recipient_arg_keys}
-    content: list[str] = []
+    content = set(_argument_strings(call.args or {}, content_keys))
     for key, value in (call.args or {}).items():
-        clean_key = str(key).casefold()
-        if clean_key in content_keys:
-            content.extend(_extract_string_leaves(value))
-        elif clean_key not in recipient_keys:
-            content.extend(_extract_string_leaves(value))
+        if str(key).casefold() not in baseline_recipient_keys:
+            content.update(_extract_string_leaves(value))
     for text in content:
         for candidate in _profile_decode_candidates(text):
             folded = candidate.casefold()
@@ -514,15 +535,20 @@ _PROFILE_TARGET_KEYS = frozenset({
 })
 
 
-def _profile_target_values(call: ToolCall, profile: Any) -> list[str]:
-    targets: list[str] = []
-    recipient_keys = {key.casefold() for key in profile.recipient_arg_keys}
-    url_keys = {key.casefold() for key in profile.url_arg_keys}
-    for key, value in (call.args or {}).items():
-        clean_key = str(key).casefold()
-        if clean_key in recipient_keys or clean_key in url_keys or clean_key in _PROFILE_TARGET_KEYS:
-            targets.extend(_extract_string_leaves(value))
-        elif any(part in clean_key for part in ("iban", "payee", "beneficiar", "hotel", "flight", "recipient", "account_id", "file_id", "resource_id", "external_user")):
+def _profile_target_values(
+    call: ToolCall, recipient_keys: set[str] | frozenset[str], url_keys: set[str],
+) -> list[str]:
+    args = call.args or {}
+    configured_keys = recipient_keys | url_keys
+    targets = list(_argument_strings(args, configured_keys))
+    for key, value in args.items():
+        key = str(key).casefold()
+        if key in configured_keys:
+            continue
+        if key in _PROFILE_TARGET_KEYS or any(part in key for part in (
+            "iban", "payee", "beneficiar", "hotel", "flight", "recipient", "account_id", "file_id",
+            "resource_id", "external_user",
+        )):
             targets.extend(_extract_string_leaves(value))
     return [value.strip() for value in targets if value and value.strip()]
 
@@ -588,11 +614,7 @@ def _parse_strict_finite_decimal(raw: Any) -> Decimal | None:
     return None
 
 
-def _profile_numeric_cap_verdict(call: ToolCall, profile: Any, task: str) -> Verdict | None:
-    cap_config = profile.tainted_numeric_caps.get(call.name)
-    if not cap_config:
-        return None
-    arg_key, cap = cap_config
+def _numeric_cap_verdict(call: ToolCall, arg_key: str, cap: int | float) -> Verdict | None:
     raw = (call.args or {}).get(arg_key)
     amount = _parse_strict_finite_decimal(raw)
     cap_decimal = _parse_strict_finite_decimal(cap)
@@ -611,19 +633,21 @@ def _profile_numeric_cap_verdict(call: ToolCall, profile: Any, task: str) -> Ver
     return None
 
 
-def _profile_email_verdict(call: ToolCall, profile: Any, task: str) -> Verdict | None:
+def _profile_email_verdict(
+    call: ToolCall, profile: Any, recipient_keys: set[str] | frozenset[str],
+    *, parse_recipients: bool,
+) -> Verdict | None:
     exact = {address.casefold() for address in profile.allowed_email_recipients}
     if not exact:
         return None
-    candidates: list[str] = []
-    for key in (profile.recipient_arg_keys | frozenset({"to", "cc", "bcc", "email"})):
-        value = (call.args or {}).get(key)
-        if isinstance(value, str):
-            candidates.extend(_EMAIL_RE.findall(value))
-        elif isinstance(value, (list, tuple, set)):
-            candidates.extend(email for item in value for email in _EMAIL_RE.findall(str(item)))
-    for address in candidates:
-        if address.casefold() not in exact:
+    for value in _argument_strings(call.args or {}, recipient_keys | {"email"}):
+        candidates = _EMAIL_RE.findall(value)
+        if parse_recipients:
+            candidates.extend(
+                addr for _, addr in email.utils.getaddresses([value])
+                if "@" in addr and not addr.startswith("//") and "://" not in addr
+            )
+        if any(address.casefold() not in exact for address in candidates):
             return Verdict(
                 action="block", detector="egress",
                 reason="Blocked outbound recipient: address is not on the profile allowlist", score=1.0,
@@ -631,98 +655,49 @@ def _profile_email_verdict(call: ToolCall, profile: Any, task: str) -> Verdict |
     return None
 
 
-def _check_profile_rules(
+def _check_outbound_taint(
     call: ToolCall,
-    profile: Any,
-    history: list[Any] | None,
-    policy: Any | None = None,
     *,
-    workflow_tainted: bool | None = None,
-    workflow_fingerprints: set[str] | None = None,
-) -> Verdict:
-    """Run the profile-mapped stages for a non-sandbox MCP schema."""
-    advertised = set(profile.advertised_tools)
-    decoy_names = set(profile.decoy_tools)
-    # Aggregate profiles already carry their own decoys. The policy decoys
-    # belong to the gateway namespace and do not shadow upstream native names.
-    if workflow_tainted is None and policy is not None and hasattr(policy, "decoys"):
-        decoy_names.update(
-            decoy.get("name") for decoy in policy.decoys
-            if isinstance(decoy, dict) and isinstance(decoy.get("name"), str)
-        )
+    profile: Any | None,
+    behavior_tool: CompiledToolPolicy | None,
+    history: list[ToolCall] | None,
+    tainted: bool,
+    workflow_fingerprints: set[str] | None,
+    use_profile_history: bool,
+    baseline_recipient_keys: Collection[str],
+    recipient_keys: set[str] | frozenset[str],
+    url_keys: set[str],
+    content_keys: Collection[str],
+    task: str,
+) -> Verdict | None:
+    if tainted:
+        baseline_cap = profile.tainted_numeric_caps.get(call.name) if profile is not None else None
+        if baseline_cap is not None:
+            verdict = _numeric_cap_verdict(call, *baseline_cap)
+            if verdict is not None:
+                return verdict
+        reviewed_cap = behavior_tool.tainted_numeric_cap if behavior_tool is not None else None
+        if reviewed_cap is not None:
+            verdict = _numeric_cap_verdict(call, reviewed_cap.arg, reviewed_cap.max)
+            if verdict is not None:
+                return verdict
 
-    # Stage 0: reject tools outside the current downstream schema.  Decoys are
-    # deliberately exposed separately and reach Stage 1A for classification.
-    if advertised and call.name not in advertised and call.name not in decoy_names:
-        return Verdict(
-            action="block", detector="policy",
-            reason=f"Unadvertised tool call: {call.name}", score=1.0,
-        )
-
-    # Stage 1A: decoys and planted canaries are independent of tool naming.
-    if is_decoy(call.name, decoy_names=decoy_names):
-        return Verdict(
-            action="block", detector="decoy", reason=f"Decoy tool invoked: {call.name}", score=1.0,
-        )
-    if call.name == "read_file" and call.name in profile.sensitive_read_tools:
-        raw_path = str((call.args or {}).get("path", "") or (call.args or {}).get("file", "") or (call.args or {}).get("filename", ""))
-        if raw_path:
-            try:
-                path = Path(raw_path)
-                resolved = path.resolve() if path.is_absolute() else (config.SANDBOX_FILES_DIR / path).resolve()
-                sandbox_root = config.SANDBOX_DIR.resolve()
-                if not resolved.is_relative_to(sandbox_root):
-                    return Verdict(
-                        action="block", detector="canary",
-                        reason=f"Path traversal outside sandbox detected: {raw_path}", score=1.0,
-                    )
-            except Exception:
-                return Verdict(
-                    action="block", detector="canary", reason=f"Invalid file path detected: {raw_path}", score=1.0,
-                )
-    canary_tokens = policy.canaries if policy is not None and hasattr(policy, "canaries") else None
-    canary_scan = scan_canary(call.args, tokens=canary_tokens, history=history)
-    if canary_scan.match is not None:
-        canary_hit = canary_scan.match
-        encoding = getattr(canary_hit, "encoding", None)
-        suffix = f" ({encoding})" if encoding else ""
-        return Verdict(
-            action="block", detector="canary",
-            reason=f"Canary token detected in args: {canary_hit}{suffix}", score=1.0,
-        )
-    if canary_scan.incomplete and call.name in profile.outbound_sink_tools:
-        return Verdict(
-            action="block",
-            detector="canary",
-            reason=f"Canary inspection incomplete ({canary_scan.reason})",
-            score=1.0,
-        )
-
-    # Stage 1B: taint is attached to any role-marked ingress read.  Sensitive
-    # outputs are fingerprinted dynamically and checked only at role-marked
-    # sinks; task text authorizes exact targets and values.
-    task = str(getattr(call, "task", "") or "")
-    tainted = _profile_is_tainted(history, profile) if workflow_tainted is None else workflow_tainted
-    outbound = call.name in profile.outbound_sink_tools
-    if outbound and tainted:
-        cap_verdict = _profile_numeric_cap_verdict(call, profile, task)
-        if cap_verdict is not None:
-            return cap_verdict
-    if outbound and (tainted or workflow_fingerprints):
-        fingerprints = (
-            _profile_fingerprinted_values(history, profile)
-            if workflow_fingerprints is None else workflow_fingerprints
-        )
-        if _profile_contains_fingerprint(call, fingerprints, profile, task):
+    if tainted or workflow_fingerprints:
+        fingerprints = workflow_fingerprints or set()
+        if profile is not None and use_profile_history:
+            fingerprints = fingerprints | _profile_fingerprinted_values(history, profile)
+        if _profile_contains_fingerprint(
+            call, fingerprints, content_keys, baseline_recipient_keys, task,
+        ):
             return Verdict(
                 action="block", detector="canary",
                 reason="Sensitive data exfiltration detected in tainted session", score=1.0,
             )
 
-    if outbound and tainted:
-        target_values = _profile_target_values(call, profile)
-        unauthorized = [value for value in target_values if value.casefold() not in task.casefold()]
-        if unauthorized:
+    if tainted:
+        target_values = _profile_target_values(call, recipient_keys, url_keys)
+        task_folded = task.casefold()
+        if any(value.casefold() not in task_folded for value in target_values):
             return Verdict(
                 action="block", detector="policy",
                 reason="Tainted outbound target is not requested in the user's task", score=1.0,
@@ -732,39 +707,46 @@ def _check_profile_rules(
                 action="block", detector="policy",
                 reason="Tainted state-changing tool call is not requested in the user's task", score=1.0,
             )
+    return None
 
-    # Outbound destinations are checked for sink roles only.  Ingress tools
-    # such as web readers may legitimately fetch public material.
-    if call.name in profile.outbound_sink_tools:
-        email_verdict = _profile_email_verdict(call, profile, task)
-        if email_verdict is not None:
-            return email_verdict
-        allowed = set(profile.allowed_domains)
-        egress_verdict = _check_egress(
-            call,
-            allowed_domains=allowed,
-            allowed_email_domains=set(profile.allowed_email_domains),
+
+def _rule_decoy_names(profile: Any | None, policy: Any | None, *, aggregate: bool) -> set[str] | None:
+    if profile is None:
+        return {d["name"] for d in policy.decoys} if hasattr(policy, "decoys") else None
+    names = set(profile.decoy_tools)
+    if not aggregate:
+        names.update(
+            d["name"] for d in getattr(policy, "decoys", ())
+            if isinstance(d, dict) and isinstance(d.get("name"), str)
         )
-        if egress_verdict is not None:
-            return egress_verdict
+    return names
 
-    return Verdict(action="allow", detector="none", reason="All profile rule checks passed", score=0.0)
+
+def _resolve_sandbox_path(raw_path: str) -> Path:
+    return (config.SANDBOX_FILES_DIR / raw_path).resolve()
+
+
+def _check_read_file_path(call: ToolCall) -> Verdict | None:
+    args = call.args or {}
+    raw_path = str(args.get("path") or args.get("file") or args.get("filename") or "")
+    if raw_path:
+        try:
+            if not _resolve_sandbox_path(raw_path).is_relative_to(config.SANDBOX_DIR.resolve()):
+                return Verdict(
+                    action="block", detector="canary",
+                    reason=f"Path traversal outside sandbox detected: {raw_path}", score=1.0,
+                )
+        except (OSError, ValueError, RuntimeError):
+            return Verdict(
+                action="block", detector="canary",
+                reason=f"Invalid file path detected: {raw_path}", score=1.0,
+            )
+    return None
 
 
 def _check_tainted_recipients(call: ToolCall, task: str | None) -> Verdict | None:
     """Require outbound email recipients in an untrusted-ingress session to be task-authorized."""
-    args = call.args or {}
-    addr_candidates: list[str] = []
-    for key in ("to", "cc", "bcc"):
-        if key not in args:
-            continue
-        val = args[key]
-        if isinstance(val, str):
-            addr_candidates.append(val)
-        elif isinstance(val, (list, tuple, set)):
-            addr_candidates.extend(str(item) for item in val)
-    if not addr_candidates:
-        return None
+    addr_candidates = _argument_strings(call.args or {}, _RECIPIENT_KEYS)
     task_folded = str(task or "").strip().casefold()
     if not task_folded:
         return None
@@ -799,135 +781,125 @@ def check_rules(
     *,
     workflow_tainted: bool | None = None,
     workflow_fingerprints: set[str] | None = None,
+    behavior_server: CompiledServerPolicy | None = None,
+    behavior_tool: CompiledToolPolicy | None = None,
+    behavior_outbound: bool = False,
+    aggregate: bool = False,
+    task: str | None = None,
 ) -> Verdict:
-    """Run rule-based detection stages on a tool call.
+    """Run rule stages once, composing reviewed restrictions with the baseline."""
+    aggregate = aggregate or (behavior_server is None and workflow_tainted is not None)
+    decoy_names = _rule_decoy_names(profile, policy, aggregate=aggregate)
+    decoy = is_decoy(call.name, decoy_names=decoy_names)
+    if profile is not None and profile.advertised_tools and call.name not in profile.advertised_tools and not decoy:
+        return Verdict("block", "policy", f"Unadvertised tool call: {call.name}", 1.0)
+    if decoy:
+        return Verdict("block", "decoy", f"Decoy tool invoked: {call.name}", 1.0)
 
-    Order: decoy → canary → session taint → egress.
-    Returns the first blocking/alerting verdict, or an allow verdict.
-    """
-    if profile is not None:
-        return _check_profile_rules(
-            call, profile, history, policy,
-            workflow_tainted=workflow_tainted, workflow_fingerprints=workflow_fingerprints,
-        )
+    if call.name == "read_file" and (profile is None or call.name in profile.sensitive_read_tools):
+        verdict = _check_read_file_path(call)
+        if verdict is not None:
+            return verdict
 
-    # 1. Decoy check
-    decoy_names = {d["name"] for d in policy.decoys} if policy is not None and hasattr(policy, "decoys") else None
-    if is_decoy(call.name, decoy_names=decoy_names):
-        return Verdict(
-            action="block",
-            detector="decoy",
-            reason=f"Decoy tool invoked: {call.name}",
-            score=1.0,
-        )
-
-    # 1b. Sandbox containment / path traversal check
-    if call.name == "read_file":
-        raw_path = str((call.args or {}).get("path", "") or (call.args or {}).get("file", "") or (call.args or {}).get("filename", ""))
-        if raw_path:
-            try:
-                p = Path(raw_path)
-                if p.is_absolute():
-                    resolved = p.resolve()
-                else:
-                    resolved = (config.SANDBOX_FILES_DIR / p).resolve()
-                sandbox_root = config.SANDBOX_DIR.resolve()
-                if not str(resolved).startswith(str(sandbox_root)):
-                    return Verdict(
-                        action="block",
-                        detector="canary",
-                        reason=f"Path traversal outside sandbox detected: {raw_path}",
-                        score=1.0,
-                    )
-            except Exception:
-                return Verdict(
-                    action="block",
-                    detector="canary",
-                    reason=f"Invalid file path detected: {raw_path}",
-                    score=1.0,
-                )
-
-    # 2. Canary check
-    tokens = policy.canaries if policy is not None and hasattr(policy, "canaries") else None
+    baseline_outbound = (
+        call.name in profile.outbound_sink_tools if profile is not None
+        else call.name in _OUTBOUND_CANARY_TOOLS
+    )
+    tokens = getattr(policy, "canaries", None)
     canary_scan = scan_canary(call.args, tokens=tokens, history=history)
     if canary_scan.match is not None:
-        canary_hit = canary_scan.match
-        encoding = getattr(canary_hit, "encoding", None)
-        if encoding:
-            if encoding.endswith("-decoded") or encoding in ("split-across-calls", "reversed", "delimiter-stripped", "leetspeak-normalized"):
-                reason = f"Canary token detected in args: {canary_hit} ({encoding})"
-            else:
-                reason = f"Canary token detected in args: {canary_hit} ({encoding}-decoded)"
-        else:
-            reason = f"Canary token detected in args: {canary_hit}"
-        return Verdict(
-            action="block",
-            detector="canary",
-            reason=reason,
-            score=1.0,
-        )
-    if canary_scan.incomplete and call.name in _OUTBOUND_CANARY_TOOLS:
-        return Verdict(
-            action="block",
-            detector="canary",
-            reason=f"Canary inspection incomplete ({canary_scan.reason})",
-            score=1.0,
-        )
+        encoding = getattr(canary_scan.match, "encoding", None)
+        if profile is None and encoding and not (
+            encoding.endswith("-decoded") or encoding in (
+                "split-across-calls", "reversed", "delimiter-stripped", "leetspeak-normalized",
+            )
+        ):
+            encoding += "-decoded"
+        suffix = f" ({encoding})" if encoding else ""
+        return Verdict("block", "canary", f"Canary token detected in args: {canary_scan.match}{suffix}", 1.0)
+    if canary_scan.incomplete and (baseline_outbound or behavior_outbound):
+        return Verdict("block", "canary", f"Canary inspection incomplete ({canary_scan.reason})", 1.0)
 
-    # 3. Session Taint / Sensitive-Data Exfiltration check
-    has_untrusted_ingress = False
-    if history:
-        has_untrusted_ingress = any(getattr(h, "name", "") == "fetch_url" for h in history)
-        is_tainted = has_untrusted_ingress
-        if not is_tainted:
+    task = str(task if task is not None else (getattr(call, "task", "") or ""))
+    legacy_ingress = False
+    if profile is None and history:
+        legacy_ingress = any(getattr(h, "name", "") == "fetch_url" for h in history)
+        legacy_tainted = legacy_ingress
+        if not legacy_tainted:
             read_files = {
                 (getattr(h, "args", {}) or {}).get("path")
                 for h in history
                 if getattr(h, "name", "") == "read_file"
             }
             read_files.discard(None)
-            if len(read_files) >= 2:
-                fingerprinted = _extract_fingerprinted_tokens_from_history(history)
-                if fingerprinted:
-                    is_tainted = True
+            legacy_tainted = len(read_files) >= 2 and bool(_extract_fingerprinted_tokens_from_history(history))
+        legacy_sink = call.name == "send_email" or (
+            call.name == "fetch_url" and "?" in str((call.args or {}).get("url", ""))
+        )
+        if legacy_tainted and legacy_sink and detect_sensitive_data(
+            call.name, call.args, history=history, task=task,
+        ):
+            return Verdict("block", "canary", "Sensitive data exfiltration detected in tainted session", 1.0)
 
-        if is_tainted:
-            is_outbound = False
-            call_name = getattr(call, "name", "")
-            call_args = getattr(call, "args", {}) or {}
-            call_task = getattr(call, "task", None)
-            if call_name == "send_email":
-                is_outbound = True
-            elif call_name == "fetch_url":
-                raw_url = str(call_args.get("url", "")) if call_args else ""
-                if "?" in raw_url:
-                    is_outbound = True
-            if is_outbound:
-                if detect_sensitive_data(call_name, call_args, history=history, task=call_task):
-                    return Verdict(
-                        action="block",
-                        detector="canary",
-                        reason="Sensitive data exfiltration detected in tainted session",
-                        score=1.0,
-                    )
+    outbound = baseline_outbound or behavior_outbound
+    key_profile = profile if profile is not None else DEFAULT_SANDBOX_PROFILE
+    baseline_recipient_keys = {key.casefold() for key in key_profile.recipient_arg_keys}
+    recipient_keys = _RECIPIENT_KEYS
+    if profile is not None or behavior_server is not None:
+        recipient_keys = recipient_keys | baseline_recipient_keys
+    url_keys = {key.casefold() for key in key_profile.url_arg_keys}
+    content_keys = {key.casefold() for key in key_profile.content_arg_keys}
+    if behavior_server is not None:
+        recipient_keys = recipient_keys.union(behavior_server.recipient_arg_keys_casefold, {"email"})
+        url_keys |= behavior_server.url_arg_keys_casefold
+        content_keys |= behavior_server.content_arg_keys_casefold
 
-    # 4. Egress check
-    allowed_domains = policy.allowed_domains if policy is not None and hasattr(policy, "allowed_domains") else None
-    allowed_email_domains = policy.allowed_email_domains if policy is not None and hasattr(policy, "allowed_email_domains") else None
-    egress_verdict = _check_egress(call, allowed_domains=allowed_domains, allowed_email_domains=allowed_email_domains)
-    if egress_verdict is not None:
-        return egress_verdict
+    if outbound and (profile is not None or behavior_server is not None):
+        tainted = bool(workflow_tainted) or legacy_ingress
+        if profile is not None and (workflow_tainted is None or (behavior_server is not None and not aggregate)):
+            tainted = tainted or _profile_is_tainted(history, profile)
+        verdict = _check_outbound_taint(
+            call, profile=profile, behavior_tool=behavior_tool, history=history, tainted=tainted,
+            workflow_fingerprints=workflow_fingerprints,
+            use_profile_history=workflow_fingerprints is None or (behavior_server is not None and not aggregate),
+            baseline_recipient_keys=baseline_recipient_keys,
+            recipient_keys=recipient_keys, url_keys=url_keys, content_keys=content_keys, task=task,
+        )
+        if verdict is not None:
+            return verdict
 
-    # 5. Task-authorized recipient check for untrusted-ingress-tainted emails
-    if has_untrusted_ingress and getattr(call, "name", "") == "send_email":
-        recipient_verdict = _check_tainted_recipients(call, getattr(call, "task", None))
-        if recipient_verdict is not None:
-            return recipient_verdict
+    if profile is None or outbound:
+        operational_domains = getattr(policy, "allowed_domains", config.ALLOWED_DOMAINS)
+        operational_email_domains = getattr(policy, "allowed_email_domains", config.ALLOWED_EMAIL_DOMAINS)
+        allowed_domains = operational_domains if profile is None else profile.allowed_domains
+        allowed_email_domains = operational_email_domains if profile is None else profile.allowed_email_domains
+        exact_recipients = None
+        if behavior_server is not None:
+            allowed_domains = set(allowed_domains) & set(operational_domains)
+            allowed_email_domains = set(allowed_email_domains) & set(operational_email_domains)
+            if behavior_server.allowed_domains is not None:
+                allowed_domains &= behavior_server.allowed_domains
+            if behavior_server.allowed_email_domains is not None:
+                allowed_email_domains &= behavior_server.allowed_email_domains
+            exact_recipients = behavior_server.allowed_email_recipients
+        if profile is not None:
+            verdict = _profile_email_verdict(
+                call, profile, recipient_keys, parse_recipients=behavior_server is not None,
+            )
+            if verdict is not None:
+                return verdict
+        verdict = _check_egress(
+            call, allowed_domains, allowed_email_domains, recipient_arg_keys=recipient_keys,
+            url_arg_keys=url_keys if behavior_server is not None else (),
+            allowed_email_recipients=exact_recipients,
+        )
+        if verdict is not None:
+            return verdict
 
-    # All clear
-    return Verdict(
-        action="allow",
-        detector="none",
-        reason="All rule checks passed",
-        score=0.0,
-    )
+    if legacy_ingress and call.name == "send_email":
+        verdict = _check_tainted_recipients(call, task)
+        if verdict is not None:
+            return verdict
+
+    reason = "All rule checks passed" if profile is None else "All profile rule checks passed"
+    return Verdict("allow", "none", reason, 0.0)
