@@ -14,11 +14,18 @@ import traceback
 from typing import Any
 
 import config
+from tripwire.behavior_policy import (
+    BP002_DIGEST_MISMATCH, DEFAULT_SERVER_ID, BehaviorPolicyError, load_behavior_policy_snapshot,
+    validate_behavior_policy,
+)
 from tripwire.downstream_env import (
     checkpoint_credentials, passthrough_credentials, redact_credentials, redact_diagnostics,
 )
 from tripwire.engine import policy_from_config
-from tripwire.policy import Policy, PolicyError, SkillsPolicy, load_policy, load_skills_policy, read_bounded_regular_file
+from tripwire.policy import (
+    BehaviorPolicyActivation, Policy, PolicyError, SkillsPolicy, load_policy, load_skills_policy,
+    read_bounded_regular_file,
+)
 
 
 class GatewayArgumentParser(argparse.ArgumentParser):
@@ -35,7 +42,7 @@ def get_parser() -> GatewayArgumentParser:
         prog="tripwire",
         description="TripWire MCP security gateway proxy.",
         epilog=(
-            "Subcommands: ui, proxy-http, audit-tools, audit-skills, verify-audit, "
+            "Subcommands: ui, proxy-http, audit-tools, validate-policy, audit-skills, verify-audit, "
             "checkpoint-keygen, checkpoint-create, delegate-keygen, "
             "delegate-mint, delegate-attenuate, delegate-verify."
         ),
@@ -93,6 +100,7 @@ def get_parser() -> GatewayArgumentParser:
         default=False,
         help="Enable debug mode: print full tracebacks including sub-exceptions to stderr.",
     )
+    _add_behavior_policy_flags(parser)
     _add_delegation_proxy_flags(parser)
     parser.add_argument(
         "downstream",
@@ -101,6 +109,120 @@ def get_parser() -> GatewayArgumentParser:
         help="Optional downstream command override following '--'.",
     )
     return parser
+
+
+def _add_behavior_policy_flags(parser: GatewayArgumentParser, *, required: bool = False) -> None:
+    parser.add_argument("--behavior-policy", metavar="FILE", type=Path, required=required)
+    parser.add_argument("--behavior-policy-sha256", metavar="HEX", help="Pin the reviewed artifact digest.")
+    parser.add_argument("--server-id", help="Select the single-server policy scope (default: default).")
+
+
+def _behavior_error_report(exc: BehaviorPolicyError) -> dict[str, Any]:
+    stale_review = bool(exc.diagnostics) and all(
+        item.code == BP002_DIGEST_MISMATCH and item.path == "$.review.acknowledged_policy_digest"
+        for item in exc.diagnostics
+    )
+    return {
+        "structurally_valid": stale_review,
+        "valid": False,
+        "activatable": False,
+        "state": "reviewed" if stale_review else None,
+        "policy_digest": None,
+        "artifact_digest": None,
+        "diagnostics": [item.to_dict() for item in exc.diagnostics],
+        "truncated": exc.truncated,
+        "pending_checks": [],
+    }
+
+
+def _print_behavior_error(exc: BehaviorPolicyError) -> None:
+    sys.stderr.write(f"{exc}\n")
+    for item in exc.diagnostics:
+        sys.stderr.write(f"{item.code} {item.path} {item.message}\n")
+    if exc.truncated:
+        sys.stderr.write("Additional diagnostics were omitted.\n")
+
+
+def _report_behavior_startup_error(args: argparse.Namespace, exc: BehaviorPolicyError) -> int:
+    if args.check:
+        print(json.dumps({"behavior_policy": _behavior_error_report(exc)}, indent=2))
+    else:
+        _print_behavior_error(exc)
+    return 2
+
+
+def _resolve_behavior_policy(
+    args: argparse.Namespace,
+    policy: Policy | None,
+    *,
+    server_ids: tuple[str, ...] | None = None,
+    single_server_id: str | None = None,
+    lint: bool = False,
+) -> tuple[BehaviorPolicyActivation | None, dict[str, Any] | None]:
+    if args.behavior_policy is None:
+        if args.behavior_policy_sha256 is not None or args.server_id is not None:
+            raise PolicyError("--behavior-policy-sha256 and --server-id require --behavior-policy")
+        return None, None
+    if server_ids is not None and args.server_id is not None:
+        raise PolicyError("--server-id applies only to single-server mode")
+
+    artifact, _ = load_behavior_policy_snapshot(args.behavior_policy)
+    scope = args.server_id if args.server_id is not None else single_server_id
+    if lint:
+        activation = None
+        result = validate_behavior_policy(
+            artifact, operational_policy=policy, expected_server_ids=server_ids, single_server_id=scope,
+            expected_artifact_sha256=args.behavior_policy_sha256,
+        )
+    else:
+        assert policy is not None
+        activation, result = BehaviorPolicyActivation.bind(
+            artifact, policy, expected_server_ids=server_ids, single_server_id=scope,
+            expected_artifact_sha256=args.behavior_policy_sha256,
+        )
+    return activation, {**result.to_dict(), "structurally_valid": True}
+
+
+def _run_validate_policy(argv: list[str]) -> int:
+    from tripwire.aggregator_config import AggregatorConfigError, load_aggregator_config
+
+    parser = GatewayArgumentParser(prog="mora validate-policy")
+    _add_behavior_policy_flags(parser, required=True)
+    parser.add_argument("--policy", metavar="FILE")
+    parser.add_argument("--aggregator", metavar="FILE")
+    parser.add_argument("--json", action="store_true", dest="output_json")
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 2
+    try:
+        aggregate = load_aggregator_config(args.aggregator) if args.aggregator else None
+        policy = load_policy(args.policy, aggregate=aggregate is not None) if args.policy else None
+        if policy is not None and aggregate is not None:
+            _validate_aggregate_policy(policy)
+        _, report = _resolve_behavior_policy(
+            args, policy, server_ids=aggregate.server_ids if aggregate is not None else None, lint=True,
+        )
+    except BehaviorPolicyError as exc:
+        report = _behavior_error_report(exc)
+    except (AggregatorConfigError, PolicyError):
+        sys.stderr.write("Could not validate the supplied operational configuration or server scope.\n")
+        return 2
+    assert report is not None
+    if args.output_json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Structural validity: {report['structurally_valid']}")
+        print(f"Review state: {report['state'] or 'unavailable'}")
+        print(f"Activation eligibility for supplied context: {report['activatable']}")
+        print(f"Policy digest: {report['policy_digest'] or 'unavailable'}")
+        print(f"Artifact digest: {report['artifact_digest'] or 'unavailable'}")
+        print(f"Pending checks: {', '.join(report['pending_checks']) or 'none'}")
+        for item in report["diagnostics"]:
+            print(f"{item['code']} {item['path']} {item['message']}")
+        if report["truncated"]:
+            print("Additional diagnostics were omitted.")
+    return 0 if report["valid"] else 2
 
 
 def _add_delegation_proxy_flags(parser: GatewayArgumentParser) -> None:
@@ -183,10 +305,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(list(argv) if argv is not None else None)
 
 
-def build_policy_from_cli(args: argparse.Namespace, *, default_policy: Policy | None = None) -> Policy:
+def build_policy_from_cli(
+    args: argparse.Namespace, *, default_policy: Policy | None = None, aggregate: bool = False,
+) -> Policy:
     """Load policy from file and apply CLI argument overrides."""
     if args.policy:
-        policy = load_policy(args.policy)
+        policy = load_policy(args.policy, aggregate=aggregate)
     elif default_policy is not None:
         policy = default_policy
     else:
@@ -741,6 +865,7 @@ def build_proxy_http_parser() -> GatewayArgumentParser:
         default=False,
         help="Enable debug mode with detailed diagnostics.",
     )
+    _add_behavior_policy_flags(parser)
     _add_delegation_proxy_flags(parser)
     return parser
 
@@ -918,12 +1043,17 @@ def _run_proxy_http(argv: list[str]) -> int:
         cfg, proxy_secrets = build_http_proxy_config_from_cli(args)
         secrets |= proxy_secrets
         policy = cfg.policy
+        cfg.behavior_activation, behavior_report = _resolve_behavior_policy(
+            args, policy, single_server_id=DEFAULT_SERVER_ID, lint=args.check,
+        )
         assert cfg.events_path is not None
         checkpoints = _validate_http_checkpoint_config(args, cfg.events_path)
         if not args.check:
             cfg.audit_writer = _resolve_http_audit_writer(
                 cfg.events_path, audit_chain=cfg.audit_chain, checkpoints=checkpoints
             )
+    except BehaviorPolicyError as exc:
+        return _report_behavior_startup_error(args, exc)
     except (PolicyError, ValueError) as exc:
         msg = redact_diagnostics(mask_secrets(f"Configuration error: {exc}\n", policy), secrets)
         sys.stderr.write(msg)
@@ -959,9 +1089,11 @@ def _run_proxy_http(argv: list[str]) -> int:
                 "max_depth": cfg.policy.delegation.max_depth,
             },
         }
+        if behavior_report is not None:
+            summary["behavior_policy"] = behavior_report
         sys.stdout.write(json.dumps(redact_credentials(summary, secrets), indent=2) + "\n")
         sys.stdout.flush()
-        return 0
+        return 0 if behavior_report is None or behavior_report["valid"] else 2
 
     from proxy import _redact_gateway_logs
     from tripwire.http_proxy import create_http_proxy_app
@@ -1066,6 +1198,13 @@ def _run_ui(argv: list[str]) -> int:
     return run_ui(open_app=bool(args.app))
 
 
+def _validate_aggregate_policy(policy: Policy) -> None:
+    if policy.downstream_env or policy.downstream_cwd is not None:
+        raise PolicyError("Aggregate mode does not accept single-server downstream env or cwd policy settings")
+    if policy.delegation.enabled or policy.delegation.required or policy.delegation.require_holder_proof:
+        raise PolicyError("Aggregate stdio has no trusted client delegation identity provider")
+
+
 def _run_aggregate_stdio(args: argparse.Namespace) -> int:
     from tripwire.aggregator_config import AggregatorConfigError, load_aggregator_config
 
@@ -1078,11 +1217,13 @@ def _run_aggregate_stdio(args: argparse.Namespace) -> int:
         default_policy = None if args.policy else policy_from_config()
         if default_policy is not None:
             default_policy.policy_dir = Path.cwd()
-        policy = build_policy_from_cli(args, default_policy=default_policy)
-        if policy.downstream_env or policy.downstream_cwd is not None:
-            raise PolicyError("Aggregate mode does not accept single-server downstream env or cwd policy settings")
-        if policy.delegation.enabled or policy.delegation.required or policy.delegation.require_holder_proof:
-            raise PolicyError("Aggregate stdio has no trusted client delegation identity provider")
+        policy = build_policy_from_cli(args, default_policy=default_policy, aggregate=True)
+        _validate_aggregate_policy(policy)
+        activation, behavior_report = _resolve_behavior_policy(
+            args, policy, server_ids=aggregate.server_ids, lint=args.check,
+        )
+    except BehaviorPolicyError as exc:
+        return _report_behavior_startup_error(args, exc)
     except (AggregatorConfigError, PolicyError) as exc:
         sys.stderr.write(mask_secrets(f"Aggregate configuration error: {exc}\n", None))
         return 2
@@ -1091,8 +1232,11 @@ def _run_aggregate_stdio(args: argparse.Namespace) -> int:
         return 2
 
     if args.check:
-        print(json.dumps({"transport": "stdio", "servers": aggregate.server_ids, "ownership": "dedicated-workflow"}))
-        return 0
+        summary = {"transport": "stdio", "servers": aggregate.server_ids, "ownership": "dedicated-workflow"}
+        if behavior_report is not None:
+            summary["behavior_policy"] = behavior_report
+        print(json.dumps(summary))
+        return 0 if behavior_report is None or behavior_report["valid"] else 2
 
     try:
         import anyio
@@ -1102,7 +1246,10 @@ def _run_aggregate_stdio(args: argparse.Namespace) -> int:
         events_path = Path(policy.events_path or config.EVENTS_LOG_PATH)
         writer = _gateway_audit_writer(events_path, audit_chain=_resolve_audit_chain_enabled(policy))
         try:
-            anyio.run(run_aggregate_client, aggregate, policy, writer)
+            if activation is None:
+                anyio.run(run_aggregate_client, aggregate, policy, writer)
+            else:
+                anyio.run(run_aggregate_client, aggregate, policy, writer, activation)
         finally:
             if writer is not None:
                 writer.close()
@@ -1129,6 +1276,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_ui(argv_items[1:])
     if argv_items and argv_items[0] == "proxy-http":
         return _run_proxy_http(argv_items[1:])
+    if argv_items and argv_items[0] == "validate-policy":
+        return _run_validate_policy(argv_items[1:])
     if argv_items and argv_items[0] == "audit-tools":
         from tripwire.trifecta_audit import build_audit_tools_parser, run_trifecta_audit_cli
 
@@ -1136,7 +1285,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             audit_args = build_audit_tools_parser().parse_args(argv_items[1:])
         except SystemExit as exc:
             return exc.code if isinstance(exc.code, int) else 2
-        return run_trifecta_audit_cli(audit_args.manifest, output_json=audit_args.output_json)
+        return run_trifecta_audit_cli(
+            audit_args.manifest, output_json=audit_args.output_json,
+            emit_candidate=audit_args.emit_candidate, server_id=audit_args.server_id,
+        )
 
     if argv_items and argv_items[0] == "audit-skills":
         return _run_audit_skills(argv_items[1:])
@@ -1170,7 +1322,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     debug_enabled = bool(args.debug or os.environ.get("TRIPWIRE_DEBUG") == "1")
 
     try:
-        policy = build_policy_from_cli(args)
+        default_policy = policy_from_config() if args.behavior_policy is not None and not args.policy else None
+        policy = build_policy_from_cli(args, default_policy=default_policy)
+        activation, behavior_report = _resolve_behavior_policy(
+            args, policy, single_server_id=DEFAULT_SERVER_ID, lint=args.check,
+        )
+    except BehaviorPolicyError as exc:
+        return _report_behavior_startup_error(args, exc)
     except PolicyError as exc:
         sys.stderr.write(mask_secrets(f"Policy error: {exc}\n", None))
         return 2
@@ -1184,9 +1342,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.check:
         summary = format_check_summary(policy)
+        if behavior_report is not None:
+            summary["behavior_policy"] = behavior_report
         sys.stdout.write(json.dumps(summary, indent=2) + "\n")
         sys.stdout.flush()
-        return 0
+        return 0 if behavior_report is None or behavior_report["valid"] else 2
 
     # Gateway server mode: resolve downstream command explicitly before launching
     try:
@@ -1205,10 +1365,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         import anyio
 
-        anyio.run(run_gateway, policy)
+        if activation is None:
+            anyio.run(run_gateway, policy)
+        else:
+            anyio.run(run_gateway, policy, activation)
         return 0
     except BaseException as exc:
         leafs = unwrap_exceptions(exc)
+        catalog_error = next((e for e in leafs if isinstance(e, BehaviorPolicyError)), None)
+        if catalog_error is not None:
+            _print_behavior_error(catalog_error)
+            return 2
         if debug_enabled:
             sys.stderr.write(format_masked_traceback(exc, policy))
             sys.stderr.flush()

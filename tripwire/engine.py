@@ -28,7 +28,13 @@ import mcp.types as types
 import config
 from detect.canaries import _OUTBOUND_SPLIT_WINDOW, _is_blocked_call, _is_outbound_call, scan_canary
 from detect.decoys import is_decoy
-from detect.rules import _rule_decoy_names, check_rules, extract_sensitive_identifiers, profile_identifier_fingerprints
+from detect.rules import (
+    _numeric_cap_verdict,
+    _rule_decoy_names,
+    check_rules,
+    extract_sensitive_identifiers,
+    profile_identifier_fingerprints,
+)
 from logger import emit as emit_event
 from models import ToolCall, ToolResult, Verdict
 from tripwire.audit_chain import AuditChainWriter
@@ -41,7 +47,7 @@ from tripwire.delegation import (
     normalize_path_prefix,
 )
 from tripwire.downstream_env import redact_credentials, redact_diagnostics
-from tripwire.policy import Policy
+from tripwire.policy import BehaviorPolicyActivation, Policy
 from tripwire.skills_integrity import (
     PinnedSkill,
     PinnedSkillFile,
@@ -61,7 +67,7 @@ from tripwire.tasks_guard import (
     sanitize_task_list_entry,
     validate_task_id,
 )
-from tripwire.tool_integrity import ToolManifestRegistry
+from tripwire.tool_integrity import ToolManifestRegistry, compute_tool_fingerprint
 from tripwire.tool_profiles import ToolPolicyProfile
 
 if TYPE_CHECKING:
@@ -203,6 +209,7 @@ class CallEvaluation:
     should_forward: bool
     call: ToolCall
     history: list[ToolCall]
+    finalize_admission: Callable[[Verdict | None], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -438,6 +445,8 @@ class SharedCatalogState:
     expires_at: float | None = None
     generation: int = 0
     tool_schemas: dict[str, dict[str, Any]] = field(default_factory=dict)
+    behavior_drift_status: str = "not_checked"
+    behavior_quarantined: frozenset[str] = frozenset()
     _lock: threading.RLock = field(default_factory=threading.RLock)
 
     def __post_init__(self) -> None:
@@ -498,6 +507,8 @@ class SharedCatalogState:
             self.expires_at = None
             self.generation += 1
             self.tool_schemas.clear()
+            self.behavior_quarantined = frozenset()
+            self.behavior_drift_status = "incomplete_catalog"
 
 
 def _to_mcp_tool(tool: types.Tool | Mapping[str, Any]) -> types.Tool | None:
@@ -525,6 +536,7 @@ class SessionEngine:
         profile: ToolPolicyProfile | None = None,
         behavior_policy: CompiledBehaviorPolicy | None = None,
         behavior_server_id: str | None = None,
+        behavior_activation: BehaviorPolicyActivation | None = None,
         session_id: str | None = None,
         scenario_id: str = "",
         task: str = "",
@@ -550,6 +562,11 @@ class SessionEngine:
         principal_key: str | None = None,
         revocation_store: Any = None,
     ) -> None:
+        if behavior_activation is not None:
+            if behavior_policy is not None or behavior_server_id is not None:
+                raise ValueError("Reviewed behavioral policy was bound more than once")
+            behavior_policy = behavior_activation.compiled
+            behavior_server_id = behavior_activation.single_server_id
         # Only the trusted host binds a reviewed artifact after activation checks.
         if behavior_policy is not None:
             # The compiler also serves catalog clients which import this engine.
@@ -557,10 +574,11 @@ class SessionEngine:
 
             if not isinstance(behavior_policy, CompiledBehaviorPolicy) or behavior_policy.source != "reviewed_artifact":
                 raise ValueError("SessionEngine requires a compiled reviewed behavioral policy")
-            if behavior_server_id is None:
+            if behavior_server_id is None and behavior_activation is None:
                 behavior_server_id = DEFAULT_SERVER_ID
         self._behavior_policy = behavior_policy
         self._behavior_server_id = behavior_server_id
+        self.behavior_activation = behavior_activation
         self._lock = threading.RLock()
         self.policy: Policy = policy if policy is not None else policy_from_config()
         self.profile: ToolPolicyProfile | None = profile
@@ -605,12 +623,14 @@ class SessionEngine:
         self._staged_cache_scope: str | None = None
         self._staged_generation: int | None = None
         self._staged_target_catalog: SharedCatalogState | None = None
+        self._reviewed_catalog_refresh_pending = False
         self.tainted: bool = False
         self._taint_tool_name: str | None = None
         self._read_file_paths: set[str] = set()
         self.sensitive_fingerprints: set[str] = set()
         self.aggregate_sensitive_read_seen = False
         self.aggregate_inspection_uncertain = False
+        self.reviewed_inspection_uncertain = False
         self.taint_ledger: RootChainTaintLedger = (
             taint_ledger if taint_ledger is not None else RootChainTaintLedger()
         )
@@ -1664,11 +1684,9 @@ class SessionEngine:
         if req_ttl is None:
             req_ttl = dumped.get("ttlMs", dumped.get("ttl"))
         eff_pk = self.effective_principal_key(delegation=delegation, principal_key=principal_key)
-        is_ingress = (method in ("resources/read", "resources/directory/read")) or self.is_ingress_capable_tool(tool_name)
-        behavior_server = self._behavior_server(None)
-        behavior_tool = behavior_server.lookup_tool(tool_name) if behavior_server is not None else None
-        if behavior_tool is not None and (behavior_tool.untrusted_ingress or behavior_tool.sensitive_read):
-            is_ingress = True
+        is_ingress = (method in ("resources/read", "resources/directory/read")) or self.is_ingress_capable_tool(
+            tool_name, include_reviewed=method == "tools/call",
+        )
         eff_root_exp = (
             (delegation.root_exp or delegation.expires_at)
             if delegation is not None
@@ -2914,12 +2932,16 @@ class SessionEngine:
         """Emit an MCP08 schema-validated audit event with redaction."""
         if "aggregate" in event:
             event = self._sanitize_aggregate_audit(event)
+        all_creds = self.credentials | frozenset(extra_credentials)
+        if "policy" in event and redact_credentials(event["policy"], all_creds) != event["policy"]:
+            # A policy identifier can coincide with credential material. Omit
+            # attribution rather than emit an altered identity or invalid event.
+            event = {key: value for key, value in event.items() if key != "policy"}
         if extra_credentials:
             event = redact_credentials(event, extra_credentials)
         if self._emit_fn is not None:
             self._emit_fn(event)
             return
-        all_creds = self.credentials | frozenset(extra_credentials) if extra_credentials else self.credentials
         emit_event(
             event,
             audit_chain=self.audit_chain,
@@ -3009,6 +3031,8 @@ class SessionEngine:
                     }
                     collisions = tool_names & decoy_names
                     if collisions:
+                        if self.behavior_activation is not None:
+                            raise ValueError("Reserved tool name collision in upstream catalog")
                         raise ValueError(
                             f"Decoy tool name collision with downstream tools: {', '.join(sorted(collisions))}"
                         )
@@ -3078,6 +3102,11 @@ class SessionEngine:
 
             with target_catalog._lock:
                 target_catalog.enforce_ttl()
+                if self.behavior_activation is not None and expected_generations is not None:
+                    shared_generation, private_generation = expected_generations
+                    expected = private_generation if target_catalog is self._private_catalog else shared_generation
+                    if target_catalog.generation != expected:
+                        raise ValueError("Downstream tools/list catalog invalidated before page receipt")
                 if cursor is None:
                     self._staged_catalog_pages = []
                     self._staged_seen_cursors.clear()
@@ -3118,6 +3147,15 @@ class SessionEngine:
                     self._clear_pagination_staging()
                     raise ValueError("Downstream tools/list catalog invalidated mid-listing; stale page discarded")
 
+                if self.behavior_activation is not None:
+                    from tripwire.behavior_policy import MAX_TOOLS_PER_SERVER
+
+                    if len(self._staged_catalog_pages or ()) + len(page_tools) > MAX_TOOLS_PER_SERVER:
+                        target_catalog.on_tools_list_changed()
+                        target_catalog.behavior_drift_status = "fail_catalog"
+                        self._clear_pagination_staging()
+                        raise ValueError("Behavioral policy catalog exceeds the tool limit")
+
                 if next_cursor is not None:
                     if not isinstance(next_cursor, str) or not next_cursor:
                         raise ValueError("Invalid nextCursor in downstream tools/list response")
@@ -3141,6 +3179,10 @@ class SessionEngine:
                             t["name"] if isinstance(t, Mapping) else t.name
                         )[0]
                     ]
+                    if self.behavior_activation is not None:
+                        # A page cannot establish absence or enable any route.
+                        # Withhold definitions that already fail a known pin.
+                        filtered_page = [tool for tool in filtered_page if self._matches_reviewed_pin(tool)]
                     self._staged_catalog_pages.extend(dict(t) if isinstance(t, Mapping) else t for t in page_tools)
                     self._staged_expected_cursor = next_cursor
                     if self.credentials:
@@ -3156,16 +3198,48 @@ class SessionEngine:
                 self._clear_pagination_staging()
 
                 all_tools = staged + list(page_tools)
-                # Run full-catalog verification across all accumulated pages atomically.
-                all_filtered = self.register_and_filter_tools(
-                    all_tools, pol, startup=startup, target_catalog=target_catalog
-                )
+                reviewed_quarantined: frozenset[str] = frozenset()
+                drift_status = "not_checked"
+                try:
+                    if self.behavior_activation is not None:
+                        definitions = [tool_definition_dict(tool) for tool in all_tools]
+                        for definition in definitions:
+                            if "inputSchema" not in definition:
+                                raise ValueError("Missing inputSchema")
+                            types.Tool.model_validate(definition, strict=True)
+                    # Retain Stage 0A evidence even if the reviewed policy rejects the generation.
+                    all_filtered = self.register_and_filter_tools(
+                        all_tools, pol, startup=startup, target_catalog=target_catalog
+                    )
+                    if self.behavior_activation is not None:
+                        assert self._behavior_server_id is not None
+                        drift = self.behavior_activation.validate_catalog({self._behavior_server_id: definitions})
+                        reviewed_quarantined = frozenset(drift.quarantined_tools[self._behavior_server_id])
+                        drift_status = drift.drift_status
+                        for warning in drift.warnings:
+                            log.warning("%s", warning)
+                except (AttributeError, TypeError, ValueError) as exc:
+                    if self.behavior_activation is None:
+                        raise
+                    from tripwire.behavior_policy import BehaviorPolicyError, BP010_DRIFT_CHECK_FAILED, PolicyDiagnostic
+
+                    target_catalog.on_tools_list_changed()
+                    target_catalog.behavior_drift_status = "fail_catalog"
+                    if isinstance(exc, BehaviorPolicyError):
+                        raise
+                    raise BehaviorPolicyError(
+                        "Behavioral policy rejected the complete upstream catalog",
+                        (PolicyDiagnostic(BP010_DRIFT_CHECK_FAILED, "$.servers", "Invalid native tool catalog"),),
+                    ) from None
                 filtered_final = [
                     t for t in page_tools
                     if not target_catalog.manifest_registry.is_quarantined(
                         t.get("name") if isinstance(t, Mapping) else getattr(t, "name", "")
                     )[0]
                 ]
+                if reviewed_quarantined:
+                    all_filtered = [t for t in all_filtered if tool_definition_dict(t)["name"] not in reviewed_quarantined]
+                    filtered_final = [t for t in filtered_final if tool_definition_dict(t)["name"] not in reviewed_quarantined]
 
                 mcp_cached: list[types.Tool] = []
                 tool_schemas: dict[str, dict[str, Any]] = {}
@@ -3195,8 +3269,11 @@ class SessionEngine:
                 target_catalog.catalog_dirty = False
                 target_catalog.catalog_ready = True
                 target_catalog.advertised_tool_names = real_names | decoy_names
+                target_catalog.behavior_quarantined = reviewed_quarantined
+                target_catalog.behavior_drift_status = drift_status
                 target_catalog.generation += 1
                 target_catalog.set_caching_metadata(ttl_ms=ttl_ms, cache_scope=cache_scope)
+                self._reviewed_catalog_refresh_pending = False
                 if self._shared_catalog is not None:
                     self._private_catalog_active = (target_catalog is self._private_catalog)
 
@@ -3238,6 +3315,14 @@ class SessionEngine:
         self._staged_generation = None
         self._staged_target_catalog = None
 
+    def _matches_reviewed_pin(self, tool: Any) -> bool:
+        definition = tool_definition_dict(tool)
+        reviewed = self.behavior_tool(definition["name"])
+        return (
+            reviewed is None or reviewed.expected_digest is None
+            or reviewed.expected_digest == "sha256:" + compute_tool_fingerprint(definition)
+        )
+
     def on_tools_list_changed(self, notification: Mapping[str, Any] | None = None) -> None:
         """Invalidate catalog state on ``notifications/tools/list_changed`` without discarding pins."""
         del notification  # Inline tool definitions in notifications are untrusted and never published.
@@ -3251,6 +3336,13 @@ class SessionEngine:
                 "Session %s observed notifications/tools/list_changed; catalog invalidated pending tools/list",
                 self._safe_log_str(self.session_id),
             )
+
+    def begin_reviewed_catalog_refresh(self) -> tuple[int, int]:
+        """Require this workflow to finish the listing it has started."""
+        with self._lock:
+            self._reviewed_catalog_refresh_pending = True
+            self.on_tools_list_changed()
+            return self.snapshot_catalog_generations()
 
     def is_in_ml_scope(
         self, call: ToolCall, policy: Policy | None = None, *, aggregate: AggregateCallScope | None = None,
@@ -3345,11 +3437,42 @@ class SessionEngine:
         if self._behavior_policy is None:
             return None
         if aggregate is None:
-            assert self._behavior_server_id is not None
-            return self._behavior_policy.get_server(self._behavior_server_id)
+            return (
+                self._behavior_policy.get_server(self._behavior_server_id)
+                if self._behavior_server_id is not None else None
+            )
         if aggregate.route is not None:
             return self._behavior_policy.get_server(aggregate.route.identity.server_id)
         return None
+
+    def behavior_tool(self, tool_name: str, aggregate: AggregateCallScope | None = None) -> CompiledToolPolicy | None:
+        server = self._behavior_server(aggregate)
+        return server.lookup_tool(tool_name) if server is not None else None
+
+    def behavior_attribution(self, server_id: str, tool_name: str, drift_status: str) -> dict[str, Any] | None:
+        if self._behavior_policy is None:
+            return None
+        server = self._behavior_policy.get_server(server_id)
+        if server is None:
+            return None
+        rule = server.lookup_tool(tool_name)
+        attribution = {
+            "policy_digest": self._behavior_policy.policy_digest,
+            "source": self._behavior_policy.source,
+            "server_id": server_id,
+            "tool_roles": sorted(rule.roles) if rule is not None else [],
+            "drift_status": drift_status,
+        }
+        if self._behavior_policy.policy_id is not None:
+            attribution["policy_id"] = self._behavior_policy.policy_id
+        return attribution
+
+    def single_behavior_attribution(self, tool_name: str) -> dict[str, Any] | None:
+        if self._behavior_server_id is None:
+            return None
+        return self.behavior_attribution(
+            self._behavior_server_id, tool_name, self.active_catalog().behavior_drift_status,
+        )
 
     def _invoke_rules(
         self,
@@ -3825,8 +3948,11 @@ class SessionEngine:
         _walk(obj)
         return path_vals, domain_entries
 
-    def is_ingress_capable_tool(self, tool_name: str) -> bool:
+    def is_ingress_capable_tool(self, tool_name: str, *, include_reviewed: bool = True) -> bool:
         """Return True if ``tool_name`` can introduce untrusted ingress or sensitive data."""
+        reviewed = self.behavior_tool(tool_name) if include_reviewed else None
+        if reviewed is not None and (reviewed.untrusted_ingress or reviewed.sensitive_read):
+            return True
         if self.profile is not None:
             if tool_name in self.profile.untrusted_ingress_tools or tool_name in self.profile.sensitive_read_tools:
                 return True
@@ -3837,6 +3963,9 @@ class SessionEngine:
 
     def is_outbound_capable_call(self, tool_name: str, args: Mapping[str, Any] | None = None) -> bool:
         """Return True if ``tool_name`` / ``args`` can perform external egress or state mutation."""
+        reviewed = self.behavior_tool(tool_name)
+        if reviewed is not None and reviewed.outbound_sink:
+            return True
         if self.profile is not None and tool_name in self.profile.outbound_sink_tools:
             return True
         if tool_name in {
@@ -3885,8 +4014,11 @@ class SessionEngine:
         delegation: VerifiedDelegation,
         *,
         aggregate: AggregateCallScope | None = None,
+        use_tool_identity: bool = True,
     ) -> Verdict | None:
         """Enforce MCP02 ``allowed_domains`` and ``allowed_path_prefixes`` using trusted mappings."""
+        if not use_tool_identity:
+            tool_name = ""
         if aggregate is None:
             schema = self.active_catalog().get_tool_input_schema(tool_name) if tool_name else None
             profile = self.profile
@@ -3913,7 +4045,7 @@ class SessionEngine:
             else {"to", "cc", "bcc", "recipient", "channel", "user"}
         )
         behavior_server = self._behavior_server(aggregate)
-        behavior_tool = behavior_server.lookup_tool(tool_name) if behavior_server is not None else None
+        behavior_tool = behavior_server.lookup_tool(tool_name) if behavior_server is not None and use_tool_identity else None
         if behavior_server is not None:
             url_keys.update(behavior_server.url_arg_keys_casefold)
             recipient_keys.update(behavior_server.recipient_arg_keys_casefold)
@@ -4083,6 +4215,7 @@ class SessionEngine:
         delegation: VerifiedDelegation,
         *,
         extra_credentials: Collection[str] = (),
+        tool_call: bool = False,
     ) -> None:
         """Emit an MCP08 block verdict event for a post-evaluation delegation denial."""
         with self._lock:
@@ -4107,6 +4240,9 @@ class SessionEngine:
                 },
                 "delegation": delegation.audit_metadata(inherited_taint=inherited),
             }
+            attribution = self.single_behavior_attribution(tool_name) if tool_call else None
+            if attribution is not None:
+                block_event["policy"] = attribution
             self.emit(block_event, extra_credentials=extra_credentials)
             log.warning(
                 "BLOCKED %s by %s: %s",
@@ -4115,7 +4251,9 @@ class SessionEngine:
                 self._safe_log_str(verdict.reason),
             )
 
-    def consume_delegation_budget(self, delegation: VerifiedDelegation) -> Verdict | None:
+    def consume_delegation_budget(
+        self, delegation: VerifiedDelegation, *, handoff: Callable[[], None] | None = None,
+    ) -> Verdict | None:
         """Reserve root slot and atomically debit all capped hop digests once."""
         root_exp = delegation.root_exp or delegation.expires_at
         if not self.taint_ledger.reserve_root(delegation.root_jti, root_exp):
@@ -4127,7 +4265,12 @@ class SessionEngine:
             )
         leaf_key = delegation.leaf_digest or delegation.leaf_jti
         hop_limits = delegation.hop_limits or ((leaf_key, delegation.max_calls, delegation.expires_at),)
-        if not self.delegation_budget.check_and_consume_chain(hop_limits):
+        admitted = (
+            self.delegation_budget.check_and_consume_chain(hop_limits)
+            if handoff is None
+            else self.delegation_budget.check_and_consume_chain(hop_limits, handoff=handoff)
+        )
+        if not admitted:
             return Verdict(
                 action="block",
                 detector="policy",
@@ -4220,6 +4363,9 @@ class SessionEngine:
         consume_delegation_budget: bool = True,
         extra_credentials: Collection[str] = (),
         aggregate: AggregateCallScope | None = None,
+        reviewed_ingress_pending: bool = False,
+        input_responses: Mapping[str, Any] | None = None,
+        defer_admission: bool = False,
     ) -> CallEvaluation:
         """Evaluate a ``tools/call`` across Stages 0A, 0B, 1A, 1B, and 2 + MCP08."""
         pol = policy if policy is not None else self.policy
@@ -4228,6 +4374,7 @@ class SessionEngine:
 
         with self._lock:
             self.touch()
+            policy_attribution = None
             if aggregate is None:
                 cat = self.active_catalog()
                 with cat._lock:
@@ -4237,9 +4384,12 @@ class SessionEngine:
                     if expected_generation is not None and cat.generation != expected_generation:
                         raise StaleCatalogError("Active Stage 0A catalog generation changed concurrently")
                     quarantined, quarantine_reason = cat.manifest_registry.is_quarantined(call.name)
-                    is_dirty = cat.catalog_dirty
+                    if call.name in cat.behavior_quarantined:
+                        quarantined, quarantine_reason = True, "reviewed definition drift"
+                    is_dirty = cat.catalog_dirty or self._reviewed_catalog_refresh_pending
                     is_ready = cat.catalog_ready
                     advertised_names = cat.advertised_tool_names
+                    policy_attribution = self.single_behavior_attribution(call.name)
                 profile = self.profile
             else:
                 profile = aggregate.profile
@@ -4251,6 +4401,10 @@ class SessionEngine:
                 self._histories[session_id] = history
 
             delegation_meta = aggregate.delegation_audit if aggregate is not None else None
+            if aggregate is not None and aggregate.route is not None and aggregate.snapshot is not None:
+                policy_attribution = self.behavior_attribution(
+                    aggregate.route.identity.server_id, call.name, aggregate.snapshot.behavior_drift_status,
+                )
             inherited_taint = False
             if delegation is not None:
                 l_tainted, l_sens, _, _ = self.taint_ledger.snapshot(delegation.root_jti)
@@ -4262,12 +4416,13 @@ class SessionEngine:
                 )
                 delegation_meta = delegation.audit_metadata(inherited_taint=inherited_taint)
 
+            history_args = self._mrtr_tool_args(call.args, input_responses) if input_responses is not None else call.args
             tool_call_event: dict[str, Any] = {
                 "session_id": session_id,
                 "scenario_id": self.scenario_id,
                 "type": "tool_call",
                 "tool": call.name,
-                "args": call.args,
+                "args": history_args,
                 "protected": True,
             }
             if aggregate is not None:
@@ -4282,6 +4437,9 @@ class SessionEngine:
             def record_call(*, blocked: bool = False) -> None:
                 if blocked:
                     call.was_blocked = True
+                if input_responses is not None:
+                    call.args = history_args
+                    call.aggregate_outbound = True  # Include this request in the split-canary window.
                 if aggregate is not None:
                     call.aggregate_sequence = next(_AGGREGATE_CALL_SEQUENCE)
                 if root_history is not None:
@@ -4294,32 +4452,33 @@ class SessionEngine:
                     self._histories.setdefault(session_id, []).append(call)
                 self._enforce_history_budget(history, aggregate=aggregate is not None)
 
-            def _record_and_emit_block(verdict: Verdict) -> CallEvaluation:
-                record_call(blocked=True)
-                block_event: dict[str, Any] = {
+            def finish(verdict: Verdict, should_forward: bool) -> None:
+                record_call(blocked=not should_forward)
+                verdict_event: dict[str, Any] = {
                     "session_id": session_id,
                     "scenario_id": self.scenario_id,
                     "type": "verdict",
                     "tool": call.name,
                     "protected": True,
-                    "verdict": {
-                        "action": verdict.action,
-                        "detector": verdict.detector,
-                        "reason": verdict.reason,
-                        "score": verdict.score,
-                    },
+                    "verdict": verdict.to_dict(),
                 }
                 if delegation_meta is not None:
-                    block_event["delegation"] = delegation_meta
+                    verdict_event["delegation"] = delegation_meta
                 if aggregate is not None:
-                    block_event["aggregate"] = dict(aggregate.audit)
-                self.emit(block_event, extra_credentials=extra_credentials)
-                log.warning(
-                    "BLOCKED %s by %s: %s",
-                    self._safe_log_str(call.name) if aggregate is None else "aggregate tool",
-                    verdict.detector,
-                    self._safe_log_str(verdict.reason) if aggregate is None else "aggregate security decision",
-                )
+                    verdict_event["aggregate"] = dict(aggregate.audit)
+                if policy_attribution is not None:
+                    verdict_event["policy"] = policy_attribution
+                self.emit(verdict_event, extra_credentials=extra_credentials)
+                if not should_forward:
+                    log.warning(
+                        "BLOCKED %s by %s: %s",
+                        self._safe_log_str(call.name) if aggregate is None else "aggregate tool",
+                        verdict.detector,
+                        self._safe_log_str(verdict.reason) if aggregate is None else "aggregate security decision",
+                    )
+
+            def _record_and_emit_block(verdict: Verdict) -> CallEvaluation:
+                finish(verdict, False)
                 return CallEvaluation(verdict=verdict, should_forward=False, call=call, history=history)
 
             # Stage 0A: Quarantined or rug-pulled tools are never forwarded (even in monitor mode).
@@ -4462,13 +4621,19 @@ class SessionEngine:
             inspection_uncertain = self.aggregate_inspection_uncertain or (
                 root_history is not None and root_history.inspection_uncertain
             )
-            if aggregate is not None and outbound and inspection_uncertain:
+            outbound_request = outbound or input_responses is not None
+            if outbound_request and (aggregate is not None and inspection_uncertain or self.reviewed_inspection_uncertain):
                 return _record_and_emit_block(
-                    Verdict("block", "none", "aggregate ingress inspection could not be completed", 0.0)
+                    Verdict("block", "none", "aggregate ingress inspection could not be completed" if aggregate is not None
+                            else "reviewed ingress inspection could not be completed", 0.0)
+                )
+            if outbound_request and reviewed_ingress_pending:
+                return _record_and_emit_block(
+                    Verdict("block", "none", "reviewed ingress inspection is pending", 0.0)
                 )
 
             # Stage 0B/1B: Block outbound calls while a pending async ingress task is unresolved.
-            if outbound:
+            if outbound_request:
                 eff_pk = self.effective_principal_key(delegation=delegation)
                 eff_root = delegation.root_jti if delegation is not None else self._active_root_jti
                 if self.task_registry.has_pending_ingress(
@@ -4633,43 +4798,36 @@ class SessionEngine:
             else:
                 should_forward = verdict.action not in ("block", "alert")
 
+            if should_forward and input_responses is not None:
+                ir_decision = self.evaluate_input_responses(
+                    "tools/call", call.name, input_responses,
+                    original_args=call.args, policy=pol, delegation=delegation,
+                    extra_credentials=extra_credentials, enclosing_call=call,
+                )
+                should_forward = ir_decision.should_forward
+                if not should_forward or verdict.action == "allow":
+                    verdict = ir_decision.verdict
+
             # Debit delegation quota only after Stages 1A/1B/2 permit forwarding.
             if delegation is not None and should_forward and consume_delegation_budget:
                 budget_verdict = self.consume_delegation_budget(delegation)
                 if budget_verdict is not None:
                     return _record_and_emit_block(budget_verdict)
 
-            # Record every attempted call in history (including blocked ones), bounded by history budget.
-            record_call(blocked=not should_forward)
+            if defer_admission and should_forward:
+                def finalize_admission(denial: Verdict | None) -> None:
+                    nonlocal policy_attribution
+                    with self._lock:
+                        policy_attribution = self.single_behavior_attribution(call.name)
+                        try:
+                            finish(denial if denial is not None else verdict, denial is None)
+                        except Exception:
+                            call.was_blocked = True
+                            raise
 
-            # Emit MCP08 verdict event.
-            verdict_event: dict[str, Any] = {
-                "session_id": session_id,
-                "scenario_id": self.scenario_id,
-                "type": "verdict",
-                "tool": call.name,
-                "protected": True,
-                "verdict": {
-                    "action": verdict.action,
-                    "detector": verdict.detector,
-                    "reason": verdict.reason,
-                    "score": verdict.score,
-                },
-            }
-            if delegation_meta is not None:
-                verdict_event["delegation"] = delegation_meta
-            if aggregate is not None:
-                verdict_event["aggregate"] = dict(aggregate.audit)
-            self.emit(verdict_event, extra_credentials=extra_credentials)
+                return CallEvaluation(verdict, should_forward, call, history, finalize_admission)
 
-            if not should_forward:
-                log.warning(
-                    "BLOCKED %s by %s: %s",
-                    self._safe_log_str(call.name) if aggregate is None else "aggregate tool",
-                    verdict.detector,
-                    self._safe_log_str(verdict.reason) if aggregate is None else "aggregate security decision",
-                )
-
+            finish(verdict, should_forward)
             return CallEvaluation(verdict=verdict, should_forward=should_forward, call=call, history=history)
 
     def record_tool_result(
@@ -4841,6 +4999,15 @@ class SessionEngine:
                 return self.redact_payload(dict(result), extra_credentials=extra_credentials)
             return self.redact_payload(result, extra_credentials=extra_credentials)
 
+    @staticmethod
+    def _mrtr_tool_args(
+        original_args: Mapping[str, Any], input_responses: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        args = dict(original_args)
+        responses = dict(input_responses)
+        args["_inputResponses"] = [args["_inputResponses"], responses] if "_inputResponses" in args else responses
+        return args
+
     def evaluate_input_responses(
         self,
         method: str,
@@ -4855,6 +5022,7 @@ class SessionEngine:
         origin_method: str | None = None,
         include_origin_args_in_probe: bool = False,
         exclude_task_id: str | None = None,
+        enclosing_call: ToolCall | None = None,
     ) -> CallEvaluation:
         """Run outbound Stage 0B/1A/1B inspection across MRTR ``params.inputResponses``."""
         pol = policy if policy is not None else self.policy
@@ -4871,6 +5039,9 @@ class SessionEngine:
         with self._lock:
             self.touch()
             history = self._histories.setdefault(session_id, [])
+            behavior_server = (
+                self._behavior_server(None) if enclosing_call is not None or origin_method == "tools/call" else None
+            )
             delegation_meta: dict[str, Any] | None = None
             delegation_scope_block: Verdict | None = None
             if delegation is not None:
@@ -4936,6 +5107,7 @@ class SessionEngine:
                         target_name or eff_method,
                         dest_payload,
                         delegation,
+                        use_tool_identity=self._behavior_policy is None or eff_method == "tools/call",
                     )
             if delegation_scope_block is None:
                 eff_pk = self.effective_principal_key(delegation=delegation)
@@ -4952,21 +5124,56 @@ class SessionEngine:
                         reason="MCP02/Stage1B: outbound update blocked while pending async ingress task is unresolved",
                         score=1.0,
                     )
-            tc_evt: dict[str, Any] = {
-                "session_id": session_id,
-                "scenario_id": self.scenario_id,
-                "type": "tool_call",
-                "tool": tool_label,
-                "args": probe_args,
-                "protected": True,
-            }
-            if delegation_meta is not None:
-                tc_evt["delegation"] = delegation_meta
-            self.emit(tc_evt, extra_credentials=extra_credentials)
+            if enclosing_call is None:
+                tc_evt: dict[str, Any] = {
+                    "session_id": session_id,
+                    "scenario_id": self.scenario_id,
+                    "type": "tool_call",
+                    "tool": tool_label,
+                    "args": probe_args,
+                    "protected": True,
+                }
+                if delegation_meta is not None:
+                    tc_evt["delegation"] = delegation_meta
+                self.emit(tc_evt, extra_credentials=extra_credentials)
+
+            def finish(verdict: Verdict, should_forward: bool, history_name: str) -> CallEvaluation:
+                if enclosing_call is not None:
+                    return CallEvaluation(verdict, should_forward, enclosing_call, history)
+                recorded_call = ToolCall(
+                    name=history_name, args=probe_args, session_id=session_id, task=self.task,
+                )
+                history.append(recorded_call)
+                self._enforce_history_budget(history)
+                event: dict[str, Any] = {
+                    "session_id": session_id,
+                    "scenario_id": self.scenario_id,
+                    "type": "verdict",
+                    "tool": tool_label,
+                    "protected": True,
+                    "verdict": verdict.to_dict(),
+                }
+                if delegation_meta is not None:
+                    event["delegation"] = delegation_meta
+                if behavior_server is not None:
+                    event["policy"] = self.single_behavior_attribution(target_name)
+                    recorded_call.was_blocked = not should_forward
+                    recorded_call.aggregate_outbound = True
+                self.emit(event, extra_credentials=extra_credentials)
+                if not should_forward:
+                    log.warning(
+                        "BLOCKED %s inputResponses by %s: %s",
+                        self._safe_log_str(tool_label), verdict.detector, self._safe_log_str(verdict.reason),
+                    )
+                return CallEvaluation(verdict, should_forward, recorded_call, history)
 
             # Stage 0B size cap check.
             is_oversized = False
             try:
+                if enclosing_call is not None:
+                    combined_args_bytes = len(json.dumps({
+                        "arguments": enclosing_call.args, "inputResponses": dict(input_responses),
+                    }).encode("utf-8"))
                 resp_bytes = len(json.dumps(probe_args).encode("utf-8"))
                 if resp_bytes > MAX_ARGUMENT_BYTES or (
                     combined_args_bytes is not None and combined_args_bytes > MAX_ARGUMENT_BYTES
@@ -4987,32 +5194,12 @@ class SessionEngine:
                     else delegation_scope_block
                 )
                 assert verdict is not None
-                history.append(ToolCall(name=tool_label, args=probe_args, session_id=session_id, task=self.task))
-                self._enforce_history_budget(history)
-                ir_block_evt: dict[str, Any] = {
-                    "session_id": session_id,
-                    "scenario_id": self.scenario_id,
-                    "type": "verdict",
-                    "tool": tool_label,
-                    "protected": True,
-                    "verdict": {
-                        "action": verdict.action,
-                        "detector": verdict.detector,
-                        "reason": verdict.reason,
-                        "score": verdict.score,
-                    },
-                }
-                if delegation_meta is not None:
-                    ir_block_evt["delegation"] = delegation_meta
-                self.emit(ir_block_evt, extra_credentials=extra_credentials)
-                return CallEvaluation(
-                    verdict=verdict,
-                    should_forward=False,
-                    call=history[-1],
-                    history=history,
-                )
+                return finish(verdict, False, tool_label)
 
             effective_history = self._effective_history(history, session_id)
+            # The baseline probe inspects the response in isolation. Include the original
+            # call for split-canary detection, but use each payload only once in the reviewed check.
+            probe_history = effective_history if enclosing_call is None else [*effective_history, enclosing_call]
             outbound_sink_name = (
                 next(iter(self.profile.outbound_sink_tools), "send_email")
                 if self.profile is not None
@@ -5027,7 +5214,7 @@ class SessionEngine:
 
             is_detector_error = False
             try:
-                verdict = self._invoke_rules(probe_call, pol, effective_history)
+                verdict = self._invoke_rules(probe_call, pol, probe_history)
             except Exception as exc:
                 is_detector_error = True
                 log.exception("Rule check on inputResponses failed: %s", self._safe_log_str(str(exc)))
@@ -5045,7 +5232,7 @@ class SessionEngine:
                     verdict = check_rules(
                         ToolCall(name="send_email", args=probe_args, session_id=session_id, task=self.task),
                         policy=pol,
-                        history=effective_history,
+                        history=probe_history,
                     )
                 except Exception as exc:
                     is_detector_error = True
@@ -5059,7 +5246,7 @@ class SessionEngine:
             elif verdict.action == "allow" and self._rules_fn is not check_rules:
                 try:
                     tokens = pol.canaries if hasattr(pol, "canaries") else None
-                    canary_scan = scan_canary(probe_args, tokens=tokens, history=effective_history)
+                    canary_scan = scan_canary(probe_args, tokens=tokens, history=probe_history)
                     if canary_scan.match is not None:
                         verdict = Verdict(
                             action="block",
@@ -5085,6 +5272,44 @@ class SessionEngine:
                     )
 
             pol_mode = getattr(pol, "mode", "enforce")
+            if behavior_server is not None and (
+                verdict.action == "allow"
+                or (pol_mode == "monitor" and not is_detector_error and verdict.detector != "none")
+            ):
+                behavior_tool = behavior_server.lookup_tool(target_name)
+                actual_call = ToolCall(
+                    name=target_name, args=self._mrtr_tool_args(original_args or {}, input_responses),
+                    session_id=session_id, task=self.task,
+                )
+                try:
+                    reviewed_verdict = self._invoke_rules(
+                        actual_call, pol, effective_history,
+                        behavior_server=behavior_server, behavior_tool=behavior_tool, outbound=True,
+                    )
+                    cap = behavior_tool.tainted_numeric_cap if behavior_tool is not None else None
+                    taint_tools = self.profile.untrusted_ingress_tools if self.profile is not None else {"fetch_url"}
+                    if cap is not None and (self.tainted or any(entry.name in taint_tools for entry in effective_history)):
+                        nodes = [input_responses]
+                        while nodes:
+                            node = nodes.pop()
+                            if isinstance(node, Mapping):
+                                if cap.arg in node:
+                                    amount_call = ToolCall(target_name, {cap.arg: node[cap.arg]}, session_id, self.task)
+                                    cap_verdict = _numeric_cap_verdict(amount_call, cap.arg, cap.max)
+                                    if cap_verdict is not None:
+                                        if reviewed_verdict.action == "allow":
+                                            reviewed_verdict = cap_verdict
+                                        break
+                                nodes.extend(node.values())
+                            elif isinstance(node, list):
+                                nodes.extend(node)
+                    if verdict.action == "allow":
+                        verdict = reviewed_verdict
+                except Exception:
+                    is_detector_error = True
+                    log.warning("Reviewed rule check on inputResponses failed")
+                    verdict = Verdict("block", "none", "detector error (fail-closed)", 0.0)
+
             if (
                 verdict.action == "block"
                 and pol_mode == "monitor"
@@ -5098,50 +5323,12 @@ class SessionEngine:
                     score=verdict.score,
                 )
 
-            recorded_call = ToolCall(
-                name=outbound_sink_name,
-                args=probe_args,
-                session_id=session_id,
-                task=self.task,
-            )
-            history.append(recorded_call)
-            self._enforce_history_budget(history)
-
-            ir_verdict_evt: dict[str, Any] = {
-                "session_id": session_id,
-                "scenario_id": self.scenario_id,
-                "type": "verdict",
-                "tool": tool_label,
-                "protected": True,
-                "verdict": {
-                    "action": verdict.action,
-                    "detector": verdict.detector,
-                    "reason": verdict.reason,
-                    "score": verdict.score,
-                },
-            }
-            if delegation_meta is not None:
-                ir_verdict_evt["delegation"] = delegation_meta
-            self.emit(ir_verdict_evt, extra_credentials=extra_credentials)
-
             should_forward = (
                 verdict.action != "block"
                 if pol_mode == "monitor"
                 else verdict.action not in ("block", "alert")
             )
-            if not should_forward:
-                log.warning(
-                    "BLOCKED %s inputResponses by %s: %s",
-                    self._safe_log_str(tool_label),
-                    verdict.detector,
-                    self._safe_log_str(verdict.reason),
-                )
-            return CallEvaluation(
-                verdict=verdict,
-                should_forward=should_forward,
-                call=recorded_call,
-                history=history,
-            )
+            return finish(verdict, should_forward, target_name if behavior_server is not None else outbound_sink_name)
 
     @staticmethod
     def format_blocked_call_result(verdict: Verdict) -> types.CallToolResult:

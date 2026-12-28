@@ -22,6 +22,23 @@
         "score": {"type": "number"}
       }
     },
-    "protected": {"type": "boolean"}
+    "protected": {"type": "boolean"},
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["policy_digest", "source", "server_id", "tool_roles", "drift_status"],
+      "properties": {
+        "policy_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+        "policy_digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+        "source": {"enum": ["reviewed_artifact"]},
+        "server_id": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+        "tool_roles": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"enum": ["untrusted_ingress", "sensitive_read", "outbound_sink"]}
+        },
+        "drift_status": {"enum": ["not_checked", "incomplete_catalog", "clean", "warn", "quarantine", "fail_catalog"]}
+      }
+    }
   }
 }

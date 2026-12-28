@@ -22,6 +22,7 @@ from tripwire.aggregator_stdio import (
     StdioUpstreamManager,
     UpstreamRuntimeStatus,
 )
+from tripwire.policy import BehaviorPolicyActivation
 
 
 class AggregateTransportError(RuntimeError):
@@ -51,6 +52,7 @@ class AggregatorTransport:
         clock_ns: Callable[[], int] = monotonic_ns,
         http_transport_factory: Callable[[HttpUpstreamConfig], httpx2.AsyncBaseTransport] | None = None,
         check_credentials: Callable[[UpstreamServerConfig, frozenset[str]], None] | None = None,
+        behavior_activation: BehaviorPolicyActivation | None = None,
     ) -> None:
         if type(config) is not AggregatorConfig:
             raise ValueError("expected a validated aggregate configuration")
@@ -62,6 +64,7 @@ class AggregatorTransport:
         self._catalog = AggregatedCatalog(
             config, self._auth, bindings, reserved_names=reserved_names,
             allow_public_cache=allow_public_cache, clock_ns=clock_ns,
+            behavior_activation=behavior_activation,
         )
         http_configs = tuple(cfg for cfg in config.servers if isinstance(cfg, HttpUpstreamConfig))
         self._http = HttpUpstreamManager(
