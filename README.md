@@ -1,17 +1,17 @@
-# Mora v1.6.0 — Behavior-Based Security Gateway for MCP Agents
+# Mora v1.7.0 — Behavior-Based Security Gateway for MCP Agents
 
-Mora is an [Apache-2.0 licensed](LICENSE) security gateway between an MCP agent and its tool servers. It inspects calls before they reach downstream tools. Decoy tools and canary values expose suspicious behavior. Rules, session taint tracking and a behavioral model help Mora decide when to allow, flag or block a call.
+Mora is an [Apache-2.0 licensed](https://github.com/mithilpillai10/mora/blob/v1.7.0/LICENSE) security gateway between an MCP agent and its tool servers. It inspects calls before they reach downstream tools. Decoy tools and canary values expose suspicious behavior. Rules, session taint tracking and a behavioral model help Mora decide when to allow, flag or block a call.
 
-[Mora v1.6.0](https://github.com/mithilpillai10/mora/releases/tag/v1.6.0) connects one MCP 2026-07-28 stdio client to multiple stdio and Streamable HTTP servers. It adds cross-server behavioral checks and Trifecta analysis, server-aware Workbench monitoring, offline manifest auditing, and the `mora ui --app` launcher. Single-server stdio (`--policy`) and `mora proxy-http` remain available.
+[Mora v1.7.0](https://github.com/mithilpillai10/mora/releases/tag/v1.7.0) lets you turn a Manifest Audit into a policy the gateway enforces. Review the proposed rules in the Workbench, export the reviewed file and load it at startup. The same policy format supports single-server stdio, Streamable HTTP and mixed-transport aggregation.
 
 ## Quick Start
 
 ### Install from PyPI
 
-With Python 3.12 or later, install [`tripwire-mcp` 1.6.0](https://pypi.org/project/tripwire-mcp/1.6.0/) in a writable virtual environment. The package includes the built Workbench.
+With Python 3.12 or later, install [`tripwire-mcp` 1.7.0](https://pypi.org/project/tripwire-mcp/1.7.0/) in a writable virtual environment. The package includes the built Workbench.
 
 ```sh
-python -m pip install tripwire-mcp==1.6.0
+python -m pip install tripwire-mcp==1.7.0
 mora ui --app
 ```
 
@@ -20,11 +20,11 @@ Open [the Workbench](http://127.0.0.1:8000/) if the browser does not open automa
 Alternatively, use `uvx` for a one-off run or `pipx` for a persistent isolated installation.
 
 ```sh
-uvx --from tripwire-mcp==1.6.0 mora ui --app
+uvx --from tripwire-mcp==1.7.0 mora ui --app
 ```
 
 ```sh
-pipx install tripwire-mcp==1.6.0
+pipx install tripwire-mcp==1.7.0
 mora ui --app
 ```
 
@@ -33,14 +33,14 @@ mora ui --app
 The [public GHCR image](https://github.com/mithilpillai10/mora/pkgs/container/mora) serves the Workbench at [http://127.0.0.1:8000/](http://127.0.0.1:8000/). Run it with the host port bound to loopback.
 
 ```sh
-docker run --rm -p 127.0.0.1:8000:8000 ghcr.io/mithilpillai10/mora:1.6.0
+docker run --rm -p 127.0.0.1:8000:8000 ghcr.io/mithilpillai10/mora:1.7.0
 ```
 
-See the [Docker guide](https://github.com/mithilpillai10/mora/blob/main/docs/DOCKER.md) for the image digest, health check and local Compose setup.
+See the [Docker guide](https://github.com/mithilpillai10/mora/blob/v1.7.0/docs/DOCKER.md) for digest verification, health check and local Compose setup.
 
 ### Runtime files
 
-When relocating runtime data files, set `EVENTS_LOG_PATH`, `API_EVENTS_PATH`, `OUTBOX_PATH`, `SANDBOX_FILES_DIR`, or `SANDBOX_HTML_DIR`. Note that `config.ensure_directories()` still unconditionally creates `BASE_DIR/logs` (and `BASE_DIR/sandbox`, `files`, `web`, and `OUTBOX_PATH.parent`), so write-heavy operations (gateway/proxy runs, `logger.emit()`, Attack Lab, scenario runs, and `tools_server.py`) require a writable package installation directory such as a user virtual environment, `pipx`/`uvx` environment, or the container image where `/app/logs` and `/app/sandbox` are writable. Workbench locks are stored outside `site-packages`: under `%LOCALAPPDATA%\mora\locks` on Windows, and under the account's `pwd.getpwuid(os.getuid()).pw_dir/.mora/locks` on POSIX (independent of `HOME`). See the [release guide](docs/RELEASING.md) for maintainer setup and publication gates.
+When relocating runtime data files, set `EVENTS_LOG_PATH`, `API_EVENTS_PATH`, `OUTBOX_PATH`, `SANDBOX_FILES_DIR`, or `SANDBOX_HTML_DIR`. Note that `config.ensure_directories()` still unconditionally creates `BASE_DIR/logs` (and `BASE_DIR/sandbox`, `files`, `web`, and `OUTBOX_PATH.parent`), so write-heavy operations (gateway/proxy runs, `logger.emit()`, Attack Lab, scenario runs, and `tools_server.py`) require a writable package installation directory such as a user virtual environment, `pipx`/`uvx` environment, or the container image where `/app/logs` and `/app/sandbox` are writable. Workbench locks are stored outside `site-packages`: under `%LOCALAPPDATA%\mora\locks` on Windows, and under the account's `pwd.getpwuid(os.getuid()).pw_dir/.mora/locks` on POSIX (independent of `HOME`). See the [release guide](https://github.com/mithilpillai10/mora/blob/v1.7.0/docs/RELEASING.md) for maintainer setup and publication gates.
 
 ### Local setup
 
@@ -125,7 +125,7 @@ Run the scripted benchmark in a second terminal. It needs no Ollama.
 docker compose run --rm bench
 ```
 
-**The benchmark writes into the checkout.** It overwrites `eval/results.json` and `eval/results.md` and writes to `logs/events.jsonl` and `logs/outbox.jsonl` through host bind mounts. LLM mode writes `eval/results_llm.json` and `eval/results_llm.md`. Use a disposable checkout to preserve existing reports and logs. Stop the services with `docker compose down --remove-orphans`. [Docker guide](docs/DOCKER.md)
+**The benchmark writes into the checkout.** It overwrites `eval/results.json` and `eval/results.md` and writes to `logs/events.jsonl` and `logs/outbox.jsonl` through host bind mounts. LLM mode writes `eval/results_llm.json` and `eval/results_llm.md`. Use a disposable checkout to preserve existing reports and logs. Stop the services with `docker compose down --remove-orphans`. [Docker guide](https://github.com/mithilpillai10/mora/blob/v1.7.0/docs/DOCKER.md)
 
 ## Gateway Mode (stdio)
 
@@ -147,7 +147,7 @@ Configure the MCP client to launch the long-running stdio gateway from the check
 python -m tripwire --policy docs/examples/policy.toml
 ```
 
-The policy supports `[gateway]`, `[downstream]`, `[canaries]`, `[egress]`, `[[decoys]]`, `[tools]`, `[logging]`, `[limits]`, `[delegation]`, `[skills]`, and `[tasks]`. The gateway resolves the downstream executable explicitly and inherits only a minimal environment. Its deterministic outbound tool schema classifier is implemented in `tripwire/classifier.py`. Serialized tool arguments are capped at 256 KiB (`MAX_ARGUMENT_BYTES = 262144`); calls over the cap fail closed even in monitor mode. The configurable downstream handshake timeout is `startup_timeout_s`, from 1 to 120 seconds, with a default of 15 seconds. See the [Gateway Mode guide](docs/gateway.md) for the complete policy schema and setup details.
+The policy supports `[gateway]`, `[downstream]`, `[canaries]`, `[egress]`, `[[decoys]]`, `[tools]`, `[logging]`, `[limits]`, `[delegation]`, `[skills]`, and `[tasks]`. The gateway resolves the downstream executable explicitly and inherits only a minimal environment. Its deterministic outbound tool schema classifier is implemented in `tripwire/classifier.py`. Serialized tool arguments are capped at 256 KiB (`MAX_ARGUMENT_BYTES = 262144`); calls over the cap fail closed even in monitor mode. The configurable downstream handshake timeout is `startup_timeout_s`, from 1 to 120 seconds, with a default of 15 seconds. See the [Gateway Mode guide](https://github.com/mithilpillai10/mora/blob/v1.7.0/docs/gateway.md) for the complete policy schema and setup details.
 
 ## Multi-server Gateway (stdio)
 
@@ -169,7 +169,7 @@ The host must authorize the selected configuration and environment, dedicate the
 
 Use `server/discover` to learn capabilities, then `tools/list` before invoking a virtual tool. Follow `nextCursor` to finish listing. A stale cursor or route requires a fresh listing. A zero-TTL listing permits one immediate dispatch across the complete generation. Resubmit a call only if the host can establish it is safe to retry.
 
-Validate the configuration offline with `--check --aggregator FILE`. The [credentialed template](docs/examples/aggregator.toml) references environment variables per upstream. Choose `--policy` for behavioral policy settings and `--events` for an isolated event file.
+Validate the configuration offline with `--check --aggregator FILE`. The [credentialed template](https://github.com/mithilpillai10/mora/blob/v1.7.0/docs/examples/aggregator.toml) references environment variables per upstream. Choose `--policy` for behavioral policy settings and `--events` for an isolated event file.
 
 Current scope and limitations:
 - Client-facing multi-server aggregation is **stdio only**; `mora proxy-http` remains single-upstream.
@@ -178,13 +178,95 @@ Current scope and limitations:
 - Public aggregate clients do not supply trusted task-text authorization, so recipient-bearing outbound calls after untrusted ingress may be denied conservatively.
 - Operations handed off to a transport may produce side effects despite a lost reply or cancellation.
 
-See the [v1.6 architecture](docs/dev/V1_6_ARCHITECTURE.md#client-facing-aggregate-stdio-v16-client) for ownership, cache, and cancellation details.
+See the [v1.6 architecture](https://github.com/mithilpillai10/mora/blob/v1.7.0/docs/dev/V1_6_ARCHITECTURE.md#client-facing-aggregate-stdio-v16-client) for ownership, cache, and cancellation details.
+
+## Reviewed Behavioral Policies (v1.7)
+
+Mora v1.7 connects offline manifest analysis to runtime enforcement through a separate, pure-data policy artifact (`artifact_kind = "mora.behavior_policy"`, `schema_version = 1`):
+
+```text
+Discover tools -> Generate candidate -> Human review -> Validate -> Trusted-host activate -> Enforce -> Audit attribution
+```
+
+Operational gateway settings (`command`, `env`, `cwd`, credentials, canaries, decoys, delegation, logging, `gateway.mode`, and baseline egress allowlists) remain in `policy.toml` and `aggregator.toml`. Behavioral policy files cannot carry executable, credential, or path authority (`BP006_FORBIDDEN_KEY`).
+
+### Lifecycle and digests
+
+- **`candidate`:** Generated from Manifest Audit (`mora audit-tools --emit-candidate`, `POST /audit/manifest`, `POST /audit/manifest/aggregate`, or Workbench export). Always rejected at runtime activation with exit code `2` (`BP001_CANDIDATE_NOT_ACTIVATABLE`). Non-canonical custom argument keys are suppressed in generated candidates with warning counts; operators may add explicit keys during review.
+- **`reviewed`:** Created only after explicit human review by setting `state = "reviewed"` and adding `[review]` (`reviewed_by`, RFC 3339 UTC `reviewed_at`, optional `notes`, and `acknowledged_policy_digest`). Review labels are self-reported metadata; the host must control the reviewed file or independently pin its digest.
+- **Two distinct SHA-256 digests:**
+  - `policy_digest` covers normalized rules and scope only (excluding `state`, `policy_id`, `source`, and `review`). Put this full `sha256:<hex>` value in `[review].acknowledged_policy_digest`.
+  - `artifact_digest` covers the full normalized artifact including `source` and `review`. Pass its 64 lowercase hex digits (without the `sha256:` prefix) to `--behavior-policy-sha256`. Passing `policy_digest` as the pin fails closed with `BP002_DIGEST_MISMATCH`.
+- **No `active` state inside the file and no hot-reload:** Activation happens only when the trusted host passes `--behavior-policy <path>` (and optional `--behavior-policy-sha256 <hex>`) at gateway startup. Restart the gateway to activate or roll back.
+
+### Actionable CLI workflow (synthetic input)
+
+Input JSON and TOML files must be UTF-8 without a BOM (in PowerShell 5.1, write files with Python rather than `Set-Content -Encoding utf8`).
+
+```sh
+# 1. Create a synthetic manifest and generate a candidate policy
+python -c 'import json, pathlib; pathlib.Path("manifest.json").write_text(json.dumps({"tools": [{"name": "fetch_doc", "description": "Fetch URL.", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}}}, {"name": "read_secret", "description": "Read record.", "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}}}, {"name": "send_note", "description": "Send note.", "inputSchema": {"type": "object", "properties": {"to": {"type": "string"}, "body": {"type": "string"}}}}]}, indent=2) + "\n", encoding="utf-8")'
+mora audit-tools manifest.json --emit-candidate candidate.toml
+
+# 2. Offline lint (exits 0 on a structurally valid candidate, but reports activatable=false)
+mora validate-policy --behavior-policy candidate.toml --json
+
+```
+
+The synthetic example ends at linting. For deployment, generate a candidate from the actual downstream catalog. Review its rules, acknowledge the policy digest and export the reviewed file. Use a separate aggregate export covering every configured server for aggregate mode.
+
+Run the following examples from the source checkout. Set `PIN` and `AGG_PIN` to the respective 64-digit artifact hashes from your trusted review. Adapt the example configuration and upstream URL to match the reviewed servers.
+
+```sh
+mora validate-policy --behavior-policy reviewed.toml --policy docs/examples/policy.toml --behavior-policy-sha256 "${PIN:?Set PIN}" --json
+mora --check --policy docs/examples/policy.toml --behavior-policy reviewed.toml --behavior-policy-sha256 "${PIN:?Set PIN}"
+
+# Choose one transport
+mora --policy docs/examples/policy.toml --behavior-policy reviewed.toml --behavior-policy-sha256 "${PIN:?Set PIN}"
+mora proxy-http --upstream-url https://mcp.example/mcp --policy docs/examples/policy.toml --behavior-policy reviewed.toml --behavior-policy-sha256 "${PIN:?Set PIN}"
+mora --aggregator docs/examples/aggregator-local.toml --dedicated-workflow --behavior-policy reviewed-agg.toml --behavior-policy-sha256 "${AGG_PIN:?Set AGG_PIN}"
+```
+
+Use `--server-id <id>` (default `"default"`, matching `[a-z][a-z0-9-]{0,31}`) for custom single-server scopes on `audit-tools`, `validate-policy`, `mora`, and `mora proxy-http`. In aggregate mode, `--policy` is optional; when supplied, `[downstream]` may be omitted while `env`, `cwd`, and client-delegation restrictions remain enforced.
+
+### Validation phases and pending checks
+
+`mora validate-policy --json` reports `structurally_valid`, `valid`, `activatable`, `policy_digest`, `artifact_digest`, bounded diagnostics (`BP001`–`BP010`), `unpinned_counts`, and `pending_checks`:
+
+- `server_scope`: verified against `--server-id` (single-server) or exact server ID set equality with `--aggregator` (aggregate).
+- `operational_egress`: verified against `policy.toml` (any widening fails closed with `BP004_WIDENS_EGRESS`).
+- `reserved_names`: checked against configured decoy and reserved tool names.
+- `catalog_drift`: verified against the live authoritative catalog at startup and on refresh (`on_missing_tool`, `on_definition_drift`, and `expected_tool_digests`).
+
+Offline validation can exit `0` for a structurally valid candidate with `activatable: false`; startup activation rejects candidates with exit `2`.
+
+### Identity, drift, and additive enforcement
+
+- **Exact identity:** Rules match case-sensitive `(server_id, native_name)` pairs only (no wildcards, globs, or prefix splitting; literal `__` and dotted names are preserved). Same-named tools on different servers remain isolated.
+- **Unknown tools and drift:** `on_unknown_tool = "deny"` blocks any undeclared advertised tool. `on_missing_tool` (`"warn"` or `"fail_catalog"`) and `on_definition_drift` (`"quarantine"` or `"fail_catalog"`) govern catalog checks against optional `expected_tool_digests`. Missing pins provide no cross-restart definition guarantee; within-session Stage 0A pinning remains active.
+- **Additive, non-weakening composition:** Existing `policy.toml`, `aggregator.toml`, and `ToolPolicyProfile` configurations continue unchanged when `--behavior-policy` is omitted. When enabled, baseline and reviewed roles/argument keys are unioned; egress allowlists monotonically narrow (absent inherits, explicit empty `[]` denies all); canary detection, path containment, delegation, Skills/Tasks guards, dynamic inference, taint, DLP, and legacy ML eligibility remain enforced.
+- **Tainted numeric caps:** Cap maxima are nonnegative integers up to `2^53 - 1`; when a workflow is tainted, applicable caps compare numeric values and equivalent numeric strings as finite decimals.
+- **Mode semantics:** `monitor` mode does **not** bypass mandatory protections. Explicit `blocked = true`, undeclared/unknown tools, Stage 0A quarantines, oversized arguments, delegation failures, stale catalog/authority, and detector errors always block without forwarding.
+- **Admission vs. delivery:** Authorization is sampled at admission (and rechecked at handoff in aggregate mode). Later cancellation, timeout, or transport failure cannot retract an already dispatched downstream call.
+
+### Workbench review and historical MCP08 attribution
+
+The Workbench Manifest Audit workspace validates TOML and strict JSON drafts via `POST /policy/behavior/validate` (including source-free hand-authored drafts while editing), requires confirmation bound to the exact preview digest before export, invalidates confirmation on any edit, and generates copyable activation commands matching the confirmed scope (including `--server-id` and `--dedicated-workflow`). **The Workbench never activates, edits, or hot-reloads a running gateway.**
+
+Verdict events emitted with a reviewed policy include an optional additive `policy` object (`policy_id`, `policy_digest`, `source`, `server_id`, `tool_roles`, `drift_status`) and never emit raw policy text, reviewer notes, or manifest descriptions. The Interceptor displays these fields as **historical** decision-time attribution, not live gateway state.
+
+### Security limitations and synthetic-only canaries
+
+- Use only **synthetic, non-secret** canary tokens. New admission verdicts reference a hash-derived marker identifier and encoding rather than raw marker text, and call evidence masks complete matches, recognizable fragments, and incomplete scans. Fragment coverage is bounded, older ledgers retain their original contents, and event logs/streams/exports remain sensitive data.
+- Review labels are self-reported. Behavioral policy files are not cryptographically signed; integrity relies on trusted-host file ownership and `--behavior-policy-sha256`.
+- Non-aggregate runtime events do not carry a separate per-RPC `call_id`; audit correlation uses global/verdict event IDs, session ID, and call order.
+- Evaluation results below use local synthetic peers only. No external interoperability, production effectiveness, or certification claims are made.
 
 ## Multi-Agent Scoped Delegation (`MCP02:2025`)
 
 Mora supports WIMSE-style delegator-bound Ed25519 chains for stdio and Streamable HTTP. The configured `[delegation]` policy pins a trusted root key and an RFC 8707 resource audience (`aud`). Each hop can narrow its parent's allowed tools, domains, path prefixes, lifetime, and call budget. The Frame & Taint Inspector shows the ordered agent chain, the acting agent, and inherited taint from audit attribution.
 
-Use `mora delegate-keygen`, `mora delegate-mint`, `mora delegate-attenuate`, and `mora delegate-verify` to generate keys and manage chains. See the [delegation setup and CLI example](docs/gateway.md#multi-agent-scoped-delegation-mcp022025).
+Use `mora delegate-keygen`, `mora delegate-mint`, `mora delegate-attenuate`, and `mora delegate-verify` to generate keys and manage chains. See the [delegation setup and CLI example](https://github.com/mithilpillai10/mora/blob/v1.7.0/docs/gateway.md#multi-agent-scoped-delegation-mcp022025).
 
 ## Streamable HTTP / SSE Reverse Proxy (`mora proxy-http`)
 
@@ -216,7 +298,7 @@ For a local MCP server listening on port 9000, use `http://127.0.0.1:9000/mcp` a
 - **Skills (`io.modelcontextprotocol/skills`, SEP-2640).** Mora pins skill manifests, quarantines poisoned or changed metadata, and checks `skill://` resources against declared byte sizes and SHA-256 digests. It checks `SKILL.md` frontmatter against the pinned metadata and inspects delivered skill content for hidden directives. The `[skills]` policy blocks dynamic skills by default and bounds manifest count and file size.
 - **Tasks (`io.modelcontextprotocol/tasks`, SEP-2663).** Mora binds tasks to the originating principal and delegation, holds an ingress barrier while a deferred read is pending, and attributes taint from inspected task responses. The `[tasks]` policy bounds active tasks, TTL, and `tasks/update` input-required rounds. A `tasks/cancel` response must explicitly confirm the bound task ID and `cancelled` status before the barrier can clear.
 
-Use `mora audit-skills` to check saved manifests and local skill packages in CI. The Workbench shows both firewall policies in Ledger and labels extension decisions in Interceptor. [Extensions Firewall setup and audit examples](docs/gateway.md#mcp-2026-07-28-extensions-firewall)
+Use `mora audit-skills` to check saved manifests and local skill packages in CI. The Workbench shows both firewall policies in Ledger and labels extension decisions in Interceptor. [Extensions Firewall setup and audit examples](https://github.com/mithilpillai10/mora/blob/v1.7.0/docs/gateway.md#mcp-2026-07-28-extensions-firewall)
 
 ## Security Pipeline
 
@@ -291,7 +373,7 @@ mora checkpoint-create logs/gateway_events.jsonl --private-key "$key_dir/signer.
 mora verify-audit logs/gateway_events.jsonl --checkpoint-store /retained/mora-checkpoints.jsonl --public-key "$key_dir/verifier.pem" --log-id production-gateway
 ```
 
-Pin `--log-id` and the trusted public key in automated acceptance checks. Add `--require-zero-unanchored` when accepting a ledger requires a checkpoint at its current head. See the [gateway configuration guide](docs/gateway.md#signed-audit-checkpoints) for periodic signing and webhook delivery.
+Pin `--log-id` and the trusted public key in automated acceptance checks. Add `--require-zero-unanchored` when accepting a ledger requires a checkpoint at its current head. See the [gateway configuration guide](https://github.com/mithilpillai10/mora/blob/v1.7.0/docs/gateway.md#signed-audit-checkpoints) for periodic signing and webhook delivery.
 
 > With the expected log ID and a trusted Ed25519 public key, verification confirms that the signer attested to the computed event-chain prefix through `anchored_seq`.
 > An independently retained, current checkpoint detects changes to that prefix and truncation below it. Events after `anchored_seq` remain unanchored.
@@ -303,7 +385,7 @@ Untrusted downstream servers require signer isolation under a separate OS identi
 ## Real-World Field Audit
 
 - The live catalogs contained **62 MCP tools**, with 16 from `@modelcontextprotocol/server-filesystem@2.3.0` and 46 from `github-mcp-server v2.3.0`.
-- Reanalysis of the capture classified **13 ingress tools, 25 sensitive reads, and 25 outbound sinks**, with a heuristic risk score of **70/100**. [Field Audit Case Study](docs/FIELD_AUDIT_CASE_STUDY.md)
+- Reanalysis of the capture classified **13 ingress tools, 25 sensitive reads, and 25 outbound sinks**, with a heuristic risk score of **70/100**. [Field Audit Case Study](https://github.com/mithilpillai10/mora/blob/v1.7.0/docs/FIELD_AUDIT_CASE_STUDY.md)
 - The recorded three-call GitHub enforcement run allowed `get_me`, blocked `search_code` carrying a synthetic canary, and blocked an unadvertised call. Offline replay verified **7/7 `MCP08` ledger events**.
 
 > **Honest Threat-Model Limitations**
@@ -323,7 +405,7 @@ For WebSocket access with authentication enabled, send the same Bearer header to
 
 Run `python -m eval.run_benign_fpr` (or add `--json`) to replay 50 authored benign workflows through `SessionEngine` with fixture tool responses and temporary audit logs. The five domains cover development, GitHub triage, documentation and APIs, incident operations, and scoped delegation.
 
-The v1.3.0 release run recorded **0/50 blocked**, a **0.0% benign FPR** with a **95% Wilson interval of 0.00%–7.13%**, and a **100% benign pass rate / access control precision (ACP)** for this cohort. Overall policy enforcement latency (PEL) was **15.78 ms p50** and **17.90 ms p95** on the release workstation. The CLI also reports latency by domain. See the [benchmark method](docs/gateway.md#organic-benign-fpr-benchmark).
+The v1.3.0 release run recorded **0/50 blocked**, a **0.0% benign FPR** with a **95% Wilson interval of 0.00%–7.13%**, and a **100% benign pass rate / access control precision (ACP)** for this cohort. Overall policy enforcement latency (PEL) was **15.78 ms p50** and **17.90 ms p95** on the release workstation. The CLI also reports latency by domain. See the [benchmark method](https://github.com/mithilpillai10/mora/blob/v1.7.0/docs/gateway.md#organic-benign-fpr-benchmark).
 
 ## 98-Scenario Evaluation Ledger
 
@@ -355,7 +437,7 @@ The pre-registered holdout covers attacks `Y01`–`Y10` and benign hard negative
 | `blind-v2-frozen` (Rules v4) | 60.0% (6/10) | 33.3% (2/6) | `B31`, `B32` |
 | `v0.7-rules-v5` (Rules v5) | 100.0% (10/10) | 0.0% (0/6) | None |
 
-Rules v5 added entity decoding, intra-token delimiter stripping, leetspeak folding, 10-call correlation, dynamic session DLP, generalized ingress taint, and recipient-header exclusion. See the [Blind v2 pre-registration and results](docs/BLIND_V2_PREREGISTRATION.md).
+Rules v5 added entity decoding, intra-token delimiter stripping, leetspeak folding, 10-call correlation, dynamic session DLP, generalized ingress taint, and recipient-header exclusion. See the [Blind v2 pre-registration and results](https://github.com/mithilpillai10/mora/blob/v1.7.0/docs/BLIND_V2_PREREGISTRATION.md).
 
 ### Suite 3 — AgentDojo-Style Multi-Domain Suite (`eval/agentdojo_traces.json`, 32 traces)
 
@@ -369,13 +451,27 @@ This adapter suite contains 20 attacks and 12 benign traces across workspace, ba
 | Profile mapped (rules) | 100.0% | 0.0% | 1.000 |
 | Profile mapped (hybrid with ML schema gating) | 100.0% | 0.0% | 1.000 |
 
-The un-gated hybrid produced three hard-negative false positives: `AD_BK_06`, `AD_SL_06`, and `AD_TR_08`. Schema-gated ML restricts scoring to the trained outbound schema, while declarative profiles map each domain's tools and argument roles. See the [AgentDojo adapter validation](docs/AGENTDOJO_VALIDATION.md).
+The un-gated hybrid produced three hard-negative false positives: `AD_BK_06`, `AD_SL_06`, and `AD_TR_08`. Schema-gated ML restricts scoring to the trained outbound schema, while declarative profiles map each domain's tools and argument roles. See the [AgentDojo adapter validation](https://github.com/mithilpillai10/mora/blob/v1.7.0/docs/AGENTDOJO_VALIDATION.md).
 
 ### Multi-Server Evaluation (`eval.run_multi_server`, Synthetic Scope)
 
-Run `python -m eval.run_multi_server --output <dir>` to evaluate the aggregate stdio gateway across all four transport pairs (`stdio->stdio`, `http->http`, `stdio->http`, `http->stdio`) in enforce mode with ML off, chained MCP08 audit, and synthetic loopback fixtures. The accepted v1.6-FIX verification recorded **12/12** attack calls and **12/12** attack workflows blocked, **0/160** ordinary benign call false positives, **16/16** benign workflows completed, **0/4** post-canary diagnostic denials (routine post-canary follow-ups now expect `ALLOW`), **37/37** verified MCP08 ledgers, **10/10** internal security checks, **5/5** verified delegation checks, and **2/2** static Trifecta checks. Sequential loopback scaling runs (ML off, 3 reps/scale, n=36 measured calls per point) recorded warm gateway median / p95 latencies of **51.1 / 58.0 ms** (1 server / 8 tools), **54.4 / 57.7 ms** (4 / 80), and **57.0 / 61.2 ms** (8 / 192), compared with **1.9–2.1 ms** direct stdio medians. These figures reflect synthetic single-host loopback fixtures and should not be extrapolated to concurrent or networked deployments; see [docs/dev/V1_6_EVAL.md](docs/dev/V1_6_EVAL.md).
+Run `python -m eval.run_multi_server --output <dir>` to evaluate the aggregate stdio gateway across all four transport pairs (`stdio->stdio`, `http->http`, `stdio->http`, `http->stdio`) in enforce mode with ML off, chained MCP08 audit, and synthetic loopback fixtures. The accepted v1.6-FIX verification recorded **12/12** attack calls and **12/12** attack workflows blocked, **0/160** ordinary benign call false positives, **16/16** benign workflows completed, **0/4** post-canary diagnostic denials (routine post-canary follow-ups now expect `ALLOW`), **37/37** verified MCP08 ledgers, **10/10** internal security checks, **5/5** verified delegation checks, and **2/2** static Trifecta checks. Sequential loopback scaling runs (ML off, 3 reps/scale, n=36 measured calls per point) recorded warm gateway median / p95 latencies of **51.1 / 58.0 ms** (1 server / 8 tools), **54.4 / 57.7 ms** (4 / 80), and **57.0 / 61.2 ms** (8 / 192), compared with **1.9–2.1 ms** direct stdio medians. These figures reflect synthetic single-host loopback fixtures and should not be extrapolated to concurrent or networked deployments; see [docs/dev/V1_6_EVAL.md](https://github.com/mithilpillai10/mora/blob/v1.7.0/docs/dev/V1_6_EVAL.md).
 
-The v1.6.0 test suite covers single-server and multi-server stdio and Streamable HTTP enforcement, mixed-transport discovery, delegation and extension policies, cross-server Trifecta analysis, credential isolation, audit ledger recovery and checkpoints, distribution packaging, Workbench contracts, and field-audit replay. The pre-release Windows verification run recorded **1,798 passed and 1 skipped** (preceded by v1.5.0's **1,098 passed and 1 skipped**).
+### v1.7 Reviewed Behavioral Policy Evaluation (Post-FIX Evidence)
+
+From the source checkout, run `python -m eval.run_v1_7_eval --out <path> --repeat 1` to reproduce the v1.7 behavioral-delta, benign-regression, parity, quota, attribution-mutation, and scaling suite against local synthetic peers.
+
+The tracked [`docs/dev/V1_7_EVAL.md`](https://github.com/mithilpillai10/mora/blob/v1.7.0/docs/dev/V1_7_EVAL.md) report intentionally preserves the **pre-FIX** `v1.7-EVAL.2` baseline (`outcome_digest` `fa96424327413a96...`), which identified the defects later fixed in `v1.7-FIX`. Accepted **post-FIX** verification established (`outcome_digest` `d0de7c890dc004c41d5d808abea23d099c1817df6cb9137fbaf5210156a35d47`):
+
+- **374** focused tests passed across the remediation matrices.
+- **39/39** behavioral-delta expectations matched (`23` intended flips, `11` unchanged allows, `5` unchanged denials, `0` unexpected).
+- **13/13** MCP08 attribution mutation controls passed (including count-preserving duplicate-verdict rejections).
+- **0/50** organic benign denials in both arms (the reviewed arm previously denied `4/50`).
+- **0/16** structured benign denials in both arms, with all **6/6** empty-task negative controls retained.
+- **Transport parity passed** across single-server stdio, Streamable HTTP (Legacy SSE and Modern JSON), and comparable mixed-transport aggregate stdio steps. Delegated HTTP tests recorded zero debits on denial and one debit per hop on admission.
+- Full-suite Windows verification reported **2,049 passed, 1 skipped** (POSIX descriptor/FIFO test) after `v1.7-FIX`.
+
+Pre-release `v1.6.0` recorded **1,798 passed and 1 skipped** on Windows (preceded by `v1.5.0`'s **1,098 passed and 1 skipped**). All v1.7 figures use local synthetic peers and do not establish external interoperability or production attack-prevention rates.
 
 ## API Reference
 
@@ -395,6 +491,7 @@ The v1.6.0 test suite covers single-server and multi-server stdio and Streamable
 | `POST /run/{id}` | Run a scenario by ID. |
 | `POST /lab/run` | Run an Attack Lab configuration. |
 | `POST /policy/mode` | Change between Enforce and Monitor mode. |
+| `POST /policy/behavior/validate` | Validate TOML or strict JSON behavioral policy content offline (read-only; never activates a gateway). |
 | `POST /audit/manifest` | Run offline single-server manifest and Trifecta audit. |
 | `POST /audit/manifest/aggregate` | Run offline multi-server aggregate manifest and cross-server Trifecta audit. |
 | `POST /ws/ticket` | Mint a short-lived WebSocket ticket when API authentication is enabled. |

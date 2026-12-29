@@ -84,7 +84,12 @@ CLI flags can override policy settings at runtime:
 - `--no-ml`: Set `ml_scope = "off"`.
 - `--events <path>`: Override the JSONL event log output path.
 - Use `--audit-chain` to append a companion `<events-path>.chain.jsonl` hash chain. Verify it with `mora verify-audit <events-path>`.
+- `--behavior-policy <path>`: Activate a **reviewed** `mora.behavior_policy` v1 artifact (TOML or strict JSON, UTF-8 without BOM). Candidates (`state = "candidate"`) fail closed at startup with exit code `2` (`BP001_CANDIDATE_NOT_ACTIVATABLE`).
+- `--behavior-policy-sha256 <hex>`: Pin the reviewed artifact's `artifact_digest` (64 lowercase hex digits, without `sha256:`). Passing `policy_digest` instead fails closed with `BP002_DIGEST_MISMATCH`.
+- `--server-id <id>`: Select the single-server scope ID (default `"default"`).
 - `-- <command...>`: Override the downstream command list.
+
+See [Reviewed Behavioral Policy (`--behavior-policy`)](#reviewed-behavioral-policy---behavior-policy) below for lifecycle, validation phases, and enforcement semantics.
 
 `pip install -e .` installs both the `mora` and `tripwire` command aliases.
 Set `TRIPWIRE_PASSTHROUGH_ENV` to a comma-separated list of environment variable names to opt in to forwarding their values. For example, set it to `GITHUB_PERSONAL_ACCESS_TOKEN` when launching the GitHub server with Docker’s `-e GITHUB_PERSONAL_ACCESS_TOKEN` flag. Keep the token in the parent environment. Explicit `[downstream.env]` entries take precedence. Mora masks the selected credentials in event logs and MCP responses.
@@ -135,6 +140,33 @@ python -m eval.field_audit_runner --replay-fallback
 The runner writes the combined manifest, Trifecta report, generated profile, event log, and audit chain under `eval/field_audit_artifacts/` by default. Repeat `--server '["executable", "argument"]'` to merge multiple servers in collection mode. Use `--artifacts-dir` to choose an output directory and `--timeout` to allow for image pulls or package downloads.
 
 Live mode checks a benign read, a blocked traversal or synthetic canary, and a blocked unadvertised call. To use a different server, select the benign tool with `--read-tool` and `--read-args`. Configure the block through `--blocked-tool` and `--blocked-args`, using a sandbox traversal or the synthetic canary shown by `--help`. Replay checks the saved verdicts and chain offline.
+
+---
+
+## Reviewed Behavioral Policy (`--behavior-policy`)
+
+Mora v1.7 separates operational authority (`policy.toml`, `aggregator.toml`) from behavioral rules (`mora.behavior_policy`, `schema_version = 1`). Behavioral policy artifacts cannot declare commands, environment variables, credentials, URLs, or file paths (`BP006_FORBIDDEN_KEY`).
+
+### Workflow
+
+1. **Generate candidate:** `mora audit-tools manifest.json --emit-candidate candidate.toml` (add `--server-id <id>` for a custom single-server scope). Candidates have `state = "candidate"` and are never activatable.
+2. **Review and acknowledge:** Promote the artifact to `state = "reviewed"` and add `[review]` (`reviewed_by`, RFC 3339 UTC `reviewed_at`, optional `notes`, and `acknowledged_policy_digest` matching the freshly computed `policy_digest`). Editing any rule or scope invalidates `acknowledged_policy_digest` (`BP002_DIGEST_MISMATCH`).
+3. **Validate:** `mora validate-policy --behavior-policy reviewed.toml --behavior-policy-sha256 <artifact-digest-hex> --policy policy.toml --json`. Offline lint exits `0` on a structurally valid candidate while reporting `activatable: false` and `pending_checks` (`server_scope`, `operational_egress`, `reserved_names`, `catalog_drift`).
+4. **Activate explicitly at startup:** Pass `--behavior-policy` (and optionally `--behavior-policy-sha256`) to `mora`, `mora proxy-http`, or `mora --aggregator <file> --dedicated-workflow`. There is no hot-reload; restart to activate or roll back.
+
+### Digests and bounds
+
+- `policy_digest` (`sha256:<hex>`): covers normalized rules and scope only (excluding `state`, `policy_id`, `source`, `review`). Used in `[review].acknowledged_policy_digest`.
+- `artifact_digest` (`sha256:<hex>`): covers the full normalized artifact including `source` and `review`. Its 64 lowercase hex digits are passed to `--behavior-policy-sha256`.
+- Limits: 256 KiB file size, nesting depth 16, 32 servers, 1,024 tools, 64 argument keys per category, 128 numeric caps per server, 256 allowlist entries, cap maxima nonnegative integers up to `2^53 - 1` (runtime values compared as finite decimals).
+
+### Transport and enforcement rules
+
+- **Compatibility:** Omitting `--behavior-policy` preserves existing v1.6 behavior. In aggregate mode (`--aggregator ... --dedicated-workflow`), `--policy` is optional; when supplied, `[downstream]` may be omitted while `env`, `cwd`, and client-delegation restrictions remain enforced.
+- **Exact identity and drift:** Case-sensitive `(server_id, native_name)` matching only (no wildcards or prefix splitting). `on_unknown_tool = "deny"` blocks undeclared tools. `on_missing_tool` (`"warn"` / `"fail_catalog"`), `on_definition_drift` (`"quarantine"` / `"fail_catalog"`), and optional `expected_tool_digests` check live catalogs at startup and refresh.
+- **Non-weakening composition:** Baseline and reviewed roles and argument keys are unioned. Egress allowlists monotonically narrow (`BP004_WIDENS_EGRESS` rejects widening; absent inherits, explicit `[]` denies all). Canaries, path containment, delegation, Skills/Tasks guards, taint, DLP, and legacy ML eligibility remain in force.
+- **Monitor mode and delivery:** `monitor` mode never bypasses explicit `blocked = true`, unknown/unadvertised tools, Stage 0A quarantines, oversized arguments, delegation failures, stale catalog/authority, or detector errors. Authorization is checked at admission (and handoff in aggregate mode); later cancellation, timeout, or transport failure cannot retract an already dispatched call.
+- **Workbench boundary:** `POST /policy/behavior/validate` validates drafts offline only; the Workbench cannot activate or modify a running gateway. Verdict events carry historical `policy` attribution (`policy_id`, `policy_digest`, `source`, `server_id`, `tool_roles`, `drift_status`) without reviewer notes or raw policy text.
 
 ---
 

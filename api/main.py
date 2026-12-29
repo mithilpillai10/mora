@@ -177,7 +177,7 @@ async def lifespan(app_instance: FastAPI):
                 _WS_TICKETS.clear()
 
 
-app = FastAPI(title="Mora API", version="1.6.0", lifespan=lifespan)
+app = FastAPI(title="Mora API", version="1.7.0", lifespan=lifespan)
 app.state.gateway_policy = Policy()
 
 # Explicit list of allowed origins

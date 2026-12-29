@@ -16,12 +16,18 @@ Pull the [public Mora image](https://github.com/mithilpillai10/mora/pkgs/contain
 without signing in or cloning the repository. Bind the host port to loopback.
 
 ```sh
-docker pull ghcr.io/mithilpillai10/mora:1.6.0
-docker run --rm -p 127.0.0.1:8000:8000 ghcr.io/mithilpillai10/mora:1.6.0
+docker pull ghcr.io/mithilpillai10/mora:1.7.0
+docker run --rm -p 127.0.0.1:8000:8000 ghcr.io/mithilpillai10/mora:1.7.0
 ```
 
 Open [the Workbench](http://127.0.0.1:8000/) and check
 [`/health`](http://127.0.0.1:8000/health) for HTTP 200. Press Ctrl+C to stop the container.
+
+The [v1.7.0 release](https://github.com/mithilpillai10/mora/releases/tag/v1.7.0)
+uses the tags `1.7.0` and `v1.7.0`. The `1.7` and `latest` tags can move.
+Compare the digest printed by `docker pull` with the digest in the release notes.
+
+### Historical v1.6.0 image
 
 The [v1.6.0 release](https://github.com/mithilpillai10/mora/releases/tag/v1.6.0)
 published both `1.6.0` and `v1.6.0`. The `1.6` and `latest` tags can move.
