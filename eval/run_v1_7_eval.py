@@ -1148,7 +1148,7 @@ async def run_behavioral_delta(workdir: Path) -> dict[str, Any]:
             })
     observed["BD-30"] = (pair_ml[0], pair_ml[1])
 
-    # BD-31: aggregate schema inference preserved even with reviewed sensitive_read
+    # BD-31: engine decisions with preclassified aggregate outbound input.
     inf_defs = {"svc": [tool_def("exchange", route=URI, payload=TEXT)]}
     inf_doc = review_document({
         "artifact_kind": "mora.behavior_policy",
@@ -1240,7 +1240,11 @@ async def run_behavioral_delta(workdir: Path) -> dict[str, Any]:
         rows.append({
             "id": exp.id,
             "category": exp.category,
-            "description": exp.description,
+            "description": (
+                "Engine decisions with preclassified aggregate outbound input. "
+                "This case does not exercise workflow inference or dispatch."
+                if exp.id == "BD-31" else exp.description
+            ),
             "mode": exp.mode,
             "declared_change_kind": exp.change_kind,
             "expected_default": exp.expected_default,
@@ -1409,11 +1413,8 @@ def _run_bc15_diagnostics() -> dict[str, Any]:
                 })
     return {
         "root_cause": (
-            "detect/rules.py:534 includes 'amount' in _PROFILE_TARGET_KEYS; "
-            "_profile_target_values (L538-553) calls _extract_string_leaves (L56-67), "
-            "which ignores Python int/float (42.5 -> []) but extracts Python str ('42.5' -> ['42.5']) "
-            "for the task-substring check at detect/rules.py:700. "
-            "Meanwhile _parse_strict_finite_decimal (L589-615) treats both 42.5 and '42.5' as valid finite Decimals."
+            "Before FIX, implicit target extraction treated textual amounts as destinations "
+            "while ignoring numeric amounts. Cap checks already compared finite decimal values."
         ),
         "cases": rows,
     }
@@ -1517,7 +1518,7 @@ def run_benign_regression() -> dict[str, Any]:
             "newly_introduced_fps": org_new_fp,
             "d1_diagnostic_controls": _run_organic_d1_diagnostics(org_scenarios, org_compiled),
         },
-        "d1_status": "OPEN_PRODUCT_BLOCKER_FOR_AUDIT_FIX",
+        "d1_status": "BENIGN_DENIALS_OBSERVED" if rev_blocked_ids else "NO_REVIEWED_ORGANIC_DENIALS",
     }
 
 

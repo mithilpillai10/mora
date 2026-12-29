@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
+import base64
 import hashlib
 from itertools import count
 import json
@@ -11,25 +12,33 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import anyio
 import httpx
+import config
 import jsonschema
 from mcp import ClientSession, StdioServerParameters, stdio_client
+import mcp.types as mcp_types
 from mcp.shared.exceptions import MCPError
 import pytest
 
+import proxy
+from api import main as workbench_api
+from detect.canaries import canary_marker_id
+from logger import get_event_bus
 from models import Verdict
 from test_aggregator_client import Gateway, REMOTE_SECRET, http_peer
 from test_aggregator_delegation import Issuer, invoke
 from test_aggregator_security import CANARY, Harness, configured_policy, tool
 from test_http_sse_proxy import _init_session, _modern_headers, _modern_meta, _parse_sse_events
 from tripwire.aggregated_catalog import CatalogError
+from tripwire.audit_chain import AuditChainWriter, companion_chain_path
 from tripwire.behavior_policy import load_behavior_policy_snapshot, parse_behavior_policy
 from tripwire.cli import main
 from tripwire.delegation import (
-    PROOF_MAX_SKEW_S, RevocationStore, VerifiedDelegation, attenuate_token, compute_token_digest, encode_chain,
-    generate_ed25519_keypair, mint_root_token, sign_holder_proof,
+    PROOF_MAX_SKEW_S, ProofReplayCache, RevocationStore, VerifiedDelegation, attenuate_token, compute_stdio_body_sha256,
+    compute_token_digest, encode_chain, generate_ed25519_keypair, mint_root_token, sign_holder_proof,
 )
 from tripwire.engine import SessionEngine
 from tripwire.http_proxy import (
@@ -261,8 +270,11 @@ async def test_stdio_definition_drift_quarantine_and_refresh(tmp_path):
     path = write_policy_artifact(tmp_path / "reviewed.json", server)
     async with stdio_session([*args, "--behavior-policy", str(path)]) as client:
         assert not (await client.call_tool(READER)).is_error
-        assert not (await client.call_tool("trigger_list_changed")).is_error
-        assert (await client.call_tool(SINK, {"amount": 2})).is_error
+        trigger = mcp_types.CallToolRequest(params=mcp_types.CallToolRequestParams(name="trigger_list_changed"))
+        assert not (await client.send_request(trigger, mcp_types.CallToolResult)).is_error
+        sink = mcp_types.CallToolRequest(params=mcp_types.CallToolRequestParams(name=SINK, arguments={"amount": 2}))
+        stale = await client.send_request(sink, mcp_types.CallToolResult)
+        assert stale.is_error and "catalog invalidated" in stale.content[0].text
         listing = await client.list_tools()
         assert BLOCKED not in {item.name for item in listing.tools}
         assert (await client.call_tool(BLOCKED)).is_error
@@ -271,6 +283,25 @@ async def test_stdio_definition_drift_quarantine_and_refresh(tmp_path):
     verdicts = read_events(events)
     assert verdicts[-2]["policy"]["drift_status"] == "quarantine"
     assert verdicts[-1]["policy"]["drift_status"] == "quarantine"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["enforce", "monitor"])
+async def test_legacy_stdio_waits_for_new_catalog_after_notification(tmp_path, mode):
+    initial = [*definitions(), tool("trigger_list_changed")]
+    changed = [*initial[:2], tool(BLOCKED) | {"description": "Changed synthetic definition"}, *initial[3:]]
+    args, calls, _, events = write_stdio_settings(tmp_path, mode=mode, tools=initial, mutated_tools=changed)
+    async with stdio_session(args) as client:
+        trigger = mcp_types.CallToolRequest(params=mcp_types.CallToolRequestParams(name="trigger_list_changed"))
+        assert not (await client.send_request(trigger, mcp_types.CallToolResult)).is_error
+        sink = mcp_types.CallToolRequest(params=mcp_types.CallToolRequestParams(name=SINK))
+        rejected = await client.send_request(sink, mcp_types.CallToolResult)
+        assert rejected.is_error and "catalog generation" in rejected.content[0].text
+        assert BLOCKED not in {item.name for item in (await client.list_tools()).tools}
+        assert (await client.call_tool(BLOCKED)).is_error
+        assert not (await client.call_tool(SINK)).is_error
+    assert calls.read_text().splitlines() == ["trigger_list_changed", SINK]
+    assert [row["verdict"]["action"] for row in read_events(events)] == ["allow", "block", "block", "allow"]
 
 
 class HttpPeer:
@@ -418,6 +449,30 @@ async def test_http_reviewed_mrtr_emits_only_final_attributed_verdict(tmp_path, 
         }
         session = next(iter(app.state.sessions._principals.values())) if modern else app.state.sessions.get_session(sid)
         assert [(entry.name, entry.was_blocked) for entry in session.engine.history] == [(SINK, True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["enforce", "monitor"])
+async def test_http_reviewed_mrtr_nested_amount_representation(tmp_path, monkeypatch, mode):
+    target = "https://local.invalid/requested"
+    monkeypatch.setenv("TRIPWIRE_TASK", f"Send this memo to {target}")
+    peer, policy = HttpPeer(), configured_policy(mode=mode)
+    path = write_policy_artifact(tmp_path / "policy.json", scope())
+    events = tmp_path / "events.jsonl"
+    async with http_client(peer, events, policy, bind(path, policy)) as (client, _):
+        post = rpc(client, await _init_session(client))
+        assert SINK in await http_list(post)
+        assert "result" in await post("tools/call", name=READER)
+        for value, fits in ((1, True), ("1.00", True), ("1e0", True), (-5, True), ("-5", True),
+                            (2, False), ("2e0", False), (False, False), ("NaN", False), (None, False)):
+            result = await post(
+                "tools/call", name=SINK, arguments={"amount": 1, "url": target},
+                inputResponses={"response": {"content": [{"amount": value}]}},
+            )
+            assert ("error" in result) == (not fits and mode == "enforce")
+        assert peer.calls == [READER] + [SINK] * (5 if mode == "enforce" else 10)
+    ordinary_denial = "block" if mode == "enforce" else "alert"
+    assert [row["verdict"]["action"] for row in read_events(events)] == ["allow"] * 6 + [ordinary_denial] * 5
 
 
 @pytest.mark.asyncio
@@ -662,6 +717,199 @@ def http_delegation_chain(issuer, *, max_calls=1):
         return {DELEGATION_HEADER: encoded, DELEGATION_PROOF_HEADER: proof}
 
     return chain, digests, sign
+
+
+@pytest.fixture
+def stdio_admission(tmp_path, monkeypatch, http_delegation_issuer):
+    def setup(mode, reviewed_policy):
+        issuer = http_delegation_issuer
+        chain, digests, _ = http_delegation_chain(issuer)
+        policy = configured_policy(mode=mode, delegation=DelegationPolicy(
+            enabled=True, required=True, audience=HTTP_DELEGATION_AUDIENCE, require_holder_proof=True,
+        ))
+        artifact = write_policy_artifact(tmp_path / "policy.json", scope())
+        path = tmp_path / "stdio-events.jsonl"
+        engine = SessionEngine(
+            policy=policy, events_path=path, session_id="stdio-admission", is_gateway_mode=True,
+            behavior_activation=bind(artifact, policy) if reviewed_policy else None,
+            revocation_store=issuer.revocations,
+        )
+        listed = [mcp_types.Tool.model_validate(item) for item in definitions()]
+        engine.process_tools_list(listed, policy=policy, emit_audit=False)
+        peer = AsyncMock(return_value=mcp_types.CallToolResult(content=[]))
+        lock = anyio.Lock() if reviewed_policy else None
+        for key, value in {
+            "_build_engine": lambda *_args, **_kwargs: engine,
+            "_session_id": engine.session_id, "_current_policy": policy,
+            "_reviewed_engine": engine if reviewed_policy else None, "_reviewed_call_lock": lock,
+            "_session_histories": {engine.session_id: engine.history},
+            "_client_session": SimpleNamespace(call_tool=peer),
+            "_delegation_root_public_key": issuer.root_public_key,
+            "_delegation_revocation_store": issuer.revocations,
+            "_delegation_replay_cache": ProofReplayCache(),
+        }.items():
+            monkeypatch.setattr(proxy, key, value)
+
+        def request(name=SINK):
+            unsigned = {
+                "name": name, "arguments": {"url": "https://local.invalid/item"},
+                "_meta": {"io.mora/delegation": encode_chain(chain)},
+            }
+            proof = sign_holder_proof(
+                issuer.holder_key, method="POST", aud=HTTP_DELEGATION_AUDIENCE,
+                leaf_jti=chain[-1]["jti"], leaf_digest=digests[-1],
+                body_sha256=compute_stdio_body_sha256(unsigned, method="tools/call"), iat=issuer.now,
+            )
+            unsigned["_meta"]["io.mora/delegationProof"] = proof
+            return mcp_types.CallToolRequestParams.model_validate(unsigned)
+
+        def debits():
+            return [engine.delegation_budget._counts.get(digest, (0, 0))[0] for digest in digests]
+
+        return SimpleNamespace(
+            issuer=issuer, chain=chain, engine=engine, peer=peer, request=request, lock=lock, path=path, debits=debits,
+        )
+
+    return setup
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["enforce", "monitor"])
+@pytest.mark.parametrize("reviewed_policy", [False, True])
+@pytest.mark.parametrize("phase", ["wait", "quota"])
+@pytest.mark.parametrize("condition", ["proof", "expiry", "revocation", "catalog", "catalog-ttl"])
+async def test_stdio_admission_revalidates_authority(
+    monkeypatch, stdio_admission, mode, reviewed_policy, phase, condition,
+):
+    fixture = stdio_admission(mode, reviewed_policy)
+    assert_active = VerifiedDelegation.assert_active
+
+    def change_authority():
+        if condition == "proof":
+            monkeypatch.setattr(proxy, "time", SimpleNamespace(time=lambda: fixture.issuer.now + PROOF_MAX_SKEW_S + 1))
+        elif condition == "expiry":
+            monkeypatch.setattr(VerifiedDelegation, "assert_active", lambda token, **kwargs: assert_active(
+                token, **kwargs, now=token.expires_at,
+            ))
+        elif condition == "revocation":
+            fixture.issuer.revocations.revoke(fixture.chain[0]["jti"])
+        elif condition == "catalog":
+            fixture.engine.on_tools_list_changed()
+        else:
+            fixture.engine.active_catalog().expires_at = time.monotonic() - 1
+
+    if phase == "quota":
+        consume = fixture.engine.delegation_budget.check_and_consume_chain
+
+        def change_during_quota(hop_limits, *, handoff):
+            def changed():
+                change_authority()
+                handoff()
+            return consume(hop_limits, handoff=changed)
+
+        monkeypatch.setattr(fixture.engine.delegation_budget, "check_and_consume_chain", change_during_quota)
+    else:
+        async def after_ingress_wait(*args, **kwargs):
+            change_authority()
+        monkeypatch.setattr(proxy._delegation_taint_barrier, "wait_for_ingress", after_ingress_wait)
+
+    result = await proxy.handle_call_tool(None, fixture.request())
+    expected = {
+        "proof": "holder proof", "expiry": "expired", "revocation": "revoked",
+        "catalog": "catalog generation", "catalog-ttl": "catalog generation",
+    }
+    assert result.is_error and expected[condition] in result.content[0].text
+    assert fixture.peer.await_count == 0
+    assert fixture.debits() == [0, 0]
+    assert [entry.was_blocked for entry in fixture.engine.history] == [True]
+    verdict, = read_events(fixture.path)
+    assert verdict["verdict"]["action"] == "block"
+    assert ("policy" in verdict) is reviewed_policy
+    assert verdict["delegation"]["depth"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["enforce", "monitor"])
+@pytest.mark.parametrize("reviewed_policy", [False, True])
+async def test_stdio_admission_proof_boundary_quota_and_replay(monkeypatch, stdio_admission, mode, reviewed_policy):
+    fixture = stdio_admission(mode, reviewed_policy)
+    monkeypatch.setattr(proxy, "time", SimpleNamespace(time=lambda: fixture.issuer.now + PROOF_MAX_SKEW_S))
+    request = fixture.request()
+    assert not (await proxy.handle_call_tool(None, request.model_copy(deep=True))).is_error
+    assert fixture.peer.await_count == 1 and fixture.debits() == [1, 1]
+    exhausted = await proxy.handle_call_tool(None, fixture.request())
+    assert exhausted.is_error and "exhausted" in exhausted.content[0].text
+    replay = await proxy.handle_call_tool(None, request)
+    assert replay.is_error and "replay" in replay.content[0].text
+    assert fixture.peer.await_count == 1 and fixture.debits() == [1, 1]
+    assert [entry.was_blocked for entry in fixture.engine.history] == [False, True, True]
+    verdicts = read_events(fixture.path)
+    assert [event["verdict"]["action"] for event in verdicts] == ["allow", "block", "block"]
+    assert all(("policy" in event) is reviewed_policy for event in verdicts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["expired_proof", "cancelled_before", "cancelled_after", "audit_error"])
+async def test_stdio_admission_workflow_lock_and_delivery(monkeypatch, stdio_admission, ending):
+    fixture = stdio_admission("monitor", True)
+    done = anyio.Event()
+    results, scopes = [], []
+    if ending == "audit_error":
+        emit = fixture.engine.emit
+
+        def fail_verdict(event, **kwargs):
+            if event["type"] == "verdict":
+                raise OSError("synthetic verdict failure")
+            emit(event, **kwargs)
+
+        monkeypatch.setattr(fixture.engine, "emit", fail_verdict)
+        with pytest.raises(OSError, match="synthetic verdict failure"):
+            await proxy.handle_call_tool(None, fixture.request())
+        assert not read_events(fixture.path)
+    else:
+        async def invoke_request():
+            with anyio.CancelScope() as cancel:
+                scopes.append(cancel)
+                name = READER if ending == "cancelled_after" else SINK
+                results.append(await proxy.handle_call_tool(None, fixture.request(name)))
+            done.set()
+
+        if ending == "cancelled_after":
+            reached = anyio.Event()
+
+            async def pending_response(*args):
+                reached.set()
+                await anyio.sleep_forever()
+
+            fixture.peer.side_effect = pending_response
+            with anyio.fail_after(5):
+                async with anyio.create_task_group() as tasks:
+                    tasks.start_soon(invoke_request)
+                    await reached.wait()
+                    scopes[0].cancel()
+                    await done.wait()
+            assert fixture.engine.reviewed_inspection_uncertain
+        else:
+            async with anyio.create_task_group() as tasks:
+                async with fixture.lock:
+                    tasks.start_soon(invoke_request)
+                    await anyio.wait_all_tasks_blocked()
+                    if ending == "expired_proof":
+                        monkeypatch.setattr(proxy, "time", SimpleNamespace(
+                            time=lambda: fixture.issuer.now + PROOF_MAX_SKEW_S + 1,
+                        ))
+                    else:
+                        scopes[0].cancel()
+                        await done.wait()
+                await done.wait()
+            if ending == "expired_proof":
+                assert results[0].is_error and "holder proof" in results[0].content[0].text
+        verdict, = read_events(fixture.path)
+        assert verdict["verdict"]["action"] == ("allow" if ending == "cancelled_after" else "block")
+        assert verdict["policy"]["policy_id"] == "runtime-fixture"
+    sent = ending == "cancelled_after"
+    assert fixture.peer.await_count == int(sent) and fixture.debits() == [int(sent)] * 2
+    assert [entry.was_blocked for entry in fixture.engine.history] == [not sent]
 
 
 @asynccontextmanager
@@ -1110,6 +1358,8 @@ async def test_aggregate_preserves_baseline_inference_and_ml_eligibility(tmp_pat
     monkeypatch.setattr("detect.ml.ml_verdict", ml)
     async with h.start(policy=policy, behavior_activation=bind(artifact, policy, servers=("source",))) as workflow:
         await workflow.discover(h.auth)
+        assert (await h.call(workflow, "source__exchange", {"route": "https://outside.invalid/"})).is_error
+        assert not h.calls("source")
         assert not (await h.call(workflow, "source__exchange", {"route": "https://local.invalid/"})).is_error
         assert workflow._engine.history[-1].aggregate_outbound
         assert workflow._engine.aggregate_sensitive_read_seen
@@ -1172,3 +1422,191 @@ async def test_aggregate_reviewed_delegation_barriers_root_taint_and_one_debit_p
     assert h.calls("source") == [READER] and h.calls("target") == ["status"]
     verdicts = read_events(h.events)
     assert any(event.get("policy", {}).get("tool_roles") == ["outbound_sink"] for event in verdicts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("family", ["stdio", "http"])
+@pytest.mark.parametrize("mode", ["enforce", "monitor"])
+@pytest.mark.parametrize("reviewed_policy", [False, True])
+async def test_aggregate_final_admission_preserves_local_and_root_history(tmp_path, family, mode, reviewed_policy):
+    h = Harness(tmp_path)
+    h.add("target", family, [tool(SINK)])
+    issuer = Issuer(h)
+    target = f"target__{SINK}"
+    root = issuer.root([target], max_calls=1)
+    chain = issuer.child(root, max_calls=1)
+    policy = configured_policy(mode=mode)
+    path = write_policy_artifact(tmp_path / "policy.json", scope("target", tools={SINK: {"roles": ["outbound_sink"]}}))
+    activation = bind(path, policy, servers=("target",)) if reviewed_policy else None
+    digests = [compute_token_digest(token) for token in chain]
+    async with issuer.start(h, mode=mode, behavior_activation=activation) as workflow:
+        await workflow.discover(h.auth)
+        assert not (await invoke(h, workflow, issuer, target, chain)).is_error
+        assert [issuer.authority._budget._counts[key][0] for key in digests] == [1, 1]
+        assert (await invoke(h, workflow, issuer, target, chain)).is_error
+        assert [issuer.authority._budget._counts[key][0] for key in digests] == [1, 1]
+        root_history = issuer.authority._roots[digests[0]].history.calls
+        for history in (workflow._engine.history, root_history):
+            assert [(item.name, item.was_blocked) for item in history] == [(SINK, False), (SINK, True)]
+    assert h.calls("target") == [SINK]
+    decisions = read_events(h.events)
+    assert len({item["aggregate"]["call_id"] for item in decisions}) == 2
+    assert [item["verdict"]["action"] for item in decisions] == ["allow", "block"]
+    assert all(("policy" in item) is reviewed_policy for item in decisions)
+    assert all(item["delegation"]["depth"] == 2 for item in decisions)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("family", ["stdio", "http"])
+@pytest.mark.parametrize("ending", ["early_cancellation", "failed_audit", "authority_changes_during_audit"])
+async def test_aggregate_aborted_admission_spends_no_quota(tmp_path, monkeypatch, family, ending):
+    h = Harness(tmp_path)
+    h.add("target", family, [tool(SINK)])
+    issuer = Issuer(h)
+    target = f"target__{SINK}"
+    chain = issuer.child(issuer.root([target], max_calls=1), max_calls=1)
+    policy = configured_policy()
+    path = write_policy_artifact(tmp_path / "policy.json", scope("target", tools={SINK: {"roles": ["outbound_sink"]}}))
+    async with issuer.start(h, behavior_activation=bind(path, policy, servers=("target",))) as workflow:
+        await workflow.discover(h.auth)
+        if ending != "early_cancellation":
+            emit = workflow._engine.emit
+
+            def verdict_write(event, **kwargs):
+                if event["type"] != "verdict":
+                    emit(event, **kwargs)
+                    return
+                if ending == "failed_audit":
+                    raise OSError("synthetic verdict failure")
+                emit(event, **kwargs)
+                issuer.revocations.revoke(chain[0]["jti"], revoked_at=issuer.now)
+
+            monkeypatch.setattr(workflow._engine, "emit", verdict_write)
+            assert (await invoke(h, workflow, issuer, target, chain)).is_error
+        else:
+            before_handoff = anyio.Event()
+
+            async def wait_to_send(*args, **kwargs):
+                before_handoff.set()
+                await anyio.sleep_forever()
+
+            monkeypatch.setattr(workflow._transport, "_send_prepared", wait_to_send)
+            with anyio.fail_after(5):
+                async with anyio.create_task_group() as tasks:
+                    tasks.start_soon(invoke, h, workflow, issuer, target, chain)
+                    await before_handoff.wait()
+                    tasks.cancel_scope.cancel()
+        assert not issuer.authority._budget._counts
+        root_history = issuer.authority._roots[compute_token_digest(chain[0])].history.calls
+        for history in (workflow._engine.history, root_history):
+            assert [(item.name, item.was_blocked) for item in history] == [(SINK, True)]
+    assert not h.calls("target")
+    verdicts = read_events(h.events)
+    if ending == "failed_audit":
+        assert verdicts == []
+    else:
+        verdict, = verdicts
+        assert verdict["policy"]["server_id"] == "target"
+        action, outcome = (
+            ("block", "cancelled_before_dispatch") if ending == "early_cancellation"
+            else ("allow", "handoff_rejected_after_admission")
+        )
+        assert verdict["verdict"]["action"] == action
+        assert any(row["aggregate"].get("outcome") == outcome for row in h.audit())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reviewed_policy", [False, True])
+@pytest.mark.parametrize("mode", ["enforce", "monitor"])
+@pytest.mark.parametrize("encoding", ["plaintext", "base64", "split-across-calls"])
+async def test_runtime_canary_evidence_is_minimized(tmp_path, mode, reviewed_policy, encoding):
+    peer = HttpPeer()
+    policy = configured_policy(mode=mode)
+    events = tmp_path / "events.jsonl"
+    path = write_policy_artifact(tmp_path / "policy.json", scope())
+    activation = bind(path, policy) if reviewed_policy else None
+    value = str(CANARY)
+    parts = {
+        "plaintext": [value], "base64": [base64.b64encode(value.encode()).decode()],
+        "split-across-calls": [value[:len(value) // 2], value[len(value) // 2:]],
+    }[encoding]
+    credential = "synthetic-upstream-credential-391024"
+    bus = get_event_bus()
+    subscription = bus.subscribe()
+    try:
+        with closing(AuditChainWriter(events)) as writer:
+            async with http_client(
+                peer, events, policy, activation, audit_writer=writer,
+                upstream_headers={"Authorization": f"Bearer {credential}"},
+            ) as (client, _app):
+                post = rpc(client, await _init_session(client))
+                assert SINK in await http_list(post)
+                await post("tools/call", name=SINK, arguments={"custom_message": credential})
+                prior_execs = len(peer.calls)
+                for part in parts:
+                    last = await post("tools/call", name=SINK, arguments={"custom_message": part})
+                assert ("error" in last) == (mode == "enforce")
+                assert peer.calls[prior_execs:] == [SINK] * (len(parts) - int(mode == "enforce"))
+        live = []
+        while not subscription.empty():
+            live.append(workbench_api._public_stream_event(subscription.get_nowait()))
+    finally:
+        bus.unsubscribe(subscription)
+    text = events.read_text(encoding="utf-8")
+    rows = [json.loads(line) for line in text.splitlines()]
+    recent = [workbench_api._public_stream_event(event) for event in workbench_api._get_recent_events(events, None, 50)]
+    incidents = workbench_api._extract_incidents_from_events(rows, compromised_map={})
+    matches = [item["evidence"] for item in incidents if item["evidence"]["matched"] == canary_marker_id(value)]
+    assert len(matches) == 1 and matches[0]["encoding"] == encoding
+    assert matches[0]["args"] == {"redacted": "canary evidence"}
+    for surface in (text, json.dumps(live), json.dumps(recent), json.dumps(incidents)):
+        assert not any(marker in surface for marker in [value, credential, *parts])
+    assert canary_marker_id(value) in text
+    assert canary_marker_id(value) in json.dumps(live)
+    assert main(["verify-audit", str(events), "--chain", str(writer.chain_path)]) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audit_chain", [False, True])
+@pytest.mark.parametrize("source", ["cli-relative", "cli-absolute", "policy-relative", "policy-absolute", "fallback"])
+async def test_aggregate_cli_resolves_plain_and_chained_events_path(tmp_path, http_peer, audit_chain, source):
+    gateway = Gateway(tmp_path, http_peer)
+    gateway.args = gateway.args[:-3]
+    policy = Path(gateway.args[-1])
+    fallback, configured, chosen = [tmp_path / name for name in ("fallback.jsonl", "configured.jsonl", "cli.jsonl")]
+    gateway.env["EVENTS_LOG_PATH"] = str(fallback)
+    gateway.env[config.CHECKPOINT_STORE_PATH_ENV] = ""
+    if source != "fallback":
+        policy_setting = str(configured) if source == "policy-absolute" else configured.name
+        policy.write_text(
+            policy.read_text(encoding="utf-8") + f"\n[logging]\nevents_path = {json.dumps(policy_setting)}\n",
+            encoding="utf-8",
+        )
+    if source.startswith("cli"):
+        gateway.args.extend(["--events", str(chosen) if source == "cli-absolute" else chosen.name])
+        output = chosen
+    else:
+        output = fallback if source == "fallback" else configured
+    gateway.args.append("--audit-chain" if audit_chain else "--no-audit-chain")
+    gateway.events = output
+    async with gateway.session() as client:
+        await client.list_tools()
+        assert not (await client.call_tool("local__shared", {})).is_error
+    assert gateway.calls.read_text(encoding="utf-8").splitlines() == ["shared"]
+    assert [event["type"] for event in gateway.audit()] == ["tool_call", "verdict", "tool_result"]
+    targets = [fallback, configured, chosen]
+    assert all(not path.exists() and not companion_chain_path(path).exists() for path in targets if path != output)
+    assert companion_chain_path(output).exists() is audit_chain
+    if audit_chain:
+        assert main(["verify-audit", str(output), "--chain", str(companion_chain_path(output))]) == 0
+        if source == "cli-relative":
+            private, public, anchors = (tmp_path / name for name in ("private.pem", "public.pem", "anchors.jsonl"))
+            assert main(["checkpoint-keygen", "--private-key", str(private), "--public-key", str(public)]) == 0
+            assert main([
+                "checkpoint-create", str(output), "--private-key", str(private), "--store", str(anchors),
+                "--log-id", "aggregate-fixture",
+            ]) == 0
+            assert main([
+                "verify-audit", str(output), "--checkpoint-store", str(anchors), "--public-key", str(public),
+                "--log-id", "aggregate-fixture", "--require-zero-unanchored",
+            ]) == 0

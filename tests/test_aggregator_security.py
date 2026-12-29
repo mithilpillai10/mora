@@ -16,7 +16,7 @@ import mcp_types as types
 import pytest
 
 from detect import ml
-from detect.canaries import _OUTBOUND_SPLIT_WINDOW, _is_outbound_call, scan_canary
+from detect.canaries import _OUTBOUND_SPLIT_WINDOW, _is_outbound_call, canary_marker_id, scan_canary
 from fixtures.aggregator_http_server import SyntheticHttpServer
 from logger import _get_schema
 from models import ToolCall, Verdict
@@ -811,7 +811,8 @@ async def test_aggregate_audit_omits_request_and_result_material(
                          result_text, result_error, invalid_result, unknown_route)
     records = h.audit()
     assert {row["verdict"]["reason"] for row in records if row["type"] == "verdict"} == {
-        "checks_passed", "invalid_destination", "protected_credentials", "canary_detected", "route_unavailable",
+        "checks_passed", "invalid_destination", "protected_credentials",
+        f"Canary token detected in args: {canary_marker_id(CANARY)} (plaintext)", "route_unavailable",
     }
     assert {row["aggregate"]["outcome"] for row in records if row["type"] == "tool_result"} == {
         "complete", "blocked", "upstream_tool_error", "aggregate result inspection or delivery failed",

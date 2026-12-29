@@ -131,7 +131,26 @@ function hasCurrentValidPreview(state: BehaviorPolicyReviewState): boolean {
 export type ValidateExecutor = (payload: {
   format: PolicyEditorFormat;
   content: string;
+  source_free_draft?: true;
 }) => Promise<BehaviorPolicyValidateResponse>;
+
+function draftValidationOptions(doc: BehaviorPolicyDoc | null): { source_free_draft?: true } {
+  return doc && !doc.source ? { source_free_draft: true } : {};
+}
+
+export function behaviorPolicyStartupCommands(
+  artifact: ReviewedPolicyArtifact, filename: string, preferAggregate: boolean,
+): string {
+  const serverIds = artifact.json.servers.map((server) => server.server_id);
+  const flags = `--behavior-policy ${filename}`;
+  const pin = `--behavior-policy-sha256 ${artifact.artifact_sha256}`;
+  if (preferAggregate || serverIds.length > 1) {
+    const config = "--aggregator aggregator.toml --policy policy.toml";
+    return `mora validate-policy ${flags} ${config} --json\nmora ${config} --dedicated-workflow ${flags} ${pin}`;
+  }
+  const scope = `--server-id ${serverIds[0]}`;
+  return `mora validate-policy ${flags} ${scope} --policy policy.toml --json\nmora --policy policy.toml ${flags} ${scope} ${pin}`;
+}
 
 /**
  * Pure coordinator for the behavioral policy review lifecycle.
@@ -503,7 +522,7 @@ export function createBehaviorPolicyReviewCoordinator(options?: {
     emit();
 
     try {
-      const response = await executeValidate({ format, content });
+      const response = await executeValidate({ format, content, ...draftValidationOptions(state.draftDoc) });
       if (ticket !== requestSeq || rev !== state.revision) {
         return { stale: true, ok: false };
       }
@@ -597,13 +616,13 @@ export function createBehaviorPolicyReviewCoordinator(options?: {
     };
     emit();
     try {
-      const response = await execute({ format, content });
+      const response = await execute({ format, content, ...draftValidationOptions(state.draftDoc) });
       if (ticket !== requestSeq || rev !== state.revision) {
         return { stale: true, ok: false };
       }
       // Keep draftDoc synced only when staying in Structured mode (raw edits remain verbatim).
       const nextDraft =
-        state.editorMode === "structured" && response.valid && response.normalized?.json
+        response.valid && response.normalized?.json
           ? cloneDoc(response.normalized.json)
           : state.draftDoc;
       state = {
@@ -737,7 +756,7 @@ export function createBehaviorPolicyReviewCoordinator(options?: {
       };
       if (trimmedNotes) reviewPayload.notes = trimmedNotes;
 
-      const response = await execute({ format, content, review: reviewPayload });
+      const response = await execute({ format, content, review: reviewPayload, ...draftValidationOptions(state.draftDoc) });
       if (
         reqTicket !== requestSeq ||
         cTicket !== confirmSeq ||

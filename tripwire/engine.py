@@ -26,7 +26,10 @@ import uuid
 import mcp.types as types
 
 import config
-from detect.canaries import _OUTBOUND_SPLIT_WINDOW, _is_blocked_call, _is_outbound_call, scan_canary
+from detect.canaries import (
+    _OUTBOUND_SPLIT_WINDOW, _is_blocked_call, _is_outbound_call, canary_match_reason,
+    mask_canary_arguments, scan_canary,
+)
 from detect.decoys import is_decoy
 from detect.rules import (
     _numeric_cap_verdict,
@@ -120,6 +123,7 @@ _AGGREGATE_RESULT_OUTCOMES = frozenset({
     "upstream_tool_error",
     "cancelled_after_dispatch",
     "cancelled_before_dispatch",
+    "handoff_rejected_after_admission",
     "aggregate result inspection or delivery failed",
 })
 _AGGREGATE_DETECTOR_REASONS = {
@@ -2930,6 +2934,12 @@ class SessionEngine:
 
     def emit(self, event: dict[str, Any], *, extra_credentials: Collection[str] = ()) -> None:
         """Emit an MCP08 schema-validated audit event with redaction."""
+        if isinstance(event.get("args"), dict):
+            policy_tokens = getattr(self.policy, "canaries", None)
+            tokens = frozenset(config.CANARY_TOKENS if policy_tokens is None else policy_tokens)
+            masked_args = mask_canary_arguments(event["args"], tokens)
+            if masked_args is not event["args"]:
+                event = {**event, "args": masked_args}
         if "aggregate" in event:
             event = self._sanitize_aggregate_audit(event)
         all_creds = self.credentials | frozenset(extra_credentials)
@@ -2961,7 +2971,13 @@ class SessionEngine:
                 detector, "security_decision",
             )
             if type(reason) is str and action != "allow":
-                if detector == "none" and reason in _AGGREGATE_ADMISSION_REASONS:
+                marker = re.fullmatch(
+                    r"(Canary token detected in args: canary-[0-9a-f]{16} \([a-z0-9-]+\))"
+                    r"(?: \(monitor mode: not enforced\))?", reason,
+                ) if detector == "canary" else None
+                if marker is not None:
+                    category = marker.group(1)
+                elif detector == "none" and reason in _AGGREGATE_ADMISSION_REASONS:
                     category = _AGGREGATE_ADMISSION_REASONS[reason]
                 else:
                     for prefix, label in _AGGREGATE_DETECTOR_REASONS.get(detector, ()):
@@ -4366,6 +4382,7 @@ class SessionEngine:
         reviewed_ingress_pending: bool = False,
         input_responses: Mapping[str, Any] | None = None,
         defer_admission: bool = False,
+        admission_denial: Verdict | None = None,
     ) -> CallEvaluation:
         """Evaluate a ``tools/call`` across Stages 0A, 0B, 1A, 1B, and 2 + MCP08."""
         pol = policy if policy is not None else self.policy
@@ -4432,11 +4449,8 @@ class SessionEngine:
                 tool_call_event["task"] = call_task
             if delegation_meta is not None:
                 tool_call_event["delegation"] = delegation_meta
-            self.emit(tool_call_event, extra_credentials=extra_credentials)
-
             def record_call(*, blocked: bool = False) -> None:
-                if blocked:
-                    call.was_blocked = True
+                call.was_blocked = blocked
                 if input_responses is not None:
                     call.args = history_args
                     call.aggregate_outbound = True  # Include this request in the split-canary window.
@@ -4452,8 +4466,13 @@ class SessionEngine:
                     self._histories.setdefault(session_id, []).append(call)
                 self._enforce_history_budget(history, aggregate=aggregate is not None)
 
+            try:
+                self.emit(tool_call_event, extra_credentials=extra_credentials)
+            except Exception:
+                record_call(blocked=True)
+                raise
+
             def finish(verdict: Verdict, should_forward: bool) -> None:
-                record_call(blocked=not should_forward)
                 verdict_event: dict[str, Any] = {
                     "session_id": session_id,
                     "scenario_id": self.scenario_id,
@@ -4468,7 +4487,13 @@ class SessionEngine:
                     verdict_event["aggregate"] = dict(aggregate.audit)
                 if policy_attribution is not None:
                     verdict_event["policy"] = policy_attribution
-                self.emit(verdict_event, extra_credentials=extra_credentials)
+                try:
+                    self.emit(verdict_event, extra_credentials=extra_credentials)
+                except Exception:
+                    record_call(blocked=True)
+                    raise
+                # Aggregate history becomes eligible only when the transport accepts it.
+                record_call(blocked=not should_forward or (aggregate is not None and defer_admission))
                 if not should_forward:
                     log.warning(
                         "BLOCKED %s by %s: %s",
@@ -4480,6 +4505,9 @@ class SessionEngine:
             def _record_and_emit_block(verdict: Verdict) -> CallEvaluation:
                 finish(verdict, False)
                 return CallEvaluation(verdict=verdict, should_forward=False, call=call, history=history)
+
+            if admission_denial is not None:
+                return _record_and_emit_block(admission_denial)
 
             # Stage 0A: Quarantined or rug-pulled tools are never forwarded (even in monitor mode).
             if aggregate is not None:
@@ -4726,7 +4754,7 @@ class SessionEngine:
                             verdict = Verdict(
                                 action="block",
                                 detector="canary",
-                                reason=f"Canary token detected in args: {canary_scan.match}",
+                                reason=canary_match_reason(canary_scan.match),
                                 score=1.0,
                             )
                             break
@@ -4818,12 +4846,9 @@ class SessionEngine:
                 def finalize_admission(denial: Verdict | None) -> None:
                     nonlocal policy_attribution
                     with self._lock:
-                        policy_attribution = self.single_behavior_attribution(call.name)
-                        try:
-                            finish(denial if denial is not None else verdict, denial is None)
-                        except Exception:
-                            call.was_blocked = True
-                            raise
+                        if aggregate is None:
+                            policy_attribution = self.single_behavior_attribution(call.name)
+                        finish(denial if denial is not None else verdict, denial is None)
 
                 return CallEvaluation(verdict, should_forward, call, history, finalize_admission)
 
@@ -5251,7 +5276,7 @@ class SessionEngine:
                         verdict = Verdict(
                             action="block",
                             detector="canary",
-                            reason=f"Canary token detected in args: {canary_scan.match}",
+                            reason=canary_match_reason(canary_scan.match),
                             score=1.0,
                         )
                     elif canary_scan.incomplete:
@@ -5287,18 +5312,24 @@ class SessionEngine:
                         behavior_server=behavior_server, behavior_tool=behavior_tool, outbound=True,
                     )
                     cap = behavior_tool.tainted_numeric_cap if behavior_tool is not None else None
+                    caps = [self.profile.tainted_numeric_caps[target_name]] if (
+                        self.profile is not None and target_name in self.profile.tainted_numeric_caps
+                    ) else []
+                    if cap is not None:
+                        caps.append((cap.arg, cap.max))
                     taint_tools = self.profile.untrusted_ingress_tools if self.profile is not None else {"fetch_url"}
-                    if cap is not None and (self.tainted or any(entry.name in taint_tools for entry in effective_history)):
+                    if caps and (self.tainted or any(entry.name in taint_tools for entry in effective_history)):
                         nodes = [input_responses]
-                        while nodes:
+                        while nodes and reviewed_verdict.action == "allow":
                             node = nodes.pop()
                             if isinstance(node, Mapping):
-                                if cap.arg in node:
-                                    amount_call = ToolCall(target_name, {cap.arg: node[cap.arg]}, session_id, self.task)
-                                    cap_verdict = _numeric_cap_verdict(amount_call, cap.arg, cap.max)
+                                for arg, maximum in caps:
+                                    if arg not in node:
+                                        continue
+                                    amount_call = ToolCall(target_name, {arg: node[arg]}, session_id, self.task)
+                                    cap_verdict = _numeric_cap_verdict(amount_call, arg, maximum)
                                     if cap_verdict is not None:
-                                        if reviewed_verdict.action == "allow":
-                                            reviewed_verdict = cap_verdict
+                                        reviewed_verdict = cap_verdict
                                         break
                                 nodes.extend(node.values())
                             elif isinstance(node, list):

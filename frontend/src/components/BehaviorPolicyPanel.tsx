@@ -11,6 +11,7 @@ import type {
 import type { BehaviorToolRole } from "../types/workbench";
 import {
   MAX_BEHAVIOR_POLICY_BYTES,
+  behaviorPolicyStartupCommands,
   utf8ByteLength,
 } from "../utils/behaviorPolicyReview";
 import type {
@@ -213,6 +214,7 @@ export function BehaviorPolicyPanel({
       ((validationCurrent &&
         validation?.valid &&
         validation.state === "candidate" &&
+        validation.normalized?.json.source &&
         validation.normalized?.toml) ||
         (state.isUnmodifiedCandidate && meta?.available && meta.toml)),
   );
@@ -222,6 +224,7 @@ export function BehaviorPolicyPanel({
       validationCurrent &&
       validation?.valid &&
       validation.state === "candidate" &&
+      validation.normalized?.json.source &&
       validation.normalized?.toml
         ? validation.normalized.toml
         : state.isUnmodifiedCandidate
@@ -257,7 +260,7 @@ export function BehaviorPolicyPanel({
     }
   };
 
-  if (!meta && !state.rawMode) {
+  if (!meta && !state.initialized) {
     return null;
   }
 
@@ -311,6 +314,8 @@ export function BehaviorPolicyPanel({
   ) : validationCurrent && validation?.valid ? (
     validation.state === "reviewed" ? (
       <Chip tone="info">reviewed · offline valid</Chip>
+    ) : currentValidatedDoc && !currentValidatedDoc.source ? (
+      <Chip tone="warn">source-free · review draft</Chip>
     ) : (
       <Chip tone="warn">candidate · non-activatable</Chip>
     )
@@ -705,6 +710,12 @@ export function BehaviorPolicyPanel({
             }
             onChange={(e) => onSetRawText(e.target.value)}
           />
+          {draft && !draft.source && (
+            <small className="muted">
+              To edit this source-free import in Raw, set its state to candidate and remove its review section.
+              Validate the draft and confirm a fresh review to export it.
+            </small>
+          )}
         </div>
       )}
 
@@ -944,13 +955,10 @@ export function BehaviorPolicyPanel({
               <strong>artifact_digest</strong> hex (not <code>policy_digest</code>):
             </small>
             <CodeViewer
-              text={
-                idPrefix === "agg"
-                  ? `mora validate-policy --behavior-policy ${cliFilename} --aggregator aggregator.toml --policy policy.toml --json\n` +
-                    `mora --aggregator aggregator.toml --policy policy.toml --dedicated-workflow --behavior-policy ${cliFilename} --behavior-policy-sha256 ${confirmedArtifact.artifact_sha256}`
-                  : `mora validate-policy --behavior-policy ${cliFilename} --policy policy.toml --json\n` +
-                    `mora --policy policy.toml --behavior-policy ${cliFilename} --behavior-policy-sha256 ${confirmedArtifact.artifact_sha256}`
-              }
+              text={behaviorPolicyStartupCommands(
+                confirmedArtifact, cliFilename,
+                idPrefix === "agg" && confirmedArtifact.json.source?.origin === "aggregate_manifest_audit",
+              )}
               language="text"
               label="CLI validation and trusted-host startup commands"
             />

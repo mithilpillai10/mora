@@ -283,6 +283,7 @@ class AggregatorTransport:
     async def _send_prepared(
         self, prepared: _PreparedCall, args: dict[str, Any] | None, *,
         check_security: Callable[[Any], None] | None = None, on_sent: Callable[[], None] | None = None,
+        admit: Callable[[], None] | None = None,
         commit_dispatch: Callable[[Any, Callable[[], None]], None] | None = None,
         refresh_revocations: Callable[[], None] | None = None,
         check_dispatch_activity: Callable[[], None] | None = None,
@@ -325,7 +326,7 @@ class AggregatorTransport:
             if not ready:
                 return
 
-            def dispatch() -> None:
+            def revalidate() -> None:
                 # Finish revocation I/O and the route lookup before sampling
                 # either deadline for the handoff. Expiration is observed even
                 # if delegation denies, so a clock rollback cannot revive a grant.
@@ -338,6 +339,13 @@ class AggregatorTransport:
                 finally:
                     check_deadlines()
                 check_route(current_route)
+
+            def dispatch() -> None:
+                revalidate()
+                if admit is not None:
+                    admit()
+                    # An audit write can take time. Keep the transport fence at handoff.
+                    revalidate()
                 if handoff is not None:
                     handoff()
                 if not prepared.reusable:

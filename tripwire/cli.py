@@ -1246,10 +1246,7 @@ def _run_aggregate_stdio(args: argparse.Namespace) -> int:
         events_path = Path(policy.events_path or config.EVENTS_LOG_PATH)
         writer = _gateway_audit_writer(events_path, audit_chain=_resolve_audit_chain_enabled(policy))
         try:
-            if activation is None:
-                anyio.run(run_aggregate_client, aggregate, policy, writer)
-            else:
-                anyio.run(run_aggregate_client, aggregate, policy, writer, activation)
+            anyio.run(run_aggregate_client, aggregate, policy, writer, activation, events_path)
         finally:
             if writer is not None:
                 writer.close()

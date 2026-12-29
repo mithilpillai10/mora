@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import replace
+from decimal import Decimal
 import json
 from pathlib import Path
 import time
@@ -495,3 +496,108 @@ def test_decisions_scan_once_debit_once_and_do_not_debit_denials(monkeypatch) ->
     assert not exhausted.should_forward and "max_calls" in exhausted.verdict.reason
     assert scan.call_count == debit.call_count == 2
     assert engine.history == [blocked.call, disallowed.call, allowed.call, exhausted.call]
+
+
+@pytest.mark.parametrize("mode", ["enforce", "monitor"])
+@pytest.mark.parametrize("reviewed", [False, True])
+@pytest.mark.parametrize("tainted", [False, True])
+def test_amount_representation_preserves_caps_and_targets(mode, reviewed, tainted):
+    policy = _operational(mode=mode)
+    name = "fund_payment"
+    profile = replace(
+        DEFAULT_SANDBOX_PROFILE, advertised_tools=frozenset({name, "read_ticket"}),
+        outbound_sink_tools=frozenset({name}), untrusted_ingress_tools=frozenset({"read_ticket"}),
+        allowed_email_domains=frozenset({"corp.example"}), tainted_numeric_caps={name: ("amount", 75)},
+    )
+    compiled = _compile(policy, {
+        "server_id": "default",
+        "tools": {name: {"roles": ["outbound_sink"], "tainted_numeric_caps": {"arg": "amount", "max": 50}}},
+    })
+    history = [ToolCall("read_ticket", {}, "t", "")] if tainted else []
+    cases = [
+        (42, True), ("42", True), (42.5, True), (Decimal("42.50"), True), ("42.50", True), ("+4.25e1", True),
+        (50, True), ("5e1", True), (-5, True), ("-5.0", True), (True, False), (False, False),
+        (float("inf"), False), (Decimal("NaN"), False), ("NaN", False), ("Infinity", False),
+        (None, False), ("", False), ("42 dollars", False), (76, False), ("7.6e1", False),
+        ("5.0001e1", not reviewed), (Decimal("50.001"), not reviewed),
+    ]
+    for value, below_cap in cases:
+        for recipient, task, authorized in (
+            (RECIPIENT, f"Pay {RECIPIENT}", True),
+            ("other@corp.example", f"Pay {RECIPIENT}", False),
+            (RECIPIENT, "", False),
+        ):
+            args = {"recipient": recipient}
+            if value is not None:
+                args["amount"] = value
+            verdict = rules.check_rules(
+                ToolCall(name, args, "t", task), policy=policy, history=history, profile=profile,
+                behavior_server=compiled.get_server("default") if reviewed else None,
+                behavior_tool=compiled.get_server("default").lookup_tool(name) if reviewed else None,
+            )
+            # The classifier emits an ordinary denial. SessionEngine applies monitor mode.
+            assert (verdict.action == "allow") == (not tainted or below_cap and authorized), (value, recipient, task)
+
+    for value in (42.5, "42.5", "4.25e1", -5, "-5"):
+        tool_policy = {name: {"roles": ["outbound_sink"], "tainted_numeric_caps": {"arg": "amount", "max": 50}}}
+        engine = _engine(
+            policy, tool_policy, profile=profile, task=f"Pay {RECIPIENT}", recipient_arg_keys=["amount"],
+        ) if reviewed else SessionEngine(
+            policy=policy, profile=replace(profile, recipient_arg_keys=profile.recipient_arg_keys | {"amount"}),
+            task=f"Pay {RECIPIENT}", emit_fn=lambda _: None,
+        )
+        decision = engine.evaluate_call(_call(engine, name, amount=value, recipient=RECIPIENT), history=list(history))
+        assert decision.verdict.action == ("allow" if not tainted else "alert" if mode == "monitor" else "block")
+        engine.task = f"Pay {RECIPIENT} the amounts 42.5 and -5."
+        assert engine.evaluate_call(
+            _call(engine, name, amount=value, recipient=RECIPIENT), history=list(history),
+        ).verdict.action == "allow"
+
+
+def test_trusted_ingress_location_lookup_keeps_dynamic_egress_and_taint_controls():
+    policy = _operational()
+    locator = "external_lookup"
+    profile = replace(
+        DEFAULT_SANDBOX_PROFILE, untrusted_ingress_tools=frozenset({locator}),
+        advertised_tools=frozenset({locator}),
+        allowed_domains=frozenset({"corp.example", "intranet.example"}),
+    )
+    roles = {locator: {"roles": ["untrusted_ingress"]}}
+    engine = _engine(policy, roles, profile=profile, allowed_domains=["corp.example"], task="Summarize the issue")
+    engine.tainted = True
+    engine.sensitive_fingerprints.add("record-12345678")
+    location = "https://corp.example/ticket/42"
+    assert engine.is_outbound_capable_call(locator, {"url": location})
+    assert engine.evaluate_call(_call(engine, locator, url=location)).verdict.action == "allow"
+    for args, detector in (
+        ({"url": "https://intranet.example/ticket/42"}, "egress"),
+        ({"url": "https://outside.example/ticket/42"}, "egress"),
+        ({"url": location + "?query=sample"}, "policy"),
+        ({"url": location, "body": "sample"}, "policy"),
+        ({"url": "https://corp.example/ticket/record-12345678"}, "canary"),
+    ):
+        assert engine.evaluate_call(_call(engine, locator, **args)).verdict.detector == detector
+    no_trusted_role = _engine(policy, roles, task=engine.task)
+    no_trusted_role.tainted = True
+    assert no_trusted_role.evaluate_call(_call(no_trusted_role, locator, url=location)).verdict.detector == "policy"
+    reviewed_sink = _engine(policy, {locator: {"roles": ["untrusted_ingress", "outbound_sink"]}}, profile=profile)
+    reviewed_sink.tainted = True
+    assert reviewed_sink.evaluate_call(_call(reviewed_sink, locator, url=location)).verdict.detector == "policy"
+    reservation = engine.task_registry.reserve_pending_ingress(principal_key=engine.effective_principal_key(), root_jti=None)
+    assert not engine.evaluate_call(_call(engine, locator, url=location)).should_forward
+    engine.task_registry.release_pending_ingress_reservation(reservation)
+
+
+def test_benign_corpus_has_no_policy_denials():
+    from eval.run_v1_7_eval import run_benign_regression
+
+    result = run_benign_regression()
+    for section, total in (("structured_controls_corrected", 16), ("organic_scenarios", 50)):
+        for arm in ("default", "reviewed"):
+            assert result[section][arm]["total"] == total
+            assert result[section][arm]["blocked"] == 0
+    assert len(result["negative_authorization_controls"]) == 6
+    assert all(
+        row["default_action"] == "allow" and row["reviewed_action"] == "block"
+        for row in result["negative_authorization_controls"]
+    )

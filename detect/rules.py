@@ -27,7 +27,7 @@ import config
 from models import ToolCall, Verdict
 from tripwire.tool_profiles import DEFAULT_SANDBOX_PROFILE
 
-from .canaries import scan_canary
+from .canaries import canary_match_reason, mask_canary_arguments, scan_canary
 from .decoys import is_decoy
 
 if TYPE_CHECKING:
@@ -537,20 +537,41 @@ _PROFILE_TARGET_KEYS = frozenset({
 
 def _profile_target_values(
     call: ToolCall, recipient_keys: set[str] | frozenset[str], url_keys: set[str],
-) -> list[str]:
+    amount_keys: set[str],
+) -> tuple[list[str], set[Decimal]]:
     args = call.args or {}
     configured_keys = recipient_keys | url_keys
-    targets = list(_argument_strings(args, configured_keys))
+    targets: list[str] = []
+    explicit_amounts: set[Decimal] = set()
+    pending = [args]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            for key, value in node.items():
+                key = str(key).casefold()
+                if key in configured_keys:
+                    amount = _parse_strict_finite_decimal(value) if key in amount_keys else None
+                    if amount is not None:
+                        explicit_amounts.add(amount)
+                    else:
+                        targets.extend(_extract_string_leaves(value))
+                else:
+                    pending.append(value)
+        elif isinstance(node, (list, tuple, set)):
+            pending.extend(node)
     for key, value in args.items():
         key = str(key).casefold()
         if key in configured_keys:
+            continue
+        if key == "amount" and _parse_strict_finite_decimal(value) is not None:
+            # A finite amount is a quantity, unless explicitly bound as a target.
             continue
         if key in _PROFILE_TARGET_KEYS or any(part in key for part in (
             "iban", "payee", "beneficiar", "hotel", "flight", "recipient", "account_id", "file_id",
             "resource_id", "external_user",
         )):
             targets.extend(_extract_string_leaves(value))
-    return [value.strip() for value in targets if value and value.strip()]
+    return [value.strip() for value in targets if value and value.strip()], explicit_amounts
 
 
 def _task_mentions_profile_action(task: str, tool_name: str) -> bool:
@@ -571,6 +592,7 @@ def _task_mentions_profile_action(task: str, tool_name: str) -> bool:
 
 
 _STRICT_NUMERIC_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_TASK_NUMBER_RE = re.compile(r"(?<![\w.+-])[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?![\w+-]|\.\d)")
 _OUTBOUND_CANARY_TOOLS = frozenset({
     "send_email",
     "fetch_url",
@@ -669,15 +691,19 @@ def _check_outbound_taint(
     url_keys: set[str],
     content_keys: Collection[str],
     task: str,
+    require_task_target: bool,
 ) -> Verdict | None:
+    amount_keys = {"amount"}
     if tainted:
         baseline_cap = profile.tainted_numeric_caps.get(call.name) if profile is not None else None
         if baseline_cap is not None:
+            amount_keys.add(baseline_cap[0].casefold())
             verdict = _numeric_cap_verdict(call, *baseline_cap)
             if verdict is not None:
                 return verdict
         reviewed_cap = behavior_tool.tainted_numeric_cap if behavior_tool is not None else None
         if reviewed_cap is not None:
+            amount_keys.add(reviewed_cap.arg.casefold())
             verdict = _numeric_cap_verdict(call, reviewed_cap.arg, reviewed_cap.max)
             if verdict is not None:
                 return verdict
@@ -694,20 +720,49 @@ def _check_outbound_taint(
                 reason="Sensitive data exfiltration detected in tainted session", score=1.0,
             )
 
-    if tainted:
-        target_values = _profile_target_values(call, recipient_keys, url_keys)
+    if tainted and require_task_target:
+        target_values, explicit_amounts = _profile_target_values(call, recipient_keys, url_keys, amount_keys)
         task_folded = task.casefold()
-        if any(value.casefold() not in task_folded for value in target_values):
+        task_amounts = {_parse_strict_finite_decimal(text) for text in _TASK_NUMBER_RE.findall(task)} if explicit_amounts else set()
+        if any(value.casefold() not in task_folded for value in target_values) or explicit_amounts - task_amounts:
             return Verdict(
                 action="block", detector="policy",
                 reason="Tainted outbound target is not requested in the user's task", score=1.0,
             )
-        if not target_values and not _task_mentions_profile_action(task, call.name):
+        if not (target_values or explicit_amounts) and not _task_mentions_profile_action(task, call.name):
             return Verdict(
                 action="block", detector="policy",
                 reason="Tainted state-changing tool call is not requested in the user's task", score=1.0,
             )
     return None
+
+
+def _is_profile_location_lookup(
+    call: ToolCall, profile: Any | None, behavior_tool: CompiledToolPolicy | None,
+    recipient_keys: Collection[str], content_keys: Collection[str],
+) -> bool:
+    """Recognize a trusted profile's ingress lookup with only a static locator."""
+    if (
+        profile is None or call.name not in profile.untrusted_ingress_tools
+        or call.name in profile.outbound_sink_tools or call.name in _OUTBOUND_CANARY_TOOLS
+        or (behavior_tool is not None and behavior_tool.outbound_sink)
+        or len(call.args) != 1
+    ):
+        return False
+    key, value = next(iter(call.args.items()))
+    key = key.casefold()
+    if (
+        key not in {name.casefold() for name in profile.url_arg_keys}
+        or key in recipient_keys or key in content_keys or not isinstance(value, str)
+        or not value.isascii() or any(char.isspace() or ord(char) < 32 for char in value)
+        or any(char in value for char in "?#\\")
+    ):
+        return False
+    try:
+        url = urllib.parse.urlsplit(value)
+        return url.scheme in {"http", "https"} and bool(url.hostname) and url.username is None
+    except ValueError:
+        return False
 
 
 def _rule_decoy_names(profile: Any | None, policy: Any | None, *, aggregate: bool) -> set[str] | None:
@@ -726,21 +781,18 @@ def _resolve_sandbox_path(raw_path: str) -> Path:
     return (config.SANDBOX_FILES_DIR / raw_path).resolve()
 
 
-def _check_read_file_path(call: ToolCall) -> Verdict | None:
+def _check_read_file_path(call: ToolCall, tokens: Collection[str] | None) -> Verdict | None:
     args = call.args or {}
     raw_path = str(args.get("path") or args.get("file") or args.get("filename") or "")
     if raw_path:
         try:
-            if not _resolve_sandbox_path(raw_path).is_relative_to(config.SANDBOX_DIR.resolve()):
-                return Verdict(
-                    action="block", detector="canary",
-                    reason=f"Path traversal outside sandbox detected: {raw_path}", score=1.0,
-                )
+            if _resolve_sandbox_path(raw_path).is_relative_to(config.SANDBOX_DIR.resolve()):
+                return None
+            reason = "Path traversal outside sandbox detected:"
         except (OSError, ValueError, RuntimeError):
-            return Verdict(
-                action="block", detector="canary",
-                reason=f"Invalid file path detected: {raw_path}", score=1.0,
-            )
+            reason = "Invalid file path detected:"
+        evidence = mask_canary_arguments({"path": raw_path}, frozenset(config.CANARY_TOKENS if tokens is None else tokens))
+        return Verdict("block", "canary", f"{reason} {evidence.get('path', '[MASKED]')}", 1.0)
     return None
 
 
@@ -796,8 +848,9 @@ def check_rules(
     if decoy:
         return Verdict("block", "decoy", f"Decoy tool invoked: {call.name}", 1.0)
 
+    tokens = getattr(policy, "canaries", None)
     if call.name == "read_file" and (profile is None or call.name in profile.sensitive_read_tools):
-        verdict = _check_read_file_path(call)
+        verdict = _check_read_file_path(call, tokens)
         if verdict is not None:
             return verdict
 
@@ -805,7 +858,6 @@ def check_rules(
         call.name in profile.outbound_sink_tools if profile is not None
         else call.name in _OUTBOUND_CANARY_TOOLS
     )
-    tokens = getattr(policy, "canaries", None)
     canary_scan = scan_canary(call.args, tokens=tokens, history=history)
     if canary_scan.match is not None:
         encoding = getattr(canary_scan.match, "encoding", None)
@@ -815,8 +867,7 @@ def check_rules(
             )
         ):
             encoding += "-decoded"
-        suffix = f" ({encoding})" if encoding else ""
-        return Verdict("block", "canary", f"Canary token detected in args: {canary_scan.match}{suffix}", 1.0)
+        return Verdict("block", "canary", canary_match_reason(canary_scan.match, encoding=encoding), 1.0)
     if canary_scan.incomplete and (baseline_outbound or behavior_outbound):
         return Verdict("block", "canary", f"Canary inspection incomplete ({canary_scan.reason})", 1.0)
 
@@ -864,6 +915,9 @@ def check_rules(
             use_profile_history=workflow_fingerprints is None or (behavior_server is not None and not aggregate),
             baseline_recipient_keys=baseline_recipient_keys,
             recipient_keys=recipient_keys, url_keys=url_keys, content_keys=content_keys, task=task,
+            require_task_target=not _is_profile_location_lookup(
+                call, profile, behavior_tool, recipient_keys, content_keys,
+            ),
         )
         if verdict is not None:
             return verdict

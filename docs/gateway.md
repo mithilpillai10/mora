@@ -89,6 +89,10 @@ CLI flags can override policy settings at runtime:
 `pip install -e .` installs both the `mora` and `tripwire` command aliases.
 Set `TRIPWIRE_PASSTHROUGH_ENV` to a comma-separated list of environment variable names to opt in to forwarding their values. For example, set it to `GITHUB_PERSONAL_ACCESS_TOKEN` when launching the GitHub server with Docker’s `-e GITHUB_PERSONAL_ACCESS_TOKEN` flag. Keep the token in the parent environment. Explicit `[downstream.env]` entries take precedence. Mora masks the selected credentials in event logs and MCP responses.
 
+Use only synthetic, nonsecret values for canary tokens. Admission verdicts identify a matched marker by a stable hash-derived identifier and its detected encoding. Tool-call evidence omits arguments when the evidence scan detects a marker, recognizable fragments, or incomplete inspection. Detection still uses the full arguments and the eligible outbound history.
+
+Treat event files, streams, and incident exports as sensitive. They can contain task text, other argument data and short marker fragments. Restrict access and retention accordingly. Previously written logs keep their original contents, including markers in older ledgers.
+
 ### Signed audit checkpoints
 
 Set `audit_chain = true` under `[logging]` or pass `--audit-chain` when launching the gateway. Start with a new event path and process an MCP session to produce the JSONL ledger and its hash-chain sidecar. The examples below use `logs/gateway_events.jsonl` relative to your shell.

@@ -356,6 +356,35 @@ class SecuredAggregateWorkflow:
         verified = None
         pending_ingress = False
         delegation_audit = None
+        finalize_admission = None
+        evaluation_started = False
+        admission_committed = False
+        scope = None
+
+        def finish_admission(denial: Verdict | None) -> None:
+            nonlocal finalize_admission, admission_committed
+            if finalize_admission is None:
+                return
+            finalize, finalize_admission = finalize_admission, None
+            with authority._lock if root_state is not None and authority is not None else nullcontext():
+                finalize(denial)
+            admission_committed = denial is None
+
+        def reject_admission(reason: str) -> None:
+            verdict = Verdict("block", "none", reason)
+            if finalize_admission is not None:
+                finish_admission(verdict)
+            elif not evaluation_started:
+                if scope is not None:
+                    self._engine.evaluate_call(
+                        call, aggregate=scope, extra_credentials=audit_credentials, admission_denial=verdict,
+                    )
+                else:
+                    self._emit(
+                        audit, reason, credentials, kind="verdict", delegation_audit=delegation_audit,
+                        policy_attribution=attribution,
+                    )
+
         authority, principal = self._delegation_authority, self._delegation_principal
         try:
             frozen = self._freeze_arguments(arguments)
@@ -409,14 +438,18 @@ class SecuredAggregateWorkflow:
                     inherited_ingress, inherited_sensitive, _, fingerprints = authority._taint.snapshot(verified.root, now=now)
                     inherited_taint = inherited_ingress or inherited_sensitive
                     delegation_audit["inherited_taint"] = inherited_taint
-                    if outbound and authority._ingress.active_count(verified.root):
-                        raise AggregateDelegationDenied("aggregate delegation ingress pending or changed")
                     ingress_version = root_state.ingress_version
                     scope = replace(
                         scope, root_history=root_state.history, delegation_audit=delegation_audit,
                         inherited_taint=inherited_taint, inherited_fingerprints=fingerprints,
                     )
-                decision = self._engine.evaluate_call(call, aggregate=scope, extra_credentials=audit_credentials)
+                    if outbound and authority._ingress.active_count(verified.root):
+                        raise AggregateDelegationDenied("aggregate delegation ingress pending or changed")
+                evaluation_started = True
+                decision = self._engine.evaluate_call(
+                    call, aggregate=scope, extra_credentials=audit_credentials, defer_admission=prepared is not None,
+                )
+                finalize_admission = decision.finalize_admission
                 if verified is not None and decision.should_forward and (
                     not outbound or sensitive_tool or ingress_tool
                 ):
@@ -434,7 +467,7 @@ class SecuredAggregateWorkflow:
                 raise CatalogRouteError("security evaluation mutated aggregate arguments")
 
             def check_security(wire_arguments: Any) -> None:
-                if not active or _encode_arguments(wire_arguments) != frozen:
+                if not active or admission_committed or _encode_arguments(wire_arguments) != frozen:
                     raise CatalogRouteError("evaluated aggregate arguments changed before dispatch")
                 new_credentials = self._configured_credentials() - credentials
                 if new_credentials and self._engine.redact_payload(
@@ -445,6 +478,14 @@ class SecuredAggregateWorkflow:
             def mark_sent() -> None:
                 nonlocal sent
                 sent = True
+                call.was_blocked = False
+                if root_state is not None:
+                    assert authority is not None
+                    with authority._lock:
+                        for entry in root_state.history.calls:
+                            if entry.aggregate_sequence == call.aggregate_sequence:
+                                entry.was_blocked = False
+                                break
 
             def refresh_revocations() -> None:
                 assert authority is not None and verified is not None
@@ -477,6 +518,7 @@ class SecuredAggregateWorkflow:
 
             result = await self._transport._send_prepared(
                 prepared, json.loads(frozen), check_security=check_security, on_sent=mark_sent,
+                admit=lambda: finish_admission(None),
                 commit_dispatch=commit_dispatch if verified is not None else None,
                 refresh_revocations=refresh_revocations if verified is not None else None,
                 check_dispatch_activity=check_dispatch_activity if verified is not None else None,
@@ -515,6 +557,8 @@ class SecuredAggregateWorkflow:
             )
             return safe
         except anyio.get_cancelled_exc_class():
+            if not admission_committed:
+                reject_admission("Cancelled before forwarding admission")
             self._emit(
                 audit, "cancelled_after_dispatch" if sent else "cancelled_before_dispatch",
                 credentials, delegation_audit=delegation_audit,
@@ -522,17 +566,18 @@ class SecuredAggregateWorkflow:
             raise
         except AggregateDelegationDenied as exc:
             reason = str(exc)
-            self._emit(
-                audit, reason, credentials, kind="verdict", delegation_audit=delegation_audit,
-                policy_attribution=attribution,
-            )
+            if admission_committed:
+                self._emit(audit, "handoff_rejected_after_admission", credentials, delegation_audit=delegation_audit)
+            else:
+                reject_admission(reason)
             return self._error(reason)
         except Exception:
             reason = "aggregate result inspection or delivery failed" if sent else "aggregate call rejected before dispatch"
-            self._emit(
-                audit, reason, credentials, kind="tool_result" if sent else "verdict", delegation_audit=delegation_audit,
-                policy_attribution=attribution,
-            )
+            if admission_committed or sent:
+                outcome = reason if sent else "handoff_rejected_after_admission"
+                self._emit(audit, outcome, credentials, delegation_audit=delegation_audit)
+            else:
+                reject_admission(reason)
             return self._error(reason)
         finally:
             active = False

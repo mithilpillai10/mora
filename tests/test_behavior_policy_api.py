@@ -960,7 +960,7 @@ def test_wb2_real_coordinator_b3_b1_and_combined_matrix(tmp_path: Path, monkeypa
 
     script = r"""
 import assert from 'node:assert/strict';
-import { createBehaviorPolicyReviewCoordinator } from './frontend/src/utils/behaviorPolicyReview.ts';
+import { behaviorPolicyStartupCommands, createBehaviorPolicyReviewCoordinator } from './frontend/src/utils/behaviorPolicyReview.ts';
 
 const BASE = process.argv[1];
 
@@ -1149,6 +1149,54 @@ assert.equal(imp.getState().validation.state, 'reviewed');
 await imp.switchEditorMode('raw', 'toml', validateExec);
 assert.ok(imp.getState().rawText.includes('reviewed_by = "Bob"'));
 
+const handAuthored = structuredClone(bobRes.artifact.json);
+delete handAuthored.source;
+handAuthored.servers[0].server_id = 'stage-a';
+const scopeCandidate = structuredClone(singleAudit.candidate_policy.json);
+scopeCandidate.servers = handAuthored.servers;
+const scoped = await validateExec({ format: 'json', content: JSON.stringify(scopeCandidate) });
+assert.equal(scoped.valid, true);
+handAuthored.review.acknowledged_policy_digest = scoped.policy_digest;
+const sourceFree = createBehaviorPolicyReviewCoordinator();
+await sourceFree.switchEditorMode('raw', 'json', validateExec);
+sourceFree.setRawText(JSON.stringify(handAuthored));
+assert.equal((await sourceFree.runValidate(validateExec)).ok, true);
+assert.equal((await sourceFree.switchEditorMode('structured', undefined, validateExec)).ok, true);
+const previousBlocked = handAuthored.servers[0].tools.send_email.blocked;
+sourceFree.toggleToolBlocked('stage-a', 'send_email');
+assert.equal(sourceFree.canExportConfirmed(), null);
+const draftPreview = await sourceFree.runValidate(validateExec);
+assert.equal(draftPreview.ok, true);
+const normalizedDraft = draftPreview.response.normalized.json;
+assert.equal(normalizedDraft.source, undefined);
+assert.equal(normalizedDraft.review, undefined);
+assert.equal(normalizedDraft.servers[0].tools.send_email.blocked, !previousBlocked);
+assert.notEqual(draftPreview.response.policy_digest, handAuthored.review.acknowledged_policy_digest);
+const strictResult = await validateExec({ format: 'json', content: JSON.stringify(normalizedDraft) });
+assert.equal(strictResult.valid, false);
+assert.equal((await sourceFree.switchEditorMode('raw', 'toml', validateExec)).ok, true);
+assert.equal((await sourceFree.runValidate(validateExec)).ok, true);
+assert.equal((await sourceFree.switchEditorMode('structured', undefined, validateExec)).ok, true);
+sourceFree.setReviewerLabel('Fresh review');
+assert.equal((await sourceFree.runConfirmReview(validateExec)).ok, false);
+sourceFree.setAckChecked(true);
+const fresh = await sourceFree.runConfirmReview(validateExec);
+assert.equal(fresh.ok, true);
+assert.equal(fresh.artifact.json.source, undefined);
+assert.equal(fresh.artifact.json.review.reviewed_by, 'Fresh review');
+assert.equal((await validateExec({ format: 'toml', content: fresh.artifact.toml })).valid, true);
+const customCommands = behaviorPolicyStartupCommands(fresh.artifact, 'reviewed.toml', false);
+assert.equal(customCommands.match(/--server-id stage-a/g).length, 2);
+const defaultReview = await validateExec({
+  format: 'json', content: JSON.stringify(singleAudit.candidate_policy.json),
+  review: { reviewed_by: 'Default scope', acknowledged_policy_digest: singleAudit.candidate_policy.policy_digest },
+});
+assert.equal(behaviorPolicyStartupCommands(defaultReview.reviewed_artifact, 'reviewed.toml', false).match(/--server-id default/g).length, 2);
+const aggregateCommands = behaviorPolicyStartupCommands(aggAlice.artifact, 'reviewed.toml', false);
+assert.match(aggregateCommands, /--aggregator aggregator.toml/);
+assert.match(aggregateCommands, /--dedicated-workflow/);
+assert.doesNotMatch(aggregateCommands, /--server-id/);
+
 // --- B1 empty / whitespace-only matrix (both TOML and JSON) ---
 const blanks = ['', ' ', '   ', '\t', '\n', ' \t\r\n '];
 for (const fmt of ['toml', 'json']) {
@@ -1282,5 +1330,3 @@ assert.equal(combBob.artifact.toml.includes('stage-a'), false);
         server.should_exit = True
         thread.join(timeout=5)
     assert run.returncode == 0, run.stderr
-
-

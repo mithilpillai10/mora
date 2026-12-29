@@ -12,6 +12,7 @@ import sys
 from threading import Thread
 from time import monotonic
 from typing import TextIO, TypeVar
+from pathlib import Path
 from uuid import uuid4
 
 import anyio
@@ -217,6 +218,7 @@ def _has_extra_metadata(ctx: ServerRequestContext) -> bool:
 async def run_aggregate_client(
     config: AggregatorConfig, policy: Policy, audit_writer: AuditChainWriter | None,
     behavior_activation: BehaviorPolicyActivation | None = None,
+    events_path: Path | None = None,
 ) -> None:
     """Serve a single workflow after the launcher has established pipe ownership."""
     auth = uuid4()
@@ -225,7 +227,7 @@ async def run_aggregate_client(
     )
     workflow = SecuredAggregateWorkflow(
         config, authorization_context=auth, policy=policy, limits=limits, audit_chain=audit_writer,
-        behavior_activation=behavior_activation,
+        behavior_activation=behavior_activation, events_path=events_path,
     )
     server = Server("Mora", instructions="List tools before calling them. Restart listing if the catalog is stale.")
     listing = anyio.Lock()

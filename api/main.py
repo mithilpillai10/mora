@@ -1894,7 +1894,7 @@ def _extract_incidents_from_events(
             if detector == "decoy":
                 title = f"Decoy tool called: {tool}"
             elif detector == "canary":
-                title = f"Canary credential leak via {tool}"
+                title = f"Canary detection via {tool}"
             elif detector == "egress":
                 title = f"Unauthorized egress attempt via {tool}"
             elif detector == "ml":
@@ -1908,10 +1908,10 @@ def _extract_incidents_from_events(
 
             matched: Optional[str] = None
             encoding: Optional[str] = None
-            match = re.search(r"Canary token detected in args:\s*([^\s(]+)(?:\s*\((.*?)-decoded\))?", reason)
+            match = re.search(r"Canary token detected in args:\s*([^\s(]+)(?:\s*\(([a-z0-9-]+)\))?", reason)
             if match:
                 matched = match.group(1)
-                encoding = match.group(2) if match.group(2) else None
+                encoding = match.group(2).removesuffix("-decoded") if match.group(2) else None
 
             evidence = {
                 "matched": matched,
@@ -2019,7 +2019,7 @@ def _capture_audit_input(path: Path, limit: int, *, tail: bool = False) -> _Audi
 
 
 _MAX_VALIDATE_REQUEST_BYTES = 512 * 1024
-_VALIDATE_ROOT_KEYS = frozenset({"format", "content", "review"})
+_VALIDATE_ROOT_KEYS = frozenset({"format", "content", "review", "source_free_draft"})
 _VALIDATE_REVIEW_KEYS = frozenset({"reviewed_by", "acknowledged_policy_digest", "notes"})
 _CANDIDATE_FAILURE_MESSAGE = "Candidate policy could not be generated from this manifest."
 _OFFLINE_CONTEXT_NOTE = (
@@ -2381,8 +2381,11 @@ def _validate_behavior_policy_body(body: bytearray) -> tuple[int, dict[str, Any]
             raise ValueError("missing required fields")
         fmt = envelope["format"]
         content = envelope["content"]
+        source_free_draft = envelope.get("source_free_draft", False)
         if fmt not in ("toml", "json") or type(content) is not str:
             raise ValueError("invalid format or content")
+        if type(source_free_draft) is not bool:
+            raise ValueError("invalid draft flag")
         env_diags = _DiagnosticCollector()
         if not _validate_unicode_scalars(envelope, env_diags):
             raise ValueError("invalid unicode scalar")
@@ -2394,7 +2397,7 @@ def _validate_behavior_policy_body(body: bytearray) -> tuple[int, dict[str, Any]
         raise HTTPException(status_code=422, detail="Invalid policy validation request") from None
 
     content_bytes = content.encode("utf-8")
-    result = validate_behavior_policy_bytes(content_bytes, fmt=fmt)
+    result = validate_behavior_policy_bytes(content_bytes, fmt=fmt, allow_source_free_draft=source_free_draft)
 
     if not result.valid or result.policy is None:
         stale_review = (
@@ -2426,7 +2429,11 @@ def _validate_behavior_policy_body(body: bytearray) -> tuple[int, dict[str, Any]
     # Preview / offline validation without explicit review confirmation.
     if raw_review is None:
         notice = (
-            "Candidate policy passed offline lint but cannot activate. Explicit human review is required."
+            (
+                "Source-free draft passed offline validation. Confirm a fresh review to export an artifact."
+                if policy.source is None
+                else "Candidate policy passed offline lint but cannot activate. Explicit human review is required."
+            )
             if policy.state == "candidate"
             else (
                 "Reviewed policy passed offline validation. Runtime activation still requires "

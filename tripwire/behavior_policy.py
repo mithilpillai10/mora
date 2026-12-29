@@ -1710,6 +1710,8 @@ def _parse_server(
 def _parse_policy_dict(
     data: dict[str, Any],
     diags: _DiagnosticCollector,
+    *,
+    allow_source_free_draft: bool = False,
 ) -> BehaviorPolicy | None:
     _check_allowed_keys(data, _ROOT_KEYS, "$", diags)
 
@@ -1770,7 +1772,7 @@ def _parse_policy_dict(
     source: BehaviorPolicySource | None = None
     if "source" in data:
         source = _parse_source(data["source"], diags)
-    elif state == "candidate":
+    elif state == "candidate" and not allow_source_free_draft:
         diags.add(BP009_INVALID_SCHEMA, "$.source", "candidate policy requires a source section")
 
     review: BehaviorPolicyReview | None = None
@@ -2357,6 +2359,7 @@ def validate_behavior_policy_bytes(
     reserved_tool_names: Iterable[str] | None = None,
     require_activatable: bool = False,
     expected_artifact_sha256: str | None = None,
+    allow_source_free_draft: bool = False,
 ) -> ValidationResult:
     """Parse and validate raw TOML/JSON bytes without raising on schema errors."""
     diags = _DiagnosticCollector()
@@ -2374,7 +2377,7 @@ def validate_behavior_policy_bytes(
             unpinned_counts=MappingProxyType({}),
             drift_report=None,
         )
-    policy = _parse_policy_dict(data, diags)
+    policy = _parse_policy_dict(data, diags, allow_source_free_draft=allow_source_free_draft and not require_activatable)
     if policy is None or diags:
         # Preserve BP002_DIGEST_MISMATCH or schema failures as ValidationResult.
         return ValidationResult(
