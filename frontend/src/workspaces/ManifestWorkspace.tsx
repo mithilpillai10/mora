@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch } from "../api/client";
+import { BehaviorPolicyPanel } from "../components/BehaviorPolicyPanel";
 import { CodeViewer } from "../components/CodeViewer";
 import { Chip, Facts } from "../components/Primitives";
 import { SplitPane } from "../components/SplitPane";
@@ -11,9 +12,15 @@ import type {
   AggregateManifestAuditResponse,
   AggregateRoleKey,
   AggregateRoleSummary,
+  BehaviorPolicyValidateResponse,
   ManifestAuditResponse,
   WorkspaceId,
 } from "../types/api";
+import {
+  createBehaviorPolicyReviewCoordinator,
+  emptyReviewState,
+} from "../utils/behaviorPolicyReview";
+import type { BehaviorPolicyReviewState } from "../utils/behaviorPolicyReview";
 import { createManifestAuditCoordinator } from "../utils/manifestAudit";
 import type { AuditMode, ManifestAuditState } from "../utils/manifestAudit";
 
@@ -221,16 +228,40 @@ export function ManifestWorkspace({
   const [aggSelectedLeg, setAggSelectedLeg] = useState<TrifectaLeg | null>(null);
   const [aggSelectedServer, setAggSelectedServer] = useState<string | null>(null);
 
+  const [singleReviewState, setSingleReviewState] = useState<BehaviorPolicyReviewState>(() =>
+    emptyReviewState(),
+  );
+  const [multiReviewState, setMultiReviewState] = useState<BehaviorPolicyReviewState>(() =>
+    emptyReviewState(),
+  );
+
+  const singleReviewRef = useRef<ReturnType<typeof createBehaviorPolicyReviewCoordinator> | null>(null);
+  if (singleReviewRef.current === null) {
+    singleReviewRef.current = createBehaviorPolicyReviewCoordinator({
+      onChange: (next) => setSingleReviewState(next),
+    });
+  }
+  const multiReviewRef = useRef<ReturnType<typeof createBehaviorPolicyReviewCoordinator> | null>(null);
+  if (multiReviewRef.current === null) {
+    multiReviewRef.current = createBehaviorPolicyReviewCoordinator({
+      onChange: (next) => setMultiReviewState(next),
+    });
+  }
+  const singleReview = singleReviewRef.current;
+  const multiReview = multiReviewRef.current;
+
   const invalidate = useCallback(() => {
     coordinator.invalidate("single");
+    singleReview.reset();
     setSelectedLeg(null);
-  }, [coordinator]);
+  }, [coordinator, singleReview]);
 
   const invalidateAggregate = useCallback(() => {
     coordinator.invalidate("multi");
+    multiReview.reset();
     setAggSelectedLeg(null);
     setAggSelectedServer(null);
-  }, [coordinator]);
+  }, [coordinator, multiReview]);
 
   const switchMode = useCallback(
     (nextMode: AuditMode) => {
@@ -242,6 +273,7 @@ export function ManifestWorkspace({
   const auditCatalog = useCallback(
     async (textOverride?: string) => {
       setSelectedLeg(null);
+      singleReview.reset();
       const rawText = textOverride ?? catalogText;
       const outcome = await coordinator.runAudit(
         "single",
@@ -265,15 +297,19 @@ export function ManifestWorkspace({
       if (outcome.ok && !outcome.stale) {
         setSelectedLeg(null);
         setProfileFormat("TOML");
+        singleReview.loadCandidate(
+          (outcome.result as ManifestAuditResponse | undefined)?.candidate_policy,
+        );
       }
     },
-    [catalogText, coordinator],
+    [catalogText, coordinator, singleReview],
   );
 
   const auditAggregateCatalog = useCallback(
     async (textOverride?: string) => {
       setAggSelectedLeg(null);
       setAggSelectedServer(null);
+      multiReview.reset();
       const rawText = (textOverride ?? aggText).trim();
       if (!rawText) {
         coordinator.setError(
@@ -304,9 +340,12 @@ export function ManifestWorkspace({
       if (outcome.ok && !outcome.stale) {
         setAggSelectedLeg(null);
         setAggSelectedServer(null);
+        multiReview.loadCandidate(
+          (outcome.result as AggregateManifestAuditResponse | undefined)?.candidate_policy,
+        );
       }
     },
-    [aggText, coordinator],
+    [aggText, coordinator, multiReview],
   );
 
   const loadSample = useCallback(() => {
@@ -556,6 +595,48 @@ export function ManifestWorkspace({
             label={`Suggested profile ${profileFormat}`}
           />
         </section>
+
+        <BehaviorPolicyPanel
+          idPrefix="single"
+          modeLabel="single-server"
+          state={singleReviewState}
+          previewDigest={singleReview.currentPreviewDigest()}
+          confirmedArtifact={singleReview.canExportConfirmed()}
+          onToggleRole={(sid, name, role) => singleReview.toggleToolRole(sid, name, role)}
+          onToggleBlocked={(sid, name) => singleReview.toggleToolBlocked(sid, name)}
+          onSwitchMode={(nextMode, format) =>
+            void singleReview.switchEditorMode(nextMode, format, (payload) =>
+              apiFetch<BehaviorPolicyValidateResponse>("/policy/behavior/validate", {
+                method: "POST",
+                body: payload,
+                acceptStatuses: [409],
+              }),
+            )
+          }
+          onSetRawText={(text) => singleReview.setRawText(text)}
+          onSetReviewerLabel={(label) => singleReview.setReviewerLabel(label)}
+          onSetReviewNotes={(notes) => singleReview.setReviewNotes(notes)}
+          onSetAckChecked={(checked) => singleReview.setAckChecked(checked)}
+          onValidate={() =>
+            void singleReview.runValidate((payload) =>
+              apiFetch<BehaviorPolicyValidateResponse>("/policy/behavior/validate", {
+                method: "POST",
+                body: payload,
+                acceptStatuses: [409],
+              }),
+            )
+          }
+          onConfirmReview={() =>
+            void singleReview.runConfirmReview((payload) =>
+              apiFetch<BehaviorPolicyValidateResponse>("/policy/behavior/validate", {
+                method: "POST",
+                body: payload,
+                acceptStatuses: [409],
+              }),
+            )
+          }
+          onToast={onToast}
+        />
       </>
     );
   };
@@ -1025,6 +1106,48 @@ export function ManifestWorkspace({
               );
             })}
         </section>
+
+        <BehaviorPolicyPanel
+          idPrefix="agg"
+          modeLabel="aggregate"
+          state={multiReviewState}
+          previewDigest={multiReview.currentPreviewDigest()}
+          confirmedArtifact={multiReview.canExportConfirmed()}
+          onToggleRole={(sid, name, role) => multiReview.toggleToolRole(sid, name, role)}
+          onToggleBlocked={(sid, name) => multiReview.toggleToolBlocked(sid, name)}
+          onSwitchMode={(nextMode, format) =>
+            void multiReview.switchEditorMode(nextMode, format, (payload) =>
+              apiFetch<BehaviorPolicyValidateResponse>("/policy/behavior/validate", {
+                method: "POST",
+                body: payload,
+                acceptStatuses: [409],
+              }),
+            )
+          }
+          onSetRawText={(text) => multiReview.setRawText(text)}
+          onSetReviewerLabel={(label) => multiReview.setReviewerLabel(label)}
+          onSetReviewNotes={(notes) => multiReview.setReviewNotes(notes)}
+          onSetAckChecked={(checked) => multiReview.setAckChecked(checked)}
+          onValidate={() =>
+            void multiReview.runValidate((payload) =>
+              apiFetch<BehaviorPolicyValidateResponse>("/policy/behavior/validate", {
+                method: "POST",
+                body: payload,
+                acceptStatuses: [409],
+              }),
+            )
+          }
+          onConfirmReview={() =>
+            void multiReview.runConfirmReview((payload) =>
+              apiFetch<BehaviorPolicyValidateResponse>("/policy/behavior/validate", {
+                method: "POST",
+                body: payload,
+                acceptStatuses: [409],
+              }),
+            )
+          }
+          onToast={onToast}
+        />
       </>
     );
   };

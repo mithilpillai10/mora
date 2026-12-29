@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
+import hmac
 import inspect
 from io import BytesIO
 import json
@@ -62,6 +63,27 @@ from tripwire.aggregator_config import (
 from tripwire.aggregator_trifecta import analyze_aggregated_catalog
 from tripwire.audit_chain import (
     AuditReadLimitError, _strict_json_loads, _verify_audit_chain, companion_chain_path,
+)
+from tripwire.behavior_policy import (
+    BP002_DIGEST_MISMATCH,
+    BP008_LIMIT_EXCEEDED,
+    BP009_INVALID_SCHEMA,
+    BP010_DRIFT_CHECK_FAILED,
+    DEFAULT_SERVER_ID,
+    MAX_BEHAVIOR_POLICY_BYTES,
+    VALID_ROLES,
+    BehaviorPolicy,
+    BehaviorPolicyError,
+    CandidateGenerationResult,
+    PolicyDiagnostic,
+    _DiagnosticCollector,
+    _parse_review,
+    _validate_unicode_scalars,
+    generate_aggregate_candidate_policy,
+    generate_candidate_policy,
+    parse_behavior_policy,
+    validate_behavior_policy,
+    validate_behavior_policy_bytes,
 )
 from tripwire.checkpoints import DEFAULT_LOG_ID, verify_audit_checkpoints
 from tripwire.delegation import MAX_DELEGATION_DEPTH
@@ -155,7 +177,7 @@ async def lifespan(app_instance: FastAPI):
                 _WS_TICKETS.clear()
 
 
-app = FastAPI(title="Mora API", version="1.6.0", lifespan=lifespan)
+app = FastAPI(title="Mora API", version="1.7.0", lifespan=lifespan)
 app.state.gateway_policy = Policy()
 
 # Explicit list of allowed origins
@@ -797,12 +819,55 @@ def _public_aggregate(raw: object) -> dict[str, Any]:
     return {"aggregate": projected} if projected else {}
 
 
+_POLICY_ID_ATTR_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_SHA256_PREF_ATTR_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_VALID_DRIFT_STATUSES = frozenset({
+    "not_checked", "incomplete_catalog", "clean", "warn", "quarantine", "fail_catalog",
+})
+
+
+def _public_policy(raw: object) -> dict[str, Any]:
+    """Project schema-valid MCP08 policy attribution fields only."""
+    if not isinstance(raw, dict):
+        return {}
+    digest = raw.get("policy_digest")
+    source = raw.get("source")
+    server_id = raw.get("server_id")
+    roles = raw.get("tool_roles")
+    drift_status = raw.get("drift_status")
+    if (
+        type(digest) is not str or _SHA256_PREF_ATTR_RE.fullmatch(digest) is None
+        or source != "reviewed_artifact"
+        or not _valid_server_id(server_id)
+        or type(roles) is not list
+        or not all(type(r) is str and r in VALID_ROLES for r in roles)
+        or len(set(roles)) != len(roles)
+        or type(drift_status) is not str or drift_status not in _VALID_DRIFT_STATUSES
+    ):
+        return {}
+    projected: dict[str, Any] = {
+        "policy_digest": digest,
+        "source": source,
+        "server_id": server_id,
+        "tool_roles": sorted(roles),
+        "drift_status": drift_status,
+    }
+    policy_id = raw.get("policy_id")
+    if "policy_id" in raw:
+        if type(policy_id) is not str or _POLICY_ID_ATTR_RE.fullmatch(policy_id) is None:
+            return {}
+        projected["policy_id"] = policy_id
+    return {"policy": projected}
+
+
 def _public_stream_event(event: Any) -> Any:
     if isinstance(event, dict):
         if "delegation" in event:
             event.update(_public_delegation(event.pop("delegation")))
         if "aggregate" in event:
             event.update(_public_aggregate(event.pop("aggregate")))
+        if "policy" in event:
+            event.update(_public_policy(event.pop("policy")))
     return event
 
 
@@ -1829,7 +1894,7 @@ def _extract_incidents_from_events(
             if detector == "decoy":
                 title = f"Decoy tool called: {tool}"
             elif detector == "canary":
-                title = f"Canary credential leak via {tool}"
+                title = f"Canary detection via {tool}"
             elif detector == "egress":
                 title = f"Unauthorized egress attempt via {tool}"
             elif detector == "ml":
@@ -1843,10 +1908,10 @@ def _extract_incidents_from_events(
 
             matched: Optional[str] = None
             encoding: Optional[str] = None
-            match = re.search(r"Canary token detected in args:\s*([^\s(]+)(?:\s*\((.*?)-decoded\))?", reason)
+            match = re.search(r"Canary token detected in args:\s*([^\s(]+)(?:\s*\(([a-z0-9-]+)\))?", reason)
             if match:
                 matched = match.group(1)
-                encoding = match.group(2) if match.group(2) else None
+                encoding = match.group(2).removesuffix("-decoded") if match.group(2) else None
 
             evidence = {
                 "matched": matched,
@@ -1861,6 +1926,7 @@ def _extract_incidents_from_events(
             if not attribution and tc.get("tool") == tool:
                 attribution = _public_delegation(tc.get("delegation"))
             agg_attr = _merged_aggregate(tc_opt, vd_opt)
+            policy_attr = _public_policy(vd.get("policy"))
 
             incidents.append({
                 "id": inc_id,
@@ -1887,6 +1953,7 @@ def _extract_incidents_from_events(
                 "unprotected_outcome": unprotected_outcome,
                 **attribution,
                 **agg_attr,
+                **policy_attr,
             })
 
     return incidents
@@ -1951,6 +2018,103 @@ def _capture_audit_input(path: Path, limit: int, *, tail: bool = False) -> _Audi
     return _AuditInput(revision, data, sha256(data).digest(), clipped)
 
 
+_MAX_VALIDATE_REQUEST_BYTES = 512 * 1024
+_VALIDATE_ROOT_KEYS = frozenset({"format", "content", "review", "source_free_draft"})
+_VALIDATE_REVIEW_KEYS = frozenset({"reviewed_by", "acknowledged_policy_digest", "notes"})
+_CANDIDATE_FAILURE_MESSAGE = "Candidate policy could not be generated from this manifest."
+_OFFLINE_CONTEXT_NOTE = (
+    "Offline validation checks schema, canonical digests, and review acknowledgement only. "
+    "Operational egress allowlists, reserved decoy names, server scope, and live catalog drift "
+    "must be checked with mora validate-policy or at trusted-host startup."
+)
+
+
+def _serialize_candidate_policy(
+    candidate: CandidateGenerationResult,
+    *,
+    extra_warnings: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    return {
+        "available": True,
+        "state": candidate.policy.state,
+        "activatable": False,
+        "server_ids": [server.server_id for server in candidate.policy.servers],
+        "policy_digest": candidate.policy_digest,
+        "artifact_digest": candidate.artifact_digest,
+        "json": candidate.policy.to_normalized_dict(),
+        "toml": candidate.toml,
+        "suppressed_arg_keys_count": dict(candidate.suppressed_arg_keys_count),
+        "total_suppressed_arg_keys": candidate.total_suppressed_arg_keys,
+        "unpinned_counts": dict(candidate.unpinned_counts),
+        "total_unpinned_tools": candidate.total_unpinned_tools,
+        "warnings": [*candidate.review_warnings, *extra_warnings],
+        "diagnostics": [],
+        "truncated": False,
+        "error": None,
+    }
+
+
+def _unavailable_candidate_policy(
+    diagnostics: list[dict[str, str]],
+    *,
+    server_ids: list[str] | None = None,
+    truncated: bool = False,
+    error: str = _CANDIDATE_FAILURE_MESSAGE,
+) -> dict[str, Any]:
+    return {
+        "available": False,
+        "state": None,
+        "activatable": False,
+        "server_ids": server_ids or [],
+        "policy_digest": None,
+        "artifact_digest": None,
+        "json": None,
+        "toml": None,
+        "suppressed_arg_keys_count": {},
+        "total_suppressed_arg_keys": 0,
+        "unpinned_counts": {},
+        "total_unpinned_tools": 0,
+        "warnings": [],
+        "diagnostics": diagnostics,
+        "truncated": truncated,
+        "error": error,
+    }
+
+
+def _generate_single_candidate_payload(payload: dict[str, Any], tools: list[dict[str, Any]]) -> dict[str, Any]:
+    if payload.get("nextCursor") is not None or payload.get("resultType") not in (None, "complete"):
+        diag = PolicyDiagnostic(
+            BP010_DRIFT_CHECK_FAILED,
+            "$",
+            "Candidate policy generation requires a complete manifest without pagination continuation.",
+        )
+        return _unavailable_candidate_policy(
+            [diag.to_dict()],
+            server_ids=[DEFAULT_SERVER_ID],
+            error="Partial manifest cannot generate a complete candidate policy.",
+        )
+    try:
+        candidate = generate_candidate_policy(
+            tools,
+            server_id=DEFAULT_SERVER_ID,
+            origin="manifest_audit",
+        )
+    except BehaviorPolicyError as exc:
+        return _unavailable_candidate_policy(
+            [d.to_dict() for d in exc.diagnostics],
+            server_ids=[DEFAULT_SERVER_ID],
+            truncated=exc.truncated,
+        )
+    except (ValueError, TypeError):
+        diag = PolicyDiagnostic(
+            BP009_INVALID_SCHEMA,
+            "$",
+            "Manifest could not be converted into a valid candidate behavioral policy.",
+        )
+        return _unavailable_candidate_policy([diag.to_dict()], server_ids=[DEFAULT_SERVER_ID])
+    return _serialize_candidate_policy(candidate)
+
+
 def _audit_manifest_body(body: bytearray, server_name: str | None) -> dict[str, Any]:
     """Validate and inspect submitted metadata entirely in memory."""
     try:
@@ -1979,6 +2143,7 @@ def _audit_manifest_body(body: bytearray, server_name: str | None) -> dict[str, 
         "mutation_review_tools": result["mutation_review_tools"],
         "mcp03_findings": result["mcp03_findings"],
         "suggested_profile": {"json": profile, "toml": toml},
+        "candidate_policy": _generate_single_candidate_payload(payload, tools),
     }
 
 
@@ -2088,6 +2253,7 @@ def _audit_aggregate_manifest_body(body: bytearray) -> dict[str, Any]:
 
         report = analyze_aggregated_catalog(catalog, snapshot, auth_ctx)
         q_summary = catalog.quarantine_summary(snapshot, auth_ctx)
+        q_total = sum(len(names) for names in q_summary.values())
         q_per_server = {
             sid: {
                 "count": len(names),
@@ -2097,12 +2263,45 @@ def _audit_aggregate_manifest_body(body: bytearray) -> dict[str, Any]:
             for sid, names in q_summary.items()
             if names
         }
+        view = catalog.snapshot_routes(snapshot, auth_ctx)
+        servers_tools: dict[str, list[dict[str, Any]]] = {sid: [] for sid in view.server_ids}
+        for route in view.routes:
+            servers_tools[route.identity.server_id].append(route.native_definition)
+        extra_warnings = (
+            (f"{q_total} quarantined tool(s) were excluded from eligible candidate routes.",)
+            if q_total > 0
+            else ()
+        )
+        try:
+            candidate = generate_aggregate_candidate_policy(
+                servers_tools,
+                origin="aggregate_manifest_audit",
+                audit_report=report,
+            )
+            candidate_payload = _serialize_candidate_policy(candidate, extra_warnings=extra_warnings)
+        except BehaviorPolicyError as exc:
+            candidate_payload = _unavailable_candidate_policy(
+                [d.to_dict() for d in exc.diagnostics],
+                server_ids=list(view.server_ids),
+                truncated=exc.truncated,
+            )
+        except (ValueError, TypeError):
+            diag = PolicyDiagnostic(
+                BP009_INVALID_SCHEMA,
+                "$",
+                "Aggregate manifest could not be converted into a valid candidate behavioral policy.",
+            )
+            candidate_payload = _unavailable_candidate_policy(
+                [diag.to_dict()],
+                server_ids=list(view.server_ids),
+            )
         return {
             **report,
             "quarantine": {
-                "total_count": sum(len(names) for names in q_summary.values()),
+                "total_count": q_total,
                 "per_server": q_per_server,
             },
+            "candidate_policy": candidate_payload,
         }
     except (
         ValueError,
@@ -2120,6 +2319,284 @@ async def audit_aggregate_manifest(request: Request) -> dict[str, Any]:
     """Statically audit multi-server native tool manifests offline within a 2 MiB cap."""
     body = await _read_limited_body(request, MAX_AGGREGATE_BYTES, "Aggregate tool manifest exceeds 2 MiB")
     return await asyncio.to_thread(_audit_aggregate_manifest_body, body)
+
+
+def _validate_policy_response_payload(
+    *,
+    structurally_valid: bool,
+    valid: bool,
+    state: str | None,
+    policy: BehaviorPolicy | None,
+    policy_digest: str | None,
+    artifact_digest: str | None,
+    diagnostics: list[dict[str, str]],
+    truncated: bool,
+    pending_checks: list[str],
+    review_confirmed: bool = False,
+    reviewed_artifact: dict[str, Any] | None = None,
+    activation_notice: str | None = None,
+) -> dict[str, Any]:
+    unpinned_counts = policy.unpinned_tool_counts() if policy is not None else {}
+    return {
+        "structurally_valid": structurally_valid,
+        "offline_valid": valid,
+        "valid": valid,
+        "state": state,
+        "review_state": state,
+        "review_confirmed": review_confirmed,
+        # Contextual checks (scope, egress, reserved names, catalog) are unavailable offline.
+        "activatable": False,
+        "runtime_activation_eligible": False,
+        "policy_id": policy.policy_id if policy is not None else None,
+        "policy_digest": policy_digest,
+        "artifact_digest": artifact_digest,
+        "server_ids": [s.server_id for s in policy.servers] if policy is not None else [],
+        "tool_count": sum(len(s.tools) for s in policy.servers) if policy is not None else 0,
+        "unpinned_counts": unpinned_counts,
+        "total_unpinned_tools": sum(unpinned_counts.values()),
+        "diagnostics": diagnostics,
+        "truncated": truncated,
+        "pending_checks": pending_checks,
+        "contextual_note": _OFFLINE_CONTEXT_NOTE,
+        "activation_notice": activation_notice,
+        "normalized": (
+            {
+                "json": policy.to_normalized_dict(),
+                "toml": policy.to_canonical_toml(),
+            }
+            if policy is not None and valid
+            else None
+        ),
+        "reviewed_artifact": reviewed_artifact,
+    }
+
+
+def _validate_behavior_policy_body(body: bytearray) -> tuple[int, dict[str, Any]]:
+    """Strictly parse, validate, preview, or digest-confirmed-promote a behavioral policy."""
+    try:
+        envelope = _strict_json_loads(bytes(body), max_bytes=_MAX_VALIDATE_REQUEST_BYTES)
+        if type(envelope) is not dict or not set(envelope).issubset(_VALIDATE_ROOT_KEYS):
+            raise ValueError("invalid envelope")
+        if "format" not in envelope or "content" not in envelope:
+            raise ValueError("missing required fields")
+        fmt = envelope["format"]
+        content = envelope["content"]
+        source_free_draft = envelope.get("source_free_draft", False)
+        if fmt not in ("toml", "json") or type(content) is not str:
+            raise ValueError("invalid format or content")
+        if type(source_free_draft) is not bool:
+            raise ValueError("invalid draft flag")
+        env_diags = _DiagnosticCollector()
+        if not _validate_unicode_scalars(envelope, env_diags):
+            raise ValueError("invalid unicode scalar")
+        raw_review = envelope.get("review")
+        if "review" in envelope and raw_review is not None:
+            if type(raw_review) is not dict or not set(raw_review).issubset(_VALIDATE_REVIEW_KEYS):
+                raise ValueError("invalid review envelope")
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid policy validation request") from None
+
+    content_bytes = content.encode("utf-8")
+    result = validate_behavior_policy_bytes(content_bytes, fmt=fmt, allow_source_free_draft=source_free_draft)
+
+    if not result.valid or result.policy is None:
+        stale_review = (
+            bool(result.diagnostics)
+            and all(
+                item.code == BP002_DIGEST_MISMATCH
+                and item.path == "$.review.acknowledged_policy_digest"
+                for item in result.diagnostics
+            )
+        )
+        return 200, _validate_policy_response_payload(
+            structurally_valid=stale_review,
+            valid=False,
+            state=result.policy.state if result.policy is not None else None,
+            policy=result.policy,
+            policy_digest=result.policy_digest,
+            artifact_digest=result.artifact_digest,
+            diagnostics=[d.to_dict() for d in result.diagnostics],
+            truncated=result.truncated,
+            pending_checks=list(result.pending_checks),
+            activation_notice=(
+                "Policy failed offline validation and cannot be confirmed or activated."
+            ),
+        )
+
+    policy = result.policy
+    pending_checks = list(result.pending_checks)
+
+    # Preview / offline validation without explicit review confirmation.
+    if raw_review is None:
+        notice = (
+            (
+                "Source-free draft passed offline validation. Confirm a fresh review to export an artifact."
+                if policy.source is None
+                else "Candidate policy passed offline lint but cannot activate. Explicit human review is required."
+            )
+            if policy.state == "candidate"
+            else (
+                "Reviewed policy passed offline validation. Runtime activation still requires "
+                "trusted-host startup checks and artifact pinning."
+            )
+        )
+        return 200, _validate_policy_response_payload(
+            structurally_valid=True,
+            valid=True,
+            state=policy.state,
+            policy=policy,
+            policy_digest=policy.policy_digest,
+            artifact_digest=policy.artifact_digest,
+            diagnostics=[],
+            truncated=False,
+            pending_checks=pending_checks,
+            review_confirmed=False,
+            reviewed_artifact=None,
+            activation_notice=notice,
+        )
+
+    # Explicit digest-bound review confirmation.
+    reviewed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    review_diags = _DiagnosticCollector()
+    review_input = dict(raw_review)
+    review_input["reviewed_at"] = reviewed_at
+    parsed_review = _parse_review(review_input, review_diags)
+    if parsed_review is None or review_diags:
+        return 200, _validate_policy_response_payload(
+            structurally_valid=True,
+            valid=False,
+            state=policy.state,
+            policy=policy,
+            policy_digest=policy.policy_digest,
+            artifact_digest=policy.artifact_digest,
+            diagnostics=[d.to_dict() for d in review_diags.to_tuple()],
+            truncated=review_diags.truncated,
+            pending_checks=pending_checks,
+            review_confirmed=False,
+            reviewed_artifact=None,
+            activation_notice="Review confirmation metadata is invalid.",
+        )
+
+    if not hmac.compare_digest(parsed_review.acknowledged_policy_digest, policy.policy_digest):
+        mismatch = PolicyDiagnostic(
+            BP002_DIGEST_MISMATCH,
+            "$.review.acknowledged_policy_digest",
+            "acknowledged_policy_digest does not match the current policy_digest; re-validate and confirm again.",
+        )
+        payload = _validate_policy_response_payload(
+            structurally_valid=True,
+            valid=False,
+            state=policy.state,
+            policy=policy,
+            policy_digest=policy.policy_digest,
+            artifact_digest=policy.artifact_digest,
+            diagnostics=[mismatch.to_dict()],
+            truncated=False,
+            pending_checks=pending_checks,
+            review_confirmed=False,
+            reviewed_artifact=None,
+            activation_notice="Stale or mismatched review confirmation was rejected.",
+        )
+        return 409, {
+            "detail": "Review confirmation rejected: acknowledged_policy_digest does not match current policy_digest.",
+            **payload,
+        }
+
+    # Re-build promoted reviewed policy via BehaviorPolicy, retaining provenance.
+    promoted = BehaviorPolicy(
+        artifact_kind=policy.artifact_kind,
+        schema_version=policy.schema_version,
+        state="reviewed",
+        servers=policy.servers,
+        policy_id=policy.policy_id,
+        source=policy.source,
+        review=parsed_review,
+    )
+    promoted_toml = promoted.to_canonical_toml()
+    if len(promoted_toml.encode("utf-8")) > MAX_BEHAVIOR_POLICY_BYTES:
+        limit_diag = PolicyDiagnostic(
+            BP008_LIMIT_EXCEEDED,
+            "$",
+            f"Reviewed policy artifact exceeds maximum size of {MAX_BEHAVIOR_POLICY_BYTES} bytes",
+        )
+        return 200, _validate_policy_response_payload(
+            structurally_valid=True,
+            valid=False,
+            state=policy.state,
+            policy=policy,
+            policy_digest=policy.policy_digest,
+            artifact_digest=policy.artifact_digest,
+            diagnostics=[limit_diag.to_dict()],
+            truncated=False,
+            pending_checks=pending_checks,
+            review_confirmed=False,
+            reviewed_artifact=None,
+            activation_notice="Reviewed artifact exceeds the 256 KiB limit.",
+        )
+
+    # Confirm the serialized artifact round-trips cleanly through the strict parser.
+    roundtrip = validate_behavior_policy(parse_behavior_policy(promoted_toml.encode("utf-8"), fmt="toml"))
+    if not roundtrip.valid or roundtrip.policy is None:
+        return 200, _validate_policy_response_payload(
+            structurally_valid=False,
+            valid=False,
+            state=policy.state,
+            policy=policy,
+            policy_digest=policy.policy_digest,
+            artifact_digest=policy.artifact_digest,
+            diagnostics=[d.to_dict() for d in roundtrip.diagnostics],
+            truncated=roundtrip.truncated,
+            pending_checks=list(roundtrip.pending_checks),
+            review_confirmed=False,
+            reviewed_artifact=None,
+            activation_notice="Reviewed artifact failed round-trip validation.",
+        )
+
+    reviewed_obj = roundtrip.policy
+    reviewed_artifact = {
+        "state": "reviewed",
+        "policy_id": reviewed_obj.policy_id,
+        "policy_digest": reviewed_obj.policy_digest,
+        "artifact_digest": reviewed_obj.artifact_digest,
+        "artifact_sha256": reviewed_obj.artifact_digest.removeprefix("sha256:"),
+        "acknowledged_policy_digest": parsed_review.acknowledged_policy_digest,
+        "reviewed_by": parsed_review.reviewed_by,
+        "reviewed_at": parsed_review.reviewed_at,
+        "notes": parsed_review.notes,
+        "self_reported": True,
+        "json": reviewed_obj.to_normalized_dict(),
+        "toml": promoted_toml,
+    }
+    return 200, _validate_policy_response_payload(
+        structurally_valid=True,
+        valid=True,
+        state="reviewed",
+        policy=reviewed_obj,
+        policy_digest=reviewed_obj.policy_digest,
+        artifact_digest=reviewed_obj.artifact_digest,
+        diagnostics=[],
+        truncated=False,
+        pending_checks=list(roundtrip.pending_checks),
+        review_confirmed=True,
+        reviewed_artifact=reviewed_artifact,
+        activation_notice=(
+            "Review acknowledgement recorded for policy_digest. "
+            "Pin artifact_digest (hex) with --behavior-policy-sha256 at trusted-host startup. "
+            "Operational, scope, and catalog checks remain pending."
+        ),
+    )
+
+
+@app.post("/policy/behavior/validate", dependencies=[Depends(_verify_policy_origin)])
+async def validate_behavior_policy_endpoint(request: Request) -> JSONResponse:
+    """Validate, preview, or explicitly confirm review export for a behavioral policy offline."""
+    body = await _read_limited_body(
+        request,
+        _MAX_VALIDATE_REQUEST_BYTES,
+        "Policy validation request exceeds 512 KiB",
+    )
+    status_code, payload = await asyncio.to_thread(_validate_behavior_policy_body, body)
+    return JSONResponse(status_code=status_code, content=payload)
 
 
 def _public_checkpoint_log_id(log_id: str) -> str | None:
@@ -2939,6 +3416,7 @@ async def get_incidents_endpoint(
             "false_alarm": inc["false_alarm"],
             **({"delegation": inc["delegation"]} if "delegation" in inc else {}),
             **({"aggregate": inc["aggregate"]} if "aggregate" in inc else {}),
+            **({"policy": inc["policy"]} if "policy" in inc else {}),
         })
 
     return {
@@ -2990,6 +3468,7 @@ async def get_incident_report_endpoint(
             "unprotected_outcome": found["unprotected_outcome"],
             **({"delegation": found["delegation"]} if "delegation" in found else {}),
             **({"aggregate": found["aggregate"]} if "aggregate" in found else {}),
+            **({"policy": found["policy"]} if "policy" in found else {}),
         }
         content = json.dumps(data, indent=2, ensure_ascii=False)
         return Response(
@@ -3042,6 +3521,7 @@ async def get_incident_detail_endpoint(incident_id: str) -> Dict[str, Any]:
         "unprotected_outcome": found["unprotected_outcome"],
         **({"delegation": found["delegation"]} if "delegation" in found else {}),
         **({"aggregate": found["aggregate"]} if "aggregate" in found else {}),
+        **({"policy": found["policy"]} if "policy" in found else {}),
     }
 
 

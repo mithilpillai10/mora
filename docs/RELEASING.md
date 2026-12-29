@@ -1,13 +1,15 @@
 # Releasing Mora (`tripwire-mcp`)
 
+For [Mora v1.7.0](https://github.com/mithilpillai10/mora/releases/tag/v1.7.0), compare the published artifacts with the checksums from the tagged workflow run.
+
 [Mora v1.6.0](https://github.com/mithilpillai10/mora/releases/tag/v1.6.0) was published on December 24, 2026 from [commit `9f7749c`](https://github.com/mithilpillai10/mora/commit/9f7749cf9bef00efed016e75aa51a64eae79fb6f). The [release run](https://github.com/mithilpillai10/mora/actions/runs/51597061155) built and verified the Python distributions and container before publishing them. The GitHub Release lists the SHA-256 digests for all three artifacts.
 
 ## Distribution targets
 
-| Channel | Identifier | Auth mechanism | GitHub environment | Published version |
+| Channel | Identifier | Auth mechanism | GitHub environment | Release version |
 |---|---|---|---|---|
-| PyPI | `tripwire-mcp` (`mora` primary CLI, `tripwire` alias) | OIDC Trusted Publishing (`id-token: write`, no API tokens) | `pypi` | [1.6.0](https://pypi.org/project/tripwire-mcp/1.6.0/) |
-| GHCR | `ghcr.io/mithilpillai10/mora` (`<version>`, `v<version>`, `<major>.<minor>`, `latest`) | `GITHUB_TOKEN` (`packages: write`) | `ghcr` | [1.6.0](https://github.com/mithilpillai10/mora/pkgs/container/mora) |
+| PyPI | `tripwire-mcp` (`mora` primary CLI, `tripwire` alias) | OIDC Trusted Publishing (`id-token: write`, no API tokens) | `pypi` | [1.7.0](https://pypi.org/project/tripwire-mcp/1.7.0/) |
+| GHCR | `ghcr.io/mithilpillai10/mora` (`<version>`, `v<version>`, `<major>.<minor>`, `latest`) | `GITHUB_TOKEN` (`packages: write`) | `ghcr` | [1.7.0](https://github.com/mithilpillai10/mora/pkgs/container/mora) |
 
 ## Maintainer checks before each release
 
@@ -58,7 +60,7 @@ Before tagging `vX.Y.Z`:
 3. Pull the versioned GHCR image anonymously. Compare its digest with the publish log and its OCI revision with the tagged commit. Follow the [Docker guide](DOCKER.md) to check the Workbench and `/health`.
 4. Publish the GitHub Release using the existing tag. Include installation instructions, artifact digests and the changelog. Confirm the stable release is marked **Latest**.
 
-The PyPI description comes from the README packaged at build time. The 1.6.0 description still contains the earlier publication notice. Check the rendered README before tagging the next version. Keep the published 1.6.0 files and tag unchanged.
+The PyPI description comes from the README packaged at build time. The 1.6.0 description still contains the earlier publication notice. The v1.7.0 README points directly to the versioned packages. Verify both wheel `METADATA` and sdist `PKG-INFO` descriptions and confirm rendered PyPI metadata after tagging. Keep the published 1.6.0 files and tag unchanged.
 
 ## Partial-publication recovery
 

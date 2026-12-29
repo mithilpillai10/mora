@@ -95,6 +95,7 @@ def test_split_dashboard_assets_are_public_reads(
     ("GET", "/overview/live", None),
     ("GET", "/agents", None),
     ("POST", "/policy/mode", {"mode": "monitor"}),
+    ("POST", "/policy/behavior/validate", {"format": "toml", "content": ""}),
     ("POST", "/run/A01?protected=true", None),
     ("POST", "/lab/run", {"task": "auth test", "page_html": "<p>test</p>"}),
     ("POST", "/audit/manifest", {"tools": []}),

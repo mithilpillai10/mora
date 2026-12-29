@@ -22,6 +22,7 @@ from tripwire.aggregator_stdio import (
     StdioUpstreamManager,
     UpstreamRuntimeStatus,
 )
+from tripwire.policy import BehaviorPolicyActivation
 
 
 class AggregateTransportError(RuntimeError):
@@ -51,6 +52,7 @@ class AggregatorTransport:
         clock_ns: Callable[[], int] = monotonic_ns,
         http_transport_factory: Callable[[HttpUpstreamConfig], httpx2.AsyncBaseTransport] | None = None,
         check_credentials: Callable[[UpstreamServerConfig, frozenset[str]], None] | None = None,
+        behavior_activation: BehaviorPolicyActivation | None = None,
     ) -> None:
         if type(config) is not AggregatorConfig:
             raise ValueError("expected a validated aggregate configuration")
@@ -62,6 +64,7 @@ class AggregatorTransport:
         self._catalog = AggregatedCatalog(
             config, self._auth, bindings, reserved_names=reserved_names,
             allow_public_cache=allow_public_cache, clock_ns=clock_ns,
+            behavior_activation=behavior_activation,
         )
         http_configs = tuple(cfg for cfg in config.servers if isinstance(cfg, HttpUpstreamConfig))
         self._http = HttpUpstreamManager(
@@ -280,6 +283,7 @@ class AggregatorTransport:
     async def _send_prepared(
         self, prepared: _PreparedCall, args: dict[str, Any] | None, *,
         check_security: Callable[[Any], None] | None = None, on_sent: Callable[[], None] | None = None,
+        admit: Callable[[], None] | None = None,
         commit_dispatch: Callable[[Any, Callable[[], None]], None] | None = None,
         refresh_revocations: Callable[[], None] | None = None,
         check_dispatch_activity: Callable[[], None] | None = None,
@@ -322,7 +326,7 @@ class AggregatorTransport:
             if not ready:
                 return
 
-            def dispatch() -> None:
+            def revalidate() -> None:
                 # Finish revocation I/O and the route lookup before sampling
                 # either deadline for the handoff. Expiration is observed even
                 # if delegation denies, so a clock rollback cannot revive a grant.
@@ -335,6 +339,13 @@ class AggregatorTransport:
                 finally:
                     check_deadlines()
                 check_route(current_route)
+
+            def dispatch() -> None:
+                revalidate()
+                if admit is not None:
+                    admit()
+                    # An audit write can take time. Keep the transport fence at handoff.
+                    revalidate()
                 if handoff is not None:
                     handoff()
                 if not prepared.reusable:

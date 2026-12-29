@@ -14,6 +14,8 @@ import base64
 import codecs
 from collections import deque
 from dataclasses import dataclass
+from functools import lru_cache
+from hashlib import sha256
 import html
 import itertools
 import json
@@ -34,6 +36,15 @@ class CanaryMatch(str):
         instance = super().__new__(cls, token)
         instance.encoding = encoding
         return instance
+
+
+def canary_marker_id(token: str) -> str:
+    """Return a correlation identifier for a synthetic marker."""
+    return "canary-" + sha256(token.encode("utf-8")).hexdigest()[:16]
+
+
+def canary_match_reason(match: CanaryMatch, *, encoding: str | None = None) -> str:
+    return f"Canary token detected in args: {canary_marker_id(match)} ({encoding or match.encoding or 'plaintext'})"
 
 
 @dataclass(frozen=True)
@@ -144,6 +155,38 @@ _LEET_TRANS = str.maketrans("41035", "AIOES")
 def _strip_intra_token_delimiters(text: str) -> str:
     """Remove intra-token punctuation (-, _, ., space) between alphanumeric characters."""
     return re.sub(r'(?<=[A-Za-z0-9])[-_.\s]+(?=[A-Za-z0-9])', '', text)
+
+
+_EVIDENCE_FRAGMENT_LENGTH = 8
+
+
+@lru_cache(maxsize=16)
+def _evidence_fragments(tokens: frozenset[str]) -> frozenset[str]:
+    forms = {_normalize_text(token) for token in tokens}
+    forms |= {_strip_intra_token_delimiters(token) for token in forms}
+    size = _EVIDENCE_FRAGMENT_LENGTH
+    return frozenset(
+        token[start:start + size] for token in forms for start in range(len(token) - size + 1)
+    )
+
+
+def mask_canary_arguments(args: dict[str, Any], tokens: frozenset[str]) -> dict[str, Any]:
+    """Omit marker evidence before logging; retain original input for inspection and dispatch."""
+    if not args or not tokens:
+        return args
+    scan = scan_canary(args, tokens=tokens)
+    if scan.match is not None or scan.incomplete:
+        return {"redacted": "canary evidence"}
+    # Mask recognizable shards even when this call alone has no complete match.
+    # Earlier durable events cannot be edited when a later call completes a match.
+    fragments = _evidence_fragments(tokens)
+    size = _EVIDENCE_FRAGMENT_LENGTH
+    for leaf in _extract_string_leaves(args):
+        normal = _normalize_text(leaf)
+        for text in {normal, _strip_intra_token_delimiters(normal)}:
+            if any(text[start:start + size] in fragments for start in range(len(text) - size + 1)):
+                return {"redacted": "canary evidence"}
+    return args
 
 
 def _match_candidate(text: str, norm_tokens: list[tuple[str, str]] | None = None) -> str | None:

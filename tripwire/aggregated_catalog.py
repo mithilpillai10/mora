@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import secrets
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -17,6 +18,7 @@ from mcp.types import ListToolsResult, Tool
 from pydantic import BaseModel, ValidationError
 
 from tripwire.aggregator_config import AggregatorConfig
+from tripwire.policy import BehaviorPolicyActivation
 from tripwire.tool_identity import ToolIdentity, ToolIdentityError, ToolRouteIndex
 from tripwire.tool_integrity import (
     DEFAULT_MAX_REGISTRY_ENTRIES,
@@ -37,6 +39,7 @@ _MAX_JSON_DEPTH = 32
 _NS_PER_MS = 1_000_000
 
 CacheScope = Literal["private", "public"]
+log = logging.getLogger(__name__)
 
 
 class CatalogError(ValueError):
@@ -122,6 +125,8 @@ class CatalogSnapshot:
     _routes: Mapping[str, CatalogRoute] = field(repr=False)
     _ordered_names: tuple[str, ...] = field(repr=False)
     _cursors: tuple[str, ...] = field(repr=False)
+    behavior_drift_status: str = "not_checked"
+    _reviewed_quarantined: Mapping[str, ToolIdentity] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -163,6 +168,7 @@ class _UpstreamStage:
     cursors: set[str] = field(default_factory=set)
     expected_cursor: str | None = None
     has_quarantine: bool = False
+    behavior_definitions: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -313,6 +319,7 @@ class AggregatedCatalog:
         reserved_names: Iterable[str] = (),
         allow_public_cache: bool = False,
         clock_ns: Callable[[], int] = monotonic_ns,
+        behavior_activation: BehaviorPolicyActivation | None = None,
     ) -> None:
         """Bind validated configuration and locally assigned, non-credential IDs."""
         if type(config) is not AggregatorConfig or type(authorization_context) is not UUID:
@@ -332,6 +339,7 @@ class AggregatedCatalog:
 
         ToolRouteIndex((), reserved_names=record_reservations())
         self._reserved_names = tuple(names)
+        self._behavior_activation = behavior_activation
         self._authorization_context = authorization_context
         self._allow_public = allow_public_cache
         self._clock_ns = clock_ns
@@ -435,6 +443,8 @@ class AggregatedCatalog:
                 raise CatalogError("invalid native tool definition")
             native = _copy_json(tool, budget, depth=2)
             _stage_tool(state, stage, page.server_id, native)
+            if self._behavior_activation is not None:
+                stage.behavior_definitions.append(native)
         build.bytes_used += allowance - budget.remaining
         build.tool_count += len(tools)
         stage.receipts.append(_PageReceipt(received_ns, min(max(0, ttl), MAX_CATALOG_TTL_MS), scope))
@@ -468,9 +478,29 @@ class AggregatedCatalog:
             reserved_names=self._reserved_names,
             capacity=MAX_AGGREGATE_ROUTES,
         )
+        drift_status = "not_checked"
+        reviewed_quarantined = {}
+        if self._behavior_activation is not None:
+            from tripwire.behavior_policy import BehaviorPolicyError
+
+            try:
+                drift = self._behavior_activation.validate_catalog({
+                    server_id: stage.behavior_definitions for server_id, stage in build.upstreams.items()
+                })
+            except BehaviorPolicyError:
+                raise CatalogError("Reviewed behavioral policy rejected the complete aggregate catalog") from None
+            drift_status = drift.drift_status
+            for warning in drift.warnings:
+                log.warning("%s", warning)
+            for server_id, names in drift.quarantined_tools.items():
+                stage = build.upstreams[server_id]
+                for name in names:
+                    identity = stage.identities[tool_name_key(name)]
+                    reviewed_quarantined[identity.virtual_name] = identity
         routes = {
             route.identity.virtual_name: route
             for stage in build.upstreams.values() for route in stage.routes.values()
+            if route.identity.virtual_name not in reviewed_quarantined
         }
         index = ToolRouteIndex((route.identity for route in routes.values()), capacity=MAX_AGGREGATE_ROUTES)
         names = tuple(identity.virtual_name for identity in index)
@@ -494,6 +524,7 @@ class AggregatedCatalog:
             min(receipt.expires_ns for receipt in receipts),
             min((receipt.expires_ns for receipt in receipts if receipt.ttl_ms), default=None),
             index, MappingProxyType(routes), names, cursors,
+            drift_status, MappingProxyType(reviewed_quarantined) if reviewed_quarantined else None,
         )
         registries = {}
         for server_id, stage in build.upstreams.items():
@@ -505,6 +536,22 @@ class AggregatedCatalog:
                 registry.register_or_verify([route.native_definition for route in stage.routes.values()])
             registries[server_id] = registry
         return snapshot, registries
+
+    def reviewed_quarantine_identity(
+        self, snapshot: CatalogSnapshot | None, authorization_context: UUID, virtual_name: str,
+    ) -> ToolIdentity | None:
+        """Return a verified identity for audit without granting a quarantined route."""
+        with self._lock:
+            now = self._clock_ns()
+            if snapshot is None and self._current is not None and now < self._current._fresh_until_ns:
+                snapshot = self._current
+            if (
+                type(virtual_name) is not str or snapshot is None or not self._is_current(snapshot, authorization_context)
+                or (snapshot._positive_expiry_ns is not None and now >= snapshot._positive_expiry_ns)
+                or snapshot._reviewed_quarantined is None
+            ):
+                return None
+            return snapshot._reviewed_quarantined.get(virtual_name)
 
     def refresh(self, authorization_context: UUID, pages: Iterable[UpstreamPage]) -> CatalogSnapshot:
         """Consume pages incrementally and publish only after the input ends normally."""

@@ -1,8 +1,8 @@
 # Mora (`tripwire-mcp`) — Project Context & Guardrails (`docs/dev/CONTEXT.md`)
 
-Mora v1.6.0 is an Apache-2.0 security gateway for MCP agents and their tool servers. It uses honeytoken deception, deterministic behavioral rules, session taint tracking, cryptographic manifest pinning, and schema-gated ML to detect indirect prompt injection, data exfiltration, and `MCP03` tool poisoning and rug pulls across single-server and unified multi-server stdio gateways.
+Mora v1.7.0 is an Apache-2.0 security gateway for MCP agents and their tool servers. It uses honeytoken deception, deterministic behavioral rules, session taint tracking, cryptographic manifest pinning, reviewed behavioral policy artifacts (`mora.behavior_policy`, `schema_version = 1`), and schema-gated ML to detect indirect prompt injection, data exfiltration, and `MCP03` tool poisoning and rug pulls across single-server stdio, Streamable HTTP, and unified multi-server stdio gateways.
 
-The runtime uses Python 3.12 (`.venv`), the `mcp` SDK, FastAPI (`api/main.py`), scikit-learn, TOML policies, declarative `ToolPolicyProfile`, optional local Ollama models, and Docker. Gateway transports include stdio and Streamable HTTP. `pyproject.toml` sets the package version to `1.6.0` and the license to `Apache-2.0`. After `pip install -e .`, `mora` and `tripwire` both invoke `tripwire.cli:main`.
+The runtime uses Python 3.12 (`.venv`), the `mcp` SDK, FastAPI (`api/main.py`), scikit-learn, TOML policies, declarative `ToolPolicyProfile`, `tripwire/behavior_policy.py`, optional local Ollama models, and Docker. Gateway transports include stdio and Streamable HTTP. `pyproject.toml` sets the package version to `1.7.0` and the license to `Apache-2.0`. After `pip install -e .`, `mora` and `tripwire` both invoke `tripwire.cli:main`.
 
 Data flow:
   user task -> Agent / MCP Client --stdio--> Mora Gateway (`proxy.py` / `mora` / `tripwire`) --stdio--> Downstream MCP Server

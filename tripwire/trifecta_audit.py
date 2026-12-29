@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import sys
+from tempfile import NamedTemporaryFile
 from typing import Any
 from urllib.parse import unquote
 
@@ -397,7 +399,10 @@ def serialize_audit_report(result: dict[str, Any]) -> dict[str, Any]:
     return output
 
 
-def run_trifecta_audit_cli(manifest_path: Path, output_json: bool = False) -> int:
+def run_trifecta_audit_cli(
+    manifest_path: Path, output_json: bool = False, *,
+    emit_candidate: Path | None = None, server_id: str | None = None,
+) -> int:
     """Load a JSON manifest, print its capability audit, and return a status."""
     try:
         payload = parse_tool_manifest(read_bounded_regular_file(manifest_path, MAX_MANIFEST_BYTES))
@@ -406,8 +411,59 @@ def run_trifecta_audit_cli(manifest_path: Path, output_json: bool = False) -> in
         sys.stderr.write("Tool audit error: unreadable or invalid tool manifest\n")
         return 2
 
+    export_status = 0
+    candidate_summary = None
+    if emit_candidate is not None:
+        from tripwire.behavior_policy import (
+            BP010_DRIFT_CHECK_FAILED, DEFAULT_SERVER_ID, BehaviorPolicyError, PolicyDiagnostic,
+            generate_candidate_policy,
+        )
+
+        temporary_path = None
+        try:
+            if payload.get("nextCursor") is not None or payload.get("resultType") not in (None, "complete"):
+                raise BehaviorPolicyError(
+                    "Candidate export requires a complete manifest",
+                    (PolicyDiagnostic(BP010_DRIFT_CHECK_FAILED, "$", "Partial manifest export refused"),),
+                )
+            candidate = generate_candidate_policy(
+                payload["tools"], server_id=DEFAULT_SERVER_ID if server_id is None else server_id,
+            )
+            if manifest_path.resolve() == emit_candidate.resolve():
+                raise OSError("Candidate output must differ from the manifest")
+            artifact = candidate.json_text if emit_candidate.suffix.lower() == ".json" else candidate.toml
+            with NamedTemporaryFile(dir=emit_candidate.parent, delete=False) as output:
+                temporary_path = Path(output.name)
+                output.write(artifact.encode("utf-8"))
+            os.replace(temporary_path, emit_candidate)
+            temporary_path = None
+            candidate_summary = {
+                "state": "candidate",
+                "policy_digest": candidate.policy_digest,
+                "artifact_digest": candidate.artifact_digest,
+                "suppressed_arg_keys_count": dict(candidate.suppressed_arg_keys_count),
+                "unpinned_counts": dict(candidate.unpinned_counts),
+                "warnings": list(candidate.review_warnings),
+            }
+        except BehaviorPolicyError as exc:
+            for item in exc.diagnostics:
+                sys.stderr.write(f"{item.code} {item.path} {item.message}\n")
+            export_status = 2
+        except (OSError, ValueError):
+            sys.stderr.write("Tool audit error: candidate policy could not be exported\n")
+            export_status = 2
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
+    elif server_id is not None:
+        sys.stderr.write("--server-id requires --emit-candidate\n")
+        return 2
+
     if output_json:
-        sys.stdout.write(json.dumps(serialize_audit_report(result), indent=2, ensure_ascii=False) + "\n")
+        report = serialize_audit_report(result)
+        if candidate_summary is not None:
+            report["candidate_policy"] = candidate_summary
+        sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     else:
         sys.stdout.write(
             "Lethal trifecta: " + ("active" if result["trifecta_active"] else "not detected") + "\n"
@@ -419,7 +475,11 @@ def run_trifecta_audit_cli(manifest_path: Path, output_json: bool = False) -> in
             + f"Mutation review: {', '.join(result['mutation_review_tools']) or '(none)'}\n"
             + f"MCP03 findings: {sum(len(item['findings']) for item in result['mcp03_findings'])}\n"
         )
-    return 0
+        if candidate_summary is not None:
+            sys.stdout.write(f"Candidate policy digest: {candidate_summary['policy_digest']}\n")
+            for warning in candidate_summary["warnings"]:
+                sys.stdout.write(f"Candidate warning: {warning}\n")
+    return export_status
 
 
 def build_audit_tools_parser() -> argparse.ArgumentParser:
@@ -427,5 +487,7 @@ def build_audit_tools_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="tripwire audit-tools", description="Audit an MCP tool manifest.")
     parser.add_argument("manifest", type=Path, help="JSON manifest path (array or {tools: [...]})")
     parser.add_argument("--json", "--output-json", action="store_true", dest="output_json", help="Print JSON results")
+    parser.add_argument("--emit-candidate", type=Path, metavar="PATH", help="Export a behavioral policy candidate.")
+    parser.add_argument("--server-id", help="Set the candidate's single-server scope.")
     return parser
 

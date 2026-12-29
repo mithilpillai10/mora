@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import re
 import stat
 import tomllib
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import config
+
+if TYPE_CHECKING:
+    from tripwire.behavior_policy import BehaviorPolicy, CompiledBehaviorPolicy, DriftReport, ValidationResult
 
 
 class PolicyError(Exception):
@@ -160,7 +164,7 @@ def _read_policy_toml(policy_path: Path) -> dict[str, Any]:
     return data
 
 
-def load_policy(path: str | Path) -> Policy:
+def load_policy(path: str | Path, *, aggregate: bool = False) -> Policy:
     """Load and validate a gateway TOML policy file up to 256 KiB."""
     policy_path = Path(path).absolute()
     data = _read_policy_toml(policy_path)
@@ -187,25 +191,27 @@ def load_policy(path: str | Path) -> Policy:
                 raise PolicyError("gateway.ml_scope must be 'known', 'outbound', or 'off'")
             ml_scope = val
 
-    # 2. Downstream section (required)
-    if "downstream" not in data or not isinstance(data["downstream"], dict):
+    # 2. Only aggregate mode gets its downstreams from a separate configuration.
+    ds = data.get("downstream", {} if aggregate else None)
+    if not isinstance(ds, dict):
         raise PolicyError("[downstream] section is required and must be a table")
 
-    ds = data["downstream"]
     for k in ds:
         if k not in ("command", "env", "cwd"):
             raise PolicyError(f"Unknown key in [downstream]: '{k}'")
 
-    if "command" not in ds:
+    if "command" not in ds and not aggregate:
         raise PolicyError("downstream.command is required")
 
-    cmd = ds["command"]
-    if not isinstance(cmd, list) or len(cmd) == 0:
-        raise PolicyError("downstream.command must be a non-empty list of strings")
-    for item in cmd:
-        if not isinstance(item, str) or not item:
-            raise PolicyError("downstream.command elements must be non-empty strings")
-    downstream_command = list(cmd)
+    downstream_command = []
+    if "command" in ds:
+        cmd = ds["command"]
+        if not isinstance(cmd, list) or not cmd:
+            raise PolicyError("downstream.command must be a non-empty list of strings")
+        for item in cmd:
+            if not isinstance(item, str) or not item:
+                raise PolicyError("downstream.command elements must be non-empty strings")
+        downstream_command = list(cmd)
 
     downstream_cwd: Path | None = None
     if "cwd" in ds:
@@ -498,6 +504,64 @@ def load_policy(path: str | Path) -> Policy:
         skills=skills,
         tasks=tasks,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class BehaviorPolicyActivation:
+    """One reviewed snapshot bound to immutable trusted startup context."""
+
+    compiled: CompiledBehaviorPolicy
+    _artifact: BehaviorPolicy = field(repr=False)
+    single_server_id: str | None
+    _reserved_names: tuple[str, ...] = field(repr=False)
+
+    @classmethod
+    def bind(
+        cls,
+        artifact: BehaviorPolicy,
+        policy: Policy,
+        *,
+        single_server_id: str | None = None,
+        expected_server_ids: Sequence[str] | None = None,
+        expected_artifact_sha256: str | None = None,
+    ) -> tuple[BehaviorPolicyActivation, ValidationResult]:
+        from tripwire.behavior_policy import BehaviorPolicyError, compile_behavior_policy, validate_behavior_policy
+
+        context = dict(
+            operational_policy=policy,
+            single_server_id=single_server_id,
+            expected_server_ids=expected_server_ids,
+            expected_artifact_sha256=expected_artifact_sha256,
+        )
+        result = validate_behavior_policy(artifact, require_activatable=True, **context)
+        if not result.valid or not result.activatable or result.pending_checks != ("catalog_drift",):
+            raise BehaviorPolicyError(
+                "Behavioral policy failed startup validation", result.diagnostics, truncated=result.truncated,
+            )
+        compiled = compile_behavior_policy(artifact, **context)
+        return cls(compiled, artifact, single_server_id, tuple(decoy["name"] for decoy in policy.decoys)), result
+
+    def validate_catalog(self, catalogs: Mapping[str, Sequence[Mapping[str, Any]]]) -> DriftReport:
+        """Apply SCHEMA's authoritative catalog checks before publishing a generation."""
+        from tripwire.behavior_policy import BehaviorPolicyError, validate_behavior_policy
+
+        result = validate_behavior_policy(
+            self._artifact,
+            allowed_domains=self.compiled.operational_allowed_domains,
+            allowed_email_domains=self.compiled.operational_allowed_email_domains,
+            reserved_tool_names=self._reserved_names,
+            expected_server_ids=self.compiled.server_ids,
+            catalogs=catalogs,
+            catalog_complete=True,
+            require_activatable=True,
+        )
+        if not result.valid or not result.activatable or result.pending_checks or result.drift_report is None:
+            raise BehaviorPolicyError(
+                "Behavioral policy rejected the complete upstream catalog",
+                result.diagnostics,
+                truncated=result.truncated,
+            )
+        return result.drift_report
 
 
 def _parse_skills_policy(data: dict[str, Any]) -> SkillsPolicy:

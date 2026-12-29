@@ -58,11 +58,12 @@ export interface ApiFetchOptions {
   body?: unknown;
   method?: string;
   asText?: boolean;
+  acceptStatuses?: number[];
 }
 
 export async function apiFetch<T = unknown>(
   path: string,
-  { body, method = "GET", asText = false }: ApiFetchOptions = {},
+  { body, method = "GET", asText = false, acceptStatuses }: ApiFetchOptions = {},
 ): Promise<T> {
   const request = (token: string) => {
     const headers: Record<string, string> = {};
@@ -95,7 +96,8 @@ export async function apiFetch<T = unknown>(
     }
   }
 
-  if (!response.ok) {
+  const accepted = response.ok || (acceptStatuses?.includes(response.status) ?? false);
+  if (!accepted) {
     let detail: unknown;
     try {
       const data = (await response.json()) as { detail?: unknown };

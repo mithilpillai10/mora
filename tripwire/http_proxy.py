@@ -27,6 +27,7 @@ import urllib.parse
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 import anyio
 import httpx
+from mcp.types import CallToolResult
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
@@ -37,6 +38,8 @@ from tripwire.audit_chain import MAX_JSON_NESTING_DEPTH, AuditChainWriter, _chec
 from tripwire.delegation import (
     DelegationBudgetTracker,
     DelegationError,
+    DelegationExpiredError,
+    PROOF_MAX_SKEW_S,
     ProofReplayCache,
     RevocationStore,
     RootChainTaintLedger,
@@ -63,7 +66,7 @@ from tripwire.engine import (
     TaskSecurityError,
     policy_from_config,
 )
-from tripwire.policy import Policy
+from tripwire.policy import BehaviorPolicyActivation, Policy
 from tripwire.skills_integrity import SharedSkillCatalogState, SkillIntegrityError
 from tripwire.tasks_guard import TaskBinding, TaskRegistry
 from tripwire.tool_integrity import x_mcp_header_map
@@ -378,6 +381,7 @@ class HttpProxyConfig:
     http_client: httpx.AsyncClient | None = None
     delegation_root_public_key: Ed25519PublicKey | None = None
     revocation_store: RevocationStore | None = None
+    behavior_activation: BehaviorPolicyActivation | None = None
 
     def __post_init__(self) -> None:
         self.upstream_url = validate_upstream_url(
@@ -538,6 +542,11 @@ class PendingRequest:
     target_name: str | None = None
     principal_key: str | None = None
     resume_expiry: asyncio.TimerHandle | None = None
+    reviewed_ingress_in_flight: bool = False
+    call_catalog: SharedCatalogState | None = None
+    call_generation: int | None = None
+    finalize_call_admission: Callable[[Verdict | None], None] | None = None
+    original_tool_args: dict[str, Any] | None = None
 
 
 @dataclass
@@ -689,8 +698,11 @@ class SessionState:
     def discard_pending(self, entry: PendingRequest) -> None:
         assert entry.req_id is not None
         removed = self.pop_pending(_request_key(entry.req_id), expected=entry)
-        if removed is not None and removed.ingress_lease is not None:
-            removed.ingress_lease.release_sync()
+        if removed is not None:
+            if removed.reviewed_ingress_in_flight:
+                self.engine.reviewed_inspection_uncertain = True
+            if removed.ingress_lease is not None:
+                removed.ingress_lease.release_sync()
 
     def stage_completed_lease(self, lease: _IngressBarrierLease | None) -> None:
         if lease is None:
@@ -810,6 +822,9 @@ class SessionManager:
         credentials: frozenset[str],
     ) -> None:
         self._cfg = cfg
+        self._behavior_activation = cfg.behavior_activation
+        if self._behavior_activation is not None and self._behavior_activation.single_server_id is None:
+            raise HttpProxyConfigError("HTTP requires a single-server behavioral policy binding")
         self._audit_writer = audit_writer
         self._credentials = credentials
         self._lock = threading.RLock()
@@ -973,6 +988,7 @@ class SessionManager:
             engine = SessionEngine(
                 policy=self._cfg.policy,
                 profile=self._cfg.profile,
+                behavior_activation=self._behavior_activation,
                 session_id=proxy_sid,
                 scenario_id=os.getenv("TRIPWIRE_SCENARIO_ID", ""),
                 task=os.getenv("TRIPWIRE_TASK", ""),
@@ -1013,6 +1029,7 @@ class SessionManager:
             engine = SessionEngine(
                 policy=self._cfg.policy,
                 profile=self._cfg.profile,
+                behavior_activation=self._behavior_activation,
                 session_id=principal_sid,
                 scenario_id=os.getenv("TRIPWIRE_SCENARIO_ID", ""),
                 task=os.getenv("TRIPWIRE_TASK", ""),
@@ -1362,6 +1379,7 @@ def _inspect_upstream_jsonrpc_item(
                             except ValueError as exc:
                                 raise SSEInspectionError(str(exc)) from exc
                             msg = {**msg, "result": inspected_mrtr}
+                            pending.reviewed_ingress_in_flight = False
                             return session.engine.redact_payload(msg, extra_credentials=pending.extra_credentials)
 
                     if pending.method == "resources/directory/read" and session.engine.is_task_shaped_payload(result):
@@ -1380,7 +1398,9 @@ def _inspect_upstream_jsonrpc_item(
                             else (pending.target_name or pending.method)
                         )
                         if pending.call is not None:
-                            tool_args = pending.call.args
+                            tool_args = (
+                                pending.original_tool_args if pending.original_tool_args is not None else pending.call.args
+                            )
                         elif pending.method in ("resources/read", "resources/directory/read") and pending.target_name:
                             tool_args = {"uri": pending.target_name}
                         else:
@@ -1402,11 +1422,14 @@ def _inspect_upstream_jsonrpc_item(
                         except (TaskSecurityError, ValueError) as exc:
                             raise SSEPolicyBlockError(str(exc), req_id=req_id) from exc
                         msg = {**msg, "result": canonical_task_env}
+                        pending.reviewed_ingress_in_flight = False
                         return session.engine.redact_payload(msg, extra_credentials=pending.extra_credentials)
 
                     if pending.method == "tools/list":
                         if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
                             raise SSEInspectionError("Malformed upstream tools/list result")
+                        if session.engine.behavior_activation is not None and result.get("resultType") not in (None, "complete"):
+                            raise SSEInspectionError("Incomplete upstream tools/list result")
                         next_cursor = result.get("nextCursor")
                         if next_cursor is not None and not isinstance(next_cursor, str):
                             raise SSEInspectionError("Invalid nextCursor in upstream tools/list result")
@@ -1483,6 +1506,8 @@ def _inspect_upstream_jsonrpc_item(
                         if pending.call is None:
                             raise SSEInspectionError("Missing call context for tools/call response")
                         try:
+                            if pending.reviewed_ingress_in_flight:
+                                CallToolResult.model_validate(result, strict=True)
                             inspected_result = session.engine.record_tool_result(
                                 pending.call,
                                 result,
@@ -1492,6 +1517,7 @@ def _inspect_upstream_jsonrpc_item(
                         except ValueError as exc:
                             raise SSEInspectionError(str(exc)) from exc
                         msg = {**msg, "result": inspected_result}
+                        pending.reviewed_ingress_in_flight = False
                     elif pending.method == "server/discover":
                         if not isinstance(result, dict):
                             raise SSEInspectionError("Malformed upstream server/discover result")
@@ -1505,6 +1531,8 @@ def _inspect_upstream_jsonrpc_item(
 
             return session.engine.redact_payload(msg, extra_credentials=pending.extra_credentials)
         finally:
+            if pending.reviewed_ingress_in_flight:
+                session.engine.reviewed_inspection_uncertain = True
             if pending.ingress_lease is not None:
                 session.stage_completed_lease(pending.ingress_lease)
 
@@ -2271,6 +2299,8 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
 
         try:
             with anyio.fail_after(cfg.request_timeout_s):
+                if dispatch is not None and dispatch.call_catalog is not None and dispatch.call is not None:
+                    dispatch.reviewed_ingress_in_flight = session.engine.is_ingress_capable_tool(dispatch.call.name)
                 upstream_resp = await client.send(upstream_request, stream=True, follow_redirects=False)
         except TimeoutError:
             return JSONResponse({"error": "upstream_timeout"}, status_code=504, headers=resp_headers)
@@ -2295,6 +2325,11 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 )
 
             if upstream_resp.status_code >= 400:
+                if (
+                    upstream_resp.status_code == 404 and session.upstream_session_id is not None
+                    and session.engine.behavior_activation is not None
+                ):
+                    session.engine.on_tools_list_changed()
                 return JSONResponse(
                     {"error": "upstream_error", "upstream_status": upstream_resp.status_code},
                     status_code=upstream_resp.status_code,
@@ -2311,6 +2346,11 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
             if not session.is_modern:
                 upstream_sid = upstream_resp.headers.get(MCP_SESSION_ID_HEADER)
                 if upstream_sid and _is_valid_session_id(upstream_sid):
+                    if (
+                        session.engine.behavior_activation is not None
+                        and session.upstream_session_id not in (None, upstream_sid)
+                    ):
+                        session.engine.on_tools_list_changed()
                     session.upstream_session_id = upstream_sid
 
             content_type = (upstream_resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
@@ -2694,6 +2734,16 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 session_id=session.engine.session_id,
                 task=session.engine.task,
             )
+            reviewed = session.engine.behavior_activation is not None
+            reviewed_ingress_pending = False
+            if reviewed:
+                if expected_catalog is None:
+                    expected_catalog = session.engine.active_catalog()
+                    expected_generation, _ = expected_catalog.get_tool_schema_with_generation(call.name)
+                with session.pending_lock:
+                    reviewed_ingress_pending = any(
+                        entry.reviewed_ingress_in_flight for entry in session.pending_requests.values()
+                    )
             decision = session.engine.evaluate_call(
                 call,
                 expected_catalog=expected_catalog,
@@ -2701,13 +2751,16 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 delegation=delegation,
                 consume_delegation_budget=False,
                 extra_credentials=extra_credentials,
+                reviewed_ingress_pending=reviewed_ingress_pending,
+                input_responses=input_responses if reviewed and has_input_responses else None,
+                defer_admission=reviewed,
             )
             if not decision.should_forward:
                 return _blocked_rpc_error(
                     session, req_id, decision.verdict, extra_credentials=extra_credentials
                 ), 200, None
 
-            if has_input_responses:
+            if has_input_responses and not reviewed:
                 assert isinstance(input_responses, Mapping)
                 try:
                     combined_bytes = len(
@@ -2739,8 +2792,14 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                     delegation=delegation,
                     extra_credentials=extra_credentials,
                     principal_key=eff_pk,
+                    call_catalog=expected_catalog if reviewed else None,
+                    call_generation=expected_generation if reviewed else None,
+                    finalize_call_admission=decision.finalize_admission,
+                    original_tool_args=tool_args if reviewed and has_input_responses else None,
                 ),
             ):
+                if decision.finalize_admission is not None:
+                    decision.finalize_admission(Verdict("block", "none", "Unable to register pending request", 0.0))
                 raise ValueError("Duplicate or excessive outstanding JSON-RPC request id")
             return None, 200, pending_key
 
@@ -3004,7 +3063,10 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         return _jsonrpc_error_obj(req_id, -32602, "Invalid cursor for tools/list"), 400, None
                     cursor = raw_cursor
             assert pending_key is not None
-            expected_gens = session.engine.snapshot_catalog_generations()
+            if cursor is None and session.engine.behavior_activation is not None:
+                expected_gens = session.engine.begin_reviewed_catalog_refresh()
+            else:
+                expected_gens = session.engine.snapshot_catalog_generations()
             if not session.register_pending(
                 pending_key,
                 PendingRequest(
@@ -3064,18 +3126,31 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                 permit_acquired = False
                 sessions.release_stream_permit(session)
 
-        def check_delegation_active() -> JSONResponse | None:
-            if delegation is not None:
-                try:
-                    delegation.assert_active(revocation_store=sessions.revocation_store)
-                except (DelegationError, ValueError, TypeError) as exc:
-                    return JSONResponse(
-                        {"error": "Delegation forbidden",
-                         "reason": redact_diagnostics(str(exc), credentials | extra_credentials)},
-                        status_code=403,
-                        headers=resp_headers,
-                    )
-            return None
+        def assert_delegation_active(*, check_proof_age: bool = False) -> None:
+            assert delegation is not None
+            try:
+                delegation.assert_active(revocation_store=sessions.revocation_store)
+            except DelegationError:
+                raise
+            except (ValueError, TypeError) as exc:
+                raise DelegationError(str(exc)) from exc
+            proof_iat = getattr(request.state, "delegation_proof_iat", None)
+            if check_proof_age and proof_iat is not None and abs(time.time() - proof_iat) > PROOF_MAX_SKEW_S:
+                raise DelegationExpiredError("holder proof iat outside allowed clock skew")
+
+        def delegation_error(exc: Exception) -> JSONResponse:
+            return JSONResponse(
+                {"error": "Delegation forbidden", "reason": redact_diagnostics(str(exc), credentials | extra_credentials)},
+                status_code=403,
+                headers=resp_headers,
+            )
+
+        def assert_dispatch_catalog(dispatch: PendingRequest | None) -> None:
+            if dispatch is not None and dispatch.call_catalog is not None:
+                active_catalog = session.engine.active_catalog()
+                active_catalog.enforce_ttl()
+                if active_catalog is not dispatch.call_catalog or active_catalog.generation != dispatch.call_generation:
+                    raise StaleCatalogError("Tool catalog changed before dispatch")
 
         try:
             remaining_for_batch = max(0.0, request_deadline - asyncio.get_running_loop().time())
@@ -3142,9 +3217,10 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                             await sessions.taint_barrier.wait_for_ingress(
                                 delegation.root_jti, timeout=cfg.request_timeout_s
                             )
-                        active_err = check_delegation_active()
-                        if active_err is not None:
-                            return active_err
+                        try:
+                            assert_delegation_active()
+                        except (DelegationError, ValueError, TypeError) as exc:
+                            return delegation_error(exc)
 
                     extra_headers = dict(parsed_modern_headers.base_headers) if parsed_modern_headers else {}
                     try:
@@ -3193,7 +3269,18 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         continue
 
                     dispatch = session.get_pending(pending_key) if pending_key is not None else None
+                    finalize_admission = dispatch.finalize_call_admission if dispatch is not None else None
+                    admission_denial = None
                     keep_pending = False
+
+                    def complete_reviewed_admission() -> None:
+                        nonlocal finalize_admission
+                        if finalize_admission is not None:
+                            assert dispatch is not None
+                            finalize, finalize_admission = finalize_admission, None
+                            dispatch.finalize_call_admission = None
+                            finalize(None)
+
                     try:
                         if batch is not None:
                             batch.check_deadline()
@@ -3206,17 +3293,19 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                                 ),
                             )
                         except (ValueError, TypeError, httpx.HTTPError):
+                            admission_denial = Verdict("block", "none", "Unable to prepare upstream request", 0.0)
                             return JSONResponse(
                                 _jsonrpc_error_obj(item.get("id"), -32600, "Unable to prepare upstream request"),
                                 status_code=400,
                                 headers=resp_headers,
                             )
 
-                        active_err = check_delegation_active()
-                        if active_err is not None:
-                            return active_err
+                        if delegation is not None:
+                            assert_delegation_active(check_proof_age=finalize_admission is not None)
                         if batch is not None:
                             batch.check_deadline()
+
+                        assert_dispatch_catalog(dispatch)
 
                         if (
                             dispatch is not None and delegation is not None
@@ -3246,17 +3335,30 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                                     action="block", detector="policy", reason=f"MCP02/SEP-2663: {reason}", score=1.0
                                 )
                         if verdict is None and delegation is not None and _item_requires_delegation_budget(item):
-                            verdict = session.engine.consume_delegation_budget(delegation)
+                            def admit_reviewed_call() -> None:
+                                assert_dispatch_catalog(dispatch)
+                                assert_delegation_active(check_proof_age=True)
+                                # Audit failure aborts both the debit and dispatch.
+                                complete_reviewed_admission()
+
+                            verdict = (
+                                session.engine.consume_delegation_budget(delegation, handoff=admit_reviewed_call)
+                                if finalize_admission is not None
+                                else session.engine.consume_delegation_budget(delegation)
+                            )
                             if verdict is not None:
                                 if round_task_id is not None:
                                     session.engine.task_registry.rollback_input_required_round(
                                         round_task_id, expected_seq=round_seq
                                     )
-                                session.engine.emit_delegation_block_verdict(
-                                    _budget_audit_label(item), verdict, delegation,
-                                    extra_credentials=extra_credentials,
-                                )
+                                if finalize_admission is None:
+                                    session.engine.emit_delegation_block_verdict(
+                                        _budget_audit_label(item), verdict, delegation,
+                                        extra_credentials=extra_credentials,
+                                        tool_call=method == "tools/call",
+                                    )
                         if verdict is not None:
+                            admission_denial = verdict
                             err = _blocked_rpc_error(
                                 session, item.get("id"), verdict, extra_credentials=extra_credentials
                             )
@@ -3269,6 +3371,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                             batch.add(err)
                             continue
 
+                        complete_reviewed_admission()
                         outcome = await _forward_single_upstream(
                             request, session, upstream_request, dispatch,
                             batch=batch, release_lock_on_return=lock_acquired,
@@ -3288,7 +3391,18 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         if batch is None or isinstance(outcome, JSONResponse):
                             assert outcome is not None
                             return outcome
+                    except StaleCatalogError as exc:
+                        admission_denial = Verdict("block", "none", str(exc), 0.0)
+                        return JSONResponse(
+                            _jsonrpc_error_obj(item.get("id"), -32003, str(exc)),
+                            status_code=200, headers=resp_headers,
+                        )
+                    except DelegationError as exc:
+                        admission_denial = Verdict("block", "policy", f"MCP02 delegation forbidden: {exc}", 1.0)
+                        return delegation_error(exc)
                     finally:
+                        if finalize_admission is not None:
+                            finalize_admission(admission_denial or Verdict("block", "none", "Forwarding admission aborted", 0.0))
                         if dispatch is not None and not keep_pending and dispatch.resume_expiry is None:
                             session.discard_pending(dispatch)
 
@@ -3650,7 +3764,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
         if raw_proof:
             body_sha256 = hashlib.sha256(body_bytes).hexdigest()
             try:
-                await anyio.to_thread.run_sync(
+                proof = await anyio.to_thread.run_sync(
                     lambda: verify_holder_proof(
                         raw_proof,
                         verified.leaf_cnf,
@@ -3663,6 +3777,7 @@ def create_http_proxy_app(cfg: HttpProxyConfig) -> Starlette:
                         cnf_validated=True,
                     )
                 )
+                request.state.delegation_proof_iat = proof["iat"]
             except (DelegationError, ValueError, TypeError) as exc:
                 safe_reason = redact_diagnostics(str(exc), credentials | req_secrets)
                 return None, req_secrets, JSONResponse(

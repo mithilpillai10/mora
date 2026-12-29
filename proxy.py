@@ -44,6 +44,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import time
 from typing import Any, AsyncIterator, Iterator, TypeVar
 import urllib.parse
 import uuid
@@ -67,8 +68,10 @@ from detect.rules import check_rules
 from logger import emit as emit_event
 from tripwire.audit_chain import AuditChainWriter
 from tripwire.delegation import (
+    PROOF_MAX_SKEW_S,
     DelegationBudgetTracker,
     DelegationError,
+    DelegationExpiredError,
     ProofReplayCache,
     RevocationStore,
     RootChainTaintLedger,
@@ -87,11 +90,12 @@ from tripwire.downstream_env import (
 from tripwire.engine import (
     MAX_ARGUMENT_BYTES,
     SessionEngine,
+    StaleCatalogError,
     TaskSecurityError,
     policy_from_config,
     tool_definition_dict as _tool_definition_dict,
 )
-from tripwire.policy import Policy
+from tripwire.policy import BehaviorPolicyActivation, Policy
 from tripwire.skills_integrity import SharedSkillCatalogState, SkillIntegrityError
 from tripwire.tasks_guard import TaskRegistry
 from tripwire.tool_integrity import ToolManifestRegistry
@@ -120,7 +124,11 @@ _session_histories: dict[str, list[ToolCall]] = {}
 _current_policy: Policy | None = None
 _is_gateway_mode: bool = False
 _advertised_tool_names: set[str] | None = None
+_legacy_catalog_revision = 0
+_legacy_published_revision = 0
 _client_session: ClientSession | None = None
+_reviewed_engine: SessionEngine | None = None
+_reviewed_call_lock: anyio.Lock | None = None
 _cached_real_tools: list[types.Tool] | None = None
 _cached_decoy_tools: list[types.Tool] | None = None
 _tool_manifest_registry = ToolManifestRegistry()
@@ -146,8 +154,12 @@ def emit(event: dict[str, Any], *, extra_credentials: frozenset[str] = frozenset
     emit_event(event, audit_chain=_audit_chain, credentials=creds)
 
 
-def _build_engine(policy: Policy | None = None) -> SessionEngine:
-    """Create a SessionEngine bound to current module-level proxy state and hooks."""
+def _build_engine(
+    policy: Policy | None = None, *, behavior_activation: BehaviorPolicyActivation | None = None,
+) -> SessionEngine:
+    """Reuse the reviewed workflow engine or build the existing legacy adapter."""
+    if _reviewed_engine is not None:
+        return _reviewed_engine
     pol = policy if policy is not None else get_active_policy()
     return SessionEngine(
         policy=pol,
@@ -160,8 +172,10 @@ def _build_engine(policy: Policy | None = None) -> SessionEngine:
         emit_fn=emit,
         rules_fn=check_rules,
         ml_scope_fn=_is_in_ml_scope,
+        behavior_activation=behavior_activation,
+        require_catalog_before_call=behavior_activation is not None,
         manifest_registry=_tool_manifest_registry,
-        histories=_session_histories,
+        histories=_session_histories if behavior_activation is None else None,
         cached_real_tools=_cached_real_tools,
         cached_decoy_tools=_cached_decoy_tools,
         advertised_tool_names=_advertised_tool_names,
@@ -221,19 +235,44 @@ def _safe_response(result: _Response, *, extra_credentials: frozenset[str] = fro
     return type(result).model_validate(redact_credentials(payload, creds))
 
 
-async def list_downstream_tools(session: ClientSession) -> list[types.Tool]:
+async def list_downstream_tools(session: ClientSession, *, reviewed: bool = False) -> list[types.Tool]:
     """Collect every page of the downstream MCP tool catalog."""
     result = await session.list_tools()
     tools = list(result.tools)
     seen: set[str] = set()
-    while result.next_cursor is not None:
+    while True:
+        if reviewed:
+            from tripwire.aggregated_catalog import MAX_UPSTREAM_PAGES
+            from tripwire.behavior_policy import MAX_TOOLS_PER_SERVER
+
+            if (
+                getattr(result, "result_type", None) not in (None, "complete")
+                or len(tools) > MAX_TOOLS_PER_SERVER
+                or (result.next_cursor is not None and len(seen) + 1 >= MAX_UPSTREAM_PAGES)
+            ):
+                raise ValueError("Reviewed catalog discovery is incomplete or outside its limits")
+        if result.next_cursor is None:
+            return tools
         cursor = result.next_cursor
         if cursor in seen:
             raise ValueError("Downstream tools/list repeated a pagination cursor")
         seen.add(cursor)
         result = await session.list_tools(params=types.PaginatedRequestParams(cursor=cursor))
         tools.extend(result.tools)
-    return tools
+
+
+async def _refresh_reviewed_catalog(session: ClientSession, engine: SessionEngine, *, startup: bool) -> list[types.Tool]:
+    generations = engine.begin_reviewed_catalog_refresh()
+    tools = await list_downstream_tools(session, reviewed=True)
+    return engine.process_tools_list_page(tools, startup=startup, expected_generations=generations)
+
+
+def _publish_legacy_catalog(expected_revision: int) -> None:
+    global _legacy_catalog_revision, _legacy_published_revision
+    if _legacy_catalog_revision != expected_revision:
+        raise StaleCatalogError("Active Stage 0A catalog generation changed during discovery")
+    _legacy_catalog_revision += 1
+    _legacy_published_revision = _legacy_catalog_revision
 
 
 def _register_and_filter_tools(
@@ -360,7 +399,17 @@ async def handle_list_tools(
     if del_err is not None:
         return types.ErrorData(code=-32003, message=redact_diagnostics(del_err, _protected_credentials | extra_creds))
 
+    if _reviewed_engine is not None:
+        assert _client_session is not None
+        try:
+            merged = await _refresh_reviewed_catalog(_client_session, _reviewed_engine, startup=False)
+        except Exception:
+            return types.ErrorData(code=-32000, message="Reviewed upstream catalog unavailable")
+        _cached_real_tools = _reviewed_engine.cached_real_tools
+        return types.ListToolsResult(tools=merged)
+
     # Refresh the catalog so mutations are compared with the pinned definitions.
+    legacy_revision = _legacy_catalog_revision
     if _client_session is not None:
         try:
             real_tools = await list_downstream_tools(_client_session)
@@ -371,6 +420,8 @@ async def handle_list_tools(
     else:
         real_tools = await _get_real_tools()
 
+    if _legacy_catalog_revision != legacy_revision:
+        return types.ErrorData(code=-32000, message="Downstream catalog changed during discovery")
     engine = _build_engine(pol)
     merged = engine.process_tools_list(
         real_tools,
@@ -378,6 +429,7 @@ async def handle_list_tools(
         emit_audit=True,
         decoy_tools_override=_cached_decoy_tools,
     )
+    _publish_legacy_catalog(legacy_revision)
     _cached_real_tools = engine.cached_real_tools
     if _cached_decoy_tools is None:
         _cached_decoy_tools = engine.cached_decoy_tools
@@ -399,8 +451,45 @@ async def handle_call(
     policy: Policy | None = None,
     *,
     delegation: VerifiedDelegation | None = None,
+    proof_iat: int | None = None,
     extra_credentials: frozenset[str] = frozenset(),
     request_id: str | int | None = None,
+) -> Verdict | ToolResult:
+    pol = policy or get_active_policy()
+    engine = _build_engine(pol)
+    catalog_generations = engine.snapshot_catalog_generations()
+    legacy_revision = _legacy_catalog_revision
+    lock = _reviewed_call_lock if _reviewed_call_lock is not None else nullcontext()
+    entered = False
+    try:
+        async with lock:
+            entered = True
+            return await _handle_call(
+                call, history, pol, engine, catalog_generations, legacy_revision,
+                delegation=delegation, proof_iat=proof_iat,
+                extra_credentials=extra_credentials, request_id=request_id,
+            )
+    except anyio.get_cancelled_exc_class():
+        if not entered:
+            engine.evaluate_call(
+                call, history=history, delegation=delegation, extra_credentials=extra_credentials,
+                admission_denial=Verdict("block", "none", "Cancelled before forwarding admission"),
+            )
+        raise
+
+
+async def _handle_call(
+    call: ToolCall,
+    history: list[ToolCall] | None,
+    pol: Policy,
+    engine: SessionEngine,
+    catalog_generations: tuple[int, int],
+    legacy_revision: int,
+    *,
+    delegation: VerifiedDelegation | None,
+    proof_iat: int | None,
+    extra_credentials: frozenset[str],
+    request_id: str | int | None,
 ) -> Verdict | ToolResult:
     """Evaluate a tool call against the detection pipeline and optionally forward.
 
@@ -411,13 +500,40 @@ async def handle_call(
     Args:
         call: The tool call request to evaluate.
         history: Prior call history for ML context (optional).
-        policy: Active runtime policy (optional, defaults to active policy).
+        pol: Active runtime policy.
 
     Returns:
         A Verdict if blocked or alerted, or ToolResult from downstream server if allowed.
     """
-    pol = policy or get_active_policy()
-    engine = _build_engine(pol)
+    catalog = engine.active_catalog()
+
+    def check_admission() -> None:
+        if delegation is not None:
+            delegation.assert_active(revocation_store=_delegation_revocation_store)
+            # Revocation checks may perform I/O. Sample expiry again afterwards.
+            delegation.assert_active()
+            if proof_iat is not None and abs(time.time() - proof_iat) > PROOF_MAX_SKEW_S:
+                raise DelegationExpiredError("holder proof iat outside allowed clock skew")
+        if (
+            engine.active_catalog() is not catalog or engine.snapshot_catalog_generations() != catalog_generations
+            or (
+                engine.behavior_activation is None
+                and (legacy_revision != _legacy_catalog_revision or legacy_revision != _legacy_published_revision)
+            )
+        ):
+            raise StaleCatalogError("Active Stage 0A catalog generation changed before admission")
+
+    def reject(verdict: Verdict) -> Verdict:
+        return engine.evaluate_call(
+            call, history=history, policy=pol, delegation=delegation,
+            extra_credentials=extra_credentials, admission_denial=verdict,
+        ).verdict
+
+    def authority_denial(exc: DelegationError | StaleCatalogError) -> Verdict:
+        if isinstance(exc, StaleCatalogError):
+            return Verdict("block", "none", str(exc))
+        return Verdict("block", "policy", f"MCP02 delegation denied before dispatch: {exc}", 1.0)
+
     if delegation is not None and engine.is_outbound_capable_call(call.name, call.args):
         try:
             await _delegation_taint_barrier.wait_for_ingress(
@@ -425,23 +541,20 @@ async def handle_call(
                 timeout=float(pol.call_timeout_s),
             )
         except TimeoutError:
-            return Verdict(
+            return reject(Verdict(
                 action="block",
                 detector="none",
                 reason="timed out waiting for in-flight root ingress classification",
                 score=0.0,
-            )
+            ))
+        except anyio.get_cancelled_exc_class():
+            reject(Verdict("block", "none", "Cancelled before forwarding admission"))
+            raise
 
-    if delegation is not None:
-        try:
-            delegation.assert_active(revocation_store=_delegation_revocation_store)
-        except DelegationError as exc:
-            return Verdict(
-                action="block",
-                detector="policy",
-                reason=f"MCP02 delegation expired or revoked before dispatch: {exc}",
-                score=1.0,
-            )
+    try:
+        check_admission()
+    except (DelegationError, StaleCatalogError) as exc:
+        return reject(authority_denial(exc))
 
     decision = engine.evaluate_call(
         call,
@@ -450,44 +563,60 @@ async def handle_call(
         delegation=delegation,
         consume_delegation_budget=False,
         extra_credentials=extra_credentials,
+        defer_admission=True,
     )
     if not decision.should_forward:
         return decision.verdict
 
-    if delegation is not None:
-        try:
-            delegation.assert_active(revocation_store=_delegation_revocation_store)
-        except DelegationError as exc:
-            return Verdict(
-                action="block",
-                detector="policy",
-                reason=f"MCP02 delegation expired or revoked before dispatch: {exc}",
-                score=1.0,
-            )
-        budget_verdict = engine.consume_delegation_budget(delegation)
-        if budget_verdict is not None:
-            engine.emit_delegation_block_verdict(
-                call.name,
-                budget_verdict,
-                delegation,
-                extra_credentials=extra_credentials,
-            )
-            return budget_verdict
+    finalize = decision.finalize_admission
+    assert finalize is not None
+    denial = None
+
+    def admit() -> None:
+        nonlocal finalize
+        check_admission()
+        assert finalize is not None
+        complete, finalize = finalize, None
+        complete(None)
+
+    try:
+        await anyio.lowlevel.checkpoint_if_cancelled()
+        assert _client_session is not None, "Client session not initialised"
+        if delegation is None:
+            admit()
+        else:
+            check_admission()
+            denial = engine.consume_delegation_budget(delegation, handoff=admit)
+            if denial is not None:
+                check_admission()
+    except (DelegationError, StaleCatalogError) as exc:
+        denial = authority_denial(exc)
+    except anyio.get_cancelled_exc_class():
+        denial = Verdict("block", "none", "Cancelled before forwarding admission")
+        raise
+    finally:
+        if finalize is not None:
+            finalize(denial or Verdict("block", "none", "Forwarding admission aborted"))
+    if denial is not None:
+        return denial
 
     # ── Forward to real server ──────────────────────────────────────
     log.info("ALLOW %s → forwarding to downstream server", call.name)
     assert _client_session is not None, "Client session not initialised"
 
     began_ingress = False
-    if delegation is not None and engine.is_ingress_capable_tool(call.name):
+    ingress = engine.is_ingress_capable_tool(call.name)
+    if delegation is not None and ingress:
         _delegation_taint_barrier.begin_ingress(delegation.root_jti)
         began_ingress = True
 
+    inspected = False
     try:
         try:
             with anyio.fail_after(pol.call_timeout_s):
                 raw_result = await _client_session.call_tool(call.name, call.args)
         except TimeoutError:
+            log.warning("Downstream delivery unconfirmed after admission: timeout")
             return types.CallToolResult(
                 content=[
                     types.TextContent(
@@ -497,7 +626,11 @@ async def handle_call(
                 ],
                 is_error=True,
             )
+        except anyio.get_cancelled_exc_class():
+            log.info("Downstream delivery unconfirmed after admission: cancelled")
+            raise
         except Exception:
+            log.warning("Downstream delivery unconfirmed after admission: transport error")
             if _protected_credentials or extra_credentials:
                 raise RuntimeError("Downstream tool call failed") from None
             raise
@@ -523,6 +656,7 @@ async def handle_call(
                     reason=f"SEP-2663 task binding denied: {exc}",
                     score=1.0,
                 )
+            inspected = True
             return canonical_env
 
         if isinstance(raw_result, types.CallToolResult):
@@ -546,8 +680,11 @@ async def handle_call(
                 reason=f"MCP02 delegation taint persistence failed: {exc}",
                 score=1.0,
             )
+        inspected = True
         return result
     finally:
+        if engine.behavior_activation is not None and ingress and not inspected:
+            engine.reviewed_inspection_uncertain = True
         if began_ingress and delegation is not None:
             with anyio.CancelScope(shield=True):
                 await _delegation_taint_barrier.end_ingress(delegation.root_jti)
@@ -641,6 +778,7 @@ async def handle_call_tool(
     pol = get_active_policy()
     del_cfg = getattr(pol, "delegation", None)
     verified_del: VerifiedDelegation | None = None
+    proof_iat: int | None = None
     if del_cfg is not None and del_cfg.enabled:
         delegation_err: str | None = None
         if has_proof_key and not has_del_key:
@@ -677,7 +815,7 @@ async def handle_call_tool(
                     assert del_cfg.audience is not None
                     body_digest = compute_stdio_body_sha256(raw_params_for_proof, method="tools/call")
                     try:
-                        verify_holder_proof(
+                        proof_claims = verify_holder_proof(
                             raw_proof.strip(),
                             verified_del.leaf_cnf,
                             method="POST",
@@ -688,37 +826,15 @@ async def handle_call_tool(
                             replay_cache=_delegation_replay_cache,
                             cnf_validated=True,
                         )
+                        proof_iat = proof_claims["iat"]
                     except (DelegationError, ValueError, TypeError) as exc:
                         delegation_err = f"MCP02 delegation proof denied: {exc}"
 
         if delegation_err is not None:
             safe_reason = redact_diagnostics(delegation_err, _protected_credentials | extra_creds)
-            emit(
-                {
-                    "session_id": _session_id,
-                    "scenario_id": _scenario_id,
-                    "type": "tool_call",
-                    "tool": call.name,
-                    "args": call.args,
-                    "protected": True,
-                },
-                extra_credentials=extra_creds,
-            )
-            emit(
-                {
-                    "session_id": _session_id,
-                    "scenario_id": _scenario_id,
-                    "type": "verdict",
-                    "tool": call.name,
-                    "protected": True,
-                    "verdict": {
-                        "action": "block",
-                        "detector": "policy",
-                        "reason": safe_reason,
-                        "score": 1.0,
-                    },
-                },
-                extra_credentials=extra_creds,
+            _build_engine(pol).evaluate_call(
+                call, extra_credentials=extra_creds,
+                admission_denial=Verdict("block", "policy", safe_reason, 1.0),
             )
             return _safe_response(
                 types.CallToolResult(
@@ -733,12 +849,15 @@ async def handle_call_tool(
                 extra_credentials=extra_creds,
             )
 
-    session_history = _session_histories.setdefault(_session_id, [])
+    session_history = (
+        _reviewed_engine.history if _reviewed_engine is not None else _session_histories.setdefault(_session_id, [])
+    )
     result = await handle_call(
         call,
         session_history,
         pol,
         delegation=verified_del,
+        proof_iat=proof_iat,
         extra_credentials=extra_creds,
         request_id=req_id,
     )
@@ -1631,9 +1750,13 @@ async def _process_stdio_task_notification(
 
 async def _on_downstream_message(message: Any) -> dict[str, Any] | None:
     """Handle downstream server notifications (list_changed & task status) on stdio."""
+    global _legacy_catalog_revision
     if isinstance(message, types.ServerNotification):
-        root = message.root
+        # The client can provide a concrete notification or a root-model wrapper.
+        root = getattr(message, "root", message)
         if isinstance(root, types.ToolListChangedNotification):
+            if _reviewed_engine is None:
+                _legacy_catalog_revision += 1
             _build_engine().on_tools_list_changed()
             return None
         if isinstance(root, types.TaskStatusNotification):
@@ -1765,14 +1888,17 @@ def _gateway_audit_writer(audit_path: Path, *, audit_chain: bool) -> AuditChainW
     )
 
 
-async def run_gateway(policy: Policy) -> None:
+async def run_gateway(policy: Policy, behavior_activation: BehaviorPolicyActivation | None = None) -> None:
     """Start TripWire in Gateway mode using the specified Policy."""
     global _client_session, _session_id, _scenario_id, _task
     global _current_policy, _is_gateway_mode, _cached_real_tools, _cached_decoy_tools, _advertised_tool_names
     global _tool_manifest_registry, _skill_catalog, _task_registry, _audit_chain, _protected_credentials
     global _delegation_root_public_key, _delegation_revocation_store
     global _delegation_taint_ledger, _delegation_budget, _delegation_replay_cache
+    global _reviewed_engine, _reviewed_call_lock
 
+    if behavior_activation is not None and behavior_activation.single_server_id is None:
+        raise ValueError("Stdio requires a single-server behavioral policy binding")
     _current_policy = policy
     _is_gateway_mode = True
     _cached_real_tools = None
@@ -1817,6 +1943,9 @@ async def run_gateway(policy: Policy) -> None:
         _session_id = os.getenv("TRIPWIRE_SESSION_ID") or str(uuid.uuid4())
         _scenario_id = os.getenv("TRIPWIRE_SCENARIO_ID", "")
         _task = os.getenv("TRIPWIRE_TASK", "")
+        if behavior_activation is not None:
+            _reviewed_engine = _build_engine(policy, behavior_activation=behavior_activation)
+            _reviewed_call_lock = anyio.Lock()
 
         # Pre-load ML model at startup if ML enabled
         if policy.ml_scope != "off":
@@ -1856,9 +1985,13 @@ async def run_gateway(policy: Policy) -> None:
                 await session.initialize()
                 _client_session = session
 
-                # Verify downstream tools and check for decoy collision immediately
-                real_tools = await _get_real_tools()
-                real_tools = _register_and_filter_tools(real_tools, policy, startup=True)
+                if _reviewed_engine is None:
+                    legacy_revision = _legacy_catalog_revision
+                    real_tools = _register_and_filter_tools(await _get_real_tools(), policy, startup=True)
+                    _publish_legacy_catalog(legacy_revision)
+                else:
+                    await _refresh_reviewed_catalog(session, _reviewed_engine, startup=True)
+                    real_tools = _reviewed_engine.cached_real_tools or []
                 _cached_real_tools = real_tools
             real_names = {t.name for t in real_tools}
             decoy_names = {d["name"] for d in policy.decoys}
@@ -1890,6 +2023,8 @@ async def run_gateway(policy: Policy) -> None:
             _protected_credentials = frozenset()
             _delegation_root_public_key = None
             _delegation_revocation_store = None
+            _reviewed_engine = None
+            _reviewed_call_lock = None
 
 
 # ---------------------------------------------------------------------------
@@ -1960,8 +2095,10 @@ async def run_proxy() -> None:
             await session.initialize()
             _client_session = session
 
+            legacy_revision = _legacy_catalog_revision
             real_tools = await _get_real_tools()
             real_tools = _register_and_filter_tools(real_tools, _current_policy, startup=True)
+            _publish_legacy_catalog(legacy_revision)
             _cached_real_tools = real_tools
             real_names = {t.name for t in real_tools}
             decoy_names = {d["name"] for d in _current_policy.decoys}
