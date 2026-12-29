@@ -154,6 +154,7 @@ export function pairLiveEvents(events: EventFrame[]): EventFrame[] {
         call.verdict = event.verdict;
         call.verdict_id = event.id;
         call.delegation = event.delegation ?? call.delegation;
+        call.policy = event.policy ?? call.policy;
         if (call.aggregate || event.aggregate) {
           const mergedAgg: AggregateAttribution = {
             ...call.aggregate,
@@ -222,6 +223,45 @@ export function actionOf(frame: EventFrame): string | undefined {
 
 export function reasonOf(frame: EventFrame): string {
   return frame.verdict?.reason || frame.reason || "";
+}
+
+export function shortDigest(digest: string | undefined): string {
+  if (!digest) return "—";
+  return digest.length > 23 ? `${digest.slice(0, 19)}…` : digest;
+}
+
+export function policyDriftTone(status: string | undefined): string {
+  switch (status) {
+    case "clean":
+      return "good";
+    case "warn":
+    case "incomplete_catalog":
+      return "warn";
+    case "quarantine":
+    case "fail_catalog":
+      return "bad";
+    default:
+      return "info";
+  }
+}
+
+export function policyDriftLabel(status: string | undefined): string {
+  switch (status) {
+    case "not_checked":
+      return "Not checked";
+    case "incomplete_catalog":
+      return "Incomplete catalog";
+    case "clean":
+      return "Clean";
+    case "warn":
+      return "Missing-tool warning";
+    case "quarantine":
+      return "Quarantined drift";
+    case "fail_catalog":
+      return "Catalog rejected";
+    default:
+      return status || "Unknown";
+  }
 }
 
 export function canaryEvidence(reason: string) {

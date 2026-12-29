@@ -1,4 +1,9 @@
-import type { AggregateAttribution, DelegationAttribution } from "./workbench";
+import type {
+  AggregateAttribution,
+  BehaviorToolRole,
+  DelegationAttribution,
+  PolicyAttribution,
+} from "./workbench";
 
 export type WorkspaceId = "stream" | "lab" | "trifecta" | "ledger";
 
@@ -59,6 +64,7 @@ export interface EventFrame {
   audit_chain_status?: string;
   delegation?: DelegationAttribution;
   aggregate?: AggregateAttribution;
+  policy?: PolicyAttribution;
   title?: string;
   step?: number;
   steps_total?: number;
@@ -258,6 +264,121 @@ export interface ManifestMcp03Finding {
   findings: string[];
 }
 
+export interface PolicyDiagnostic {
+  code: string;
+  path: string;
+  message: string;
+}
+
+export interface BehaviorToolRuleDoc {
+  roles: BehaviorToolRole[];
+  blocked: boolean;
+  tainted_numeric_caps?: { arg: string; max: number };
+  review_flags?: string[];
+}
+
+export interface BehaviorServerPolicyDoc {
+  server_id: string;
+  on_unknown_tool: "deny";
+  on_missing_tool: "warn" | "fail_catalog";
+  on_definition_drift: "quarantine" | "fail_catalog";
+  recipient_arg_keys: string[];
+  url_arg_keys: string[];
+  content_arg_keys: string[];
+  allowed_domains?: string[];
+  allowed_email_domains?: string[];
+  allowed_email_recipients?: string[];
+  expected_tool_digests: Record<string, string>;
+  tools: Record<string, BehaviorToolRuleDoc>;
+}
+
+export interface BehaviorPolicySourceDoc {
+  origin: string;
+  analyzer_version: string;
+  tool_count: number;
+  manifest_sha256?: string;
+}
+
+export interface BehaviorPolicyReviewDoc {
+  reviewed_by: string;
+  reviewed_at: string;
+  acknowledged_policy_digest: string;
+  notes?: string;
+}
+
+export interface BehaviorPolicyDoc {
+  artifact_kind: "mora.behavior_policy";
+  schema_version: 1;
+  state: "candidate" | "reviewed";
+  policy_id?: string;
+  source?: BehaviorPolicySourceDoc;
+  review?: BehaviorPolicyReviewDoc;
+  servers: BehaviorServerPolicyDoc[];
+}
+
+export interface CandidatePolicyPayload {
+  available: boolean;
+  state: "candidate" | null;
+  activatable: false;
+  server_ids: string[];
+  policy_digest: string | null;
+  artifact_digest: string | null;
+  json: BehaviorPolicyDoc | null;
+  toml: string | null;
+  suppressed_arg_keys_count: Record<string, number>;
+  total_suppressed_arg_keys: number;
+  unpinned_counts: Record<string, number>;
+  total_unpinned_tools: number;
+  warnings: string[];
+  diagnostics: PolicyDiagnostic[];
+  truncated: boolean;
+  error: string | null;
+}
+
+export interface ReviewedPolicyArtifact {
+  state: "reviewed";
+  policy_id: string | null;
+  policy_digest: string;
+  artifact_digest: string;
+  artifact_sha256: string;
+  acknowledged_policy_digest: string;
+  reviewed_by: string;
+  reviewed_at: string;
+  notes: string | null;
+  self_reported: true;
+  json: BehaviorPolicyDoc;
+  toml: string;
+}
+
+export interface BehaviorPolicyValidateResponse {
+  structurally_valid: boolean;
+  offline_valid: boolean;
+  valid: boolean;
+  state: "candidate" | "reviewed" | null;
+  review_state: "candidate" | "reviewed" | null;
+  review_confirmed: boolean;
+  activatable: boolean;
+  runtime_activation_eligible: boolean;
+  policy_id: string | null;
+  policy_digest: string | null;
+  artifact_digest: string | null;
+  server_ids: string[];
+  tool_count: number;
+  unpinned_counts: Record<string, number>;
+  total_unpinned_tools: number;
+  diagnostics: PolicyDiagnostic[];
+  truncated: boolean;
+  pending_checks: string[];
+  contextual_note: string;
+  activation_notice: string | null;
+  normalized: {
+    json: BehaviorPolicyDoc;
+    toml: string;
+  } | null;
+  reviewed_artifact: ReviewedPolicyArtifact | null;
+  detail?: string;
+}
+
 export interface ManifestAuditResponse {
   server_name: string | null;
   tool_count: number;
@@ -273,6 +394,7 @@ export interface ManifestAuditResponse {
     json: Record<string, unknown>;
     toml: string;
   };
+  candidate_policy?: CandidatePolicyPayload;
 }
 
 export type AggregateExposureMode =
@@ -417,6 +539,7 @@ export interface AggregateManifestAuditResponse {
     max_arg_keys_per_category: number;
   };
   quarantine?: AggregateQuarantineSummary;
+  candidate_policy?: CandidatePolicyPayload;
 }
 
 export interface LedgerCheckpoint {

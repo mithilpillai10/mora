@@ -20,3 +20,25 @@ export interface AggregateAttribution {
   gateway_owned?: boolean;
   outcome?: string;
 }
+
+export type BehaviorToolRole =
+  | "untrusted_ingress"
+  | "sensitive_read"
+  | "outbound_sink";
+
+export type PolicyDriftStatus =
+  | "not_checked"
+  | "incomplete_catalog"
+  | "clean"
+  | "warn"
+  | "quarantine"
+  | "fail_catalog";
+
+export interface PolicyAttribution {
+  policy_id?: string;
+  policy_digest: string;
+  source: "reviewed_artifact";
+  server_id: string;
+  tool_roles: BehaviorToolRole[];
+  drift_status: PolicyDriftStatus;
+}

@@ -30,10 +30,13 @@ import {
   downloadFile,
   matchesServerFilter,
   pairLiveEvents,
+  policyDriftLabel,
+  policyDriftTone,
   pretty,
   reasonOf,
   serverFilterKeyForId,
   serverFilterOptionLabel,
+  shortDigest,
 } from "../utils/workbench";
 
 type FrameFilter = "all" | "allow" | "alert" | "block";
@@ -744,6 +747,7 @@ export function InterceptorWorkspace({
 
     const agg = detail.aggregate ?? frame.aggregate;
     const aggServerId = aggregateServerChipLabel({ aggregate: agg });
+    const policyAttr = detail.policy ?? frame.policy;
     const baseFacts: FactEntry[] = [
       ["Session", detail.session_id],
       ["Decision", detail.action || actionOf(frame) || "Awaiting verdict"],
@@ -819,6 +823,50 @@ export function InterceptorWorkspace({
               </div>
               <Facts entries={baseFacts} />
               {fields.length > 0 && <Facts entries={fields} />}
+              {policyAttr && (
+                <section className="stack policy-attribution-box" aria-label="Historical behavioral policy attribution">
+                  <div className="card-head">
+                    <h3>Policy attribution (at decision time)</h3>
+                    <Chip tone={policyDriftTone(policyAttr.drift_status)}>
+                      {policyDriftLabel(policyAttr.drift_status)}
+                    </Chip>
+                  </div>
+                  <Facts
+                    entries={[
+                      ...(policyAttr.policy_id ? [["Policy ID", policyAttr.policy_id] as FactEntry] : []),
+                      [
+                        "Policy digest",
+                        <details key="digest" className="policy-digest-detail">
+                          <summary className="mono" title={policyAttr.policy_digest}>
+                            {shortDigest(policyAttr.policy_digest)}
+                          </summary>
+                          <div className="details-body">
+                            <code className="policy-digest-full">{policyAttr.policy_digest}</code>
+                          </div>
+                        </details>,
+                      ],
+                      ["Source", policyAttr.source],
+                      ["Server ID", policyAttr.server_id],
+                      [
+                        "Tool roles",
+                        policyAttr.tool_roles.length ? (
+                          <span className="chips">
+                            {policyAttr.tool_roles.map((role) => (
+                              <Chip key={role} tone="info">{role}</Chip>
+                            ))}
+                          </span>
+                        ) : (
+                          "none"
+                        ),
+                      ],
+                      ["Drift status", `${policyAttr.drift_status} (${policyDriftLabel(policyAttr.drift_status)})`],
+                    ]}
+                  />
+                  <small className="muted">
+                    Historical MCP08 snapshot recorded when this verdict was evaluated; does not indicate live gateway policy.
+                  </small>
+                </section>
+              )}
             </>
           )}
           {(inspectorView === "Payload" || inspectorView === "Raw JSON") && (
